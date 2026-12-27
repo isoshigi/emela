@@ -107,6 +107,11 @@ fn corpus(name: &str) {
     ensure_libm();
     let path = programs_dir().join(format!("{name}.emel"));
     let src = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    // The test kit supplies `emela_test_print` through its own `HELPER`.
+    let src = src.replace(
+        "@external(c, \"./print.c\", \"emela_test_print\")",
+        "@external(c, \"emela_test_print\")",
+    );
     let expected = parse_expected(
         &std::fs::read_to_string(path.with_extension("expected"))
             .unwrap_or_else(|e| panic!("{name}.expected: {e}")),
@@ -237,6 +242,23 @@ fn main() {
         "85\n7\n3.75\n",
     );
     corpus("exit_code_discarded");
+}
+
+#[test]
+fn corpus_rc_and_abi_regressions() {
+    // Cover the shared lowering bugs of loop `recur` parallel assignment, `ArrayMapRange`'s
+    // defect length slot, `EM_REPR_*` codes, and unsigned shifts, plus LLVM's IEEE `!=`.
+    for name in [
+        "array",
+        "suspend_resume",
+        "array_compose",
+        "array_map_range_defect",
+        "array_map_range_defect_edges",
+        "core_numeric",
+        "unsigned",
+    ] {
+        corpus(name);
+    }
 }
 
 // ---- Hand-built NIR modules -----------------------------------------------------------------

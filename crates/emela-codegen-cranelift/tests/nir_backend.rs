@@ -179,6 +179,21 @@ fn corpus_suspending() {
 }
 
 #[test]
+fn corpus_rc_and_abi_regressions() {
+    // Cover the shared lowering bugs of loop `recur` parallel assignment, `ArrayMapRange`'s
+    // defect length slot, `EM_REPR_*` codes, and unsigned shifts.
+    for name in [
+        "array_compose",
+        "array_map_range_defect",
+        "array_map_range_defect_edges",
+        "core_numeric",
+        "unsigned",
+    ] {
+        check_corpus(name);
+    }
+}
+
+#[test]
 fn host_external_and_export() {
     ensure_cc_with_lm();
     let src = format!(

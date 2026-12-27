@@ -643,12 +643,18 @@ impl<'m> Lowerer<'m> {
                     self.internal(format!("recur outside a loop in {}", cx.f.name));
                     return;
                 };
-                // Parallel assignment: the new values may read the old loop variables.
-                let vals: Vec<LocalId> = args.iter().map(|a| self.operand_value(cx, a)).collect();
+                // Parallel assignment: snapshot every new value before writing any loop variable,
+                // because a later argument may refer to an earlier loop variable's old value.
+                let vals: Vec<LocalId> = args
+                    .iter()
+                    .map(|a| {
+                        let v = self.operand_value(cx, a);
+                        let ty = cx.fb.func.local_ty(v).unwrap();
+                        cx.fb.copy(ty, Value::Local(v))
+                    })
+                    .collect();
                 for (&v, &val) in vars.iter().zip(&vals) {
-                    let ty = cx.fb.func.local_ty(v).unwrap();
-                    let t = cx.fb.copy(ty, Value::Local(val));
-                    cx.fb.op(vec![v], Op::Copy(Value::Local(t)));
+                    cx.fb.op(vec![v], Op::Copy(Value::Local(val)));
                 }
                 cx.fb.br(head);
             }
@@ -1073,13 +1079,13 @@ pub(super) fn is_machine(f: &LirFunction) -> bool {
         })
 }
 
-/// The runtime's constant for a representation (`EM_REPR_*`).
+/// The runtime's constant for a representation (`EM_REPR_*` in `emela_runtime.h`).
 pub(crate) fn repr_code(r: Repr) -> i32 {
     match r {
-        Repr::I32 => 0,
-        Repr::I64 => 1,
-        Repr::F64 => 2,
-        Repr::Ref => 3,
-        Repr::Void => 4,
+        Repr::Void => 0,
+        Repr::I32 => 1,
+        Repr::I64 => 2,
+        Repr::F64 => 3,
+        Repr::Ref => 4,
     }
 }

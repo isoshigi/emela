@@ -190,7 +190,8 @@ impl<'m> Lowerer<'m> {
                 let next_b = cx.fb.block();
                 cx.fb.br_if(v(is_def), defect_b, next_b);
                 cx.fb.at(defect_b);
-                cx.fb.store(Scalar::I64, v(arr), 0, v(i));
+                // `slots[0]` of the array holds its length; offset 0 is the object header's rc.
+                cx.fb.store(Scalar::I64, v(arr), 16, v(i));
                 self.ext_void(cx, "em_nrt_drop", vec![v(arr)]);
                 cx.fb.br(end_b);
                 cx.fb.at(next_b);
@@ -266,16 +267,20 @@ impl<'m> Lowerer<'m> {
                 let by = cx.fb.convert(Scalar::I64, v(a[1]));
                 cx.fb.int_bin(IntBinOp::UShr, Scalar::I64, v(a[0]), v(by))
             }
-            Builtin::IntShiftLeft | Builtin::UIntShiftLeft | Builtin::UInt8ShiftLeft => {
-                named(self, cx, "em_ishl")
+            Builtin::UInt8ShiftLeft => {
+                let r = named(self, cx, "em_ishl");
+                self.mask_u8(cx, r, true)
             }
+            Builtin::IntShiftLeft | Builtin::UIntShiftLeft => named(self, cx, "em_ishl"),
             Builtin::IntShiftRight => named(self, cx, "em_ishr"),
             Builtin::IntShiftRightUnsigned | Builtin::UIntShiftRight | Builtin::UInt8ShiftRight => {
                 named(self, cx, "em_iushr")
             }
             Builtin::Int64ShiftLeft | Builtin::UInt64ShiftLeft => named(self, cx, "em_lshl"),
-            Builtin::Int64ShiftRight | Builtin::UInt64ShiftRight => named(self, cx, "em_lshr"),
-            Builtin::Int64ShiftRightUnsigned => named(self, cx, "em_lushr"),
+            Builtin::Int64ShiftRight => named(self, cx, "em_lshr"),
+            Builtin::Int64ShiftRightUnsigned | Builtin::UInt64ShiftRight => {
+                named(self, cx, "em_lushr")
+            }
             // NIR `Convert` zero-extends, so sign extension goes through the fixed runtime shim.
             Builtin::Int64FromInt => self.ext_word(cx, "em_nrt_i32_to_i64", vec![v(a[0])]),
             Builtin::Int64ToString => named(self, cx, "em_int64_to_string"),

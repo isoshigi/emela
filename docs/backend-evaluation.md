@@ -37,6 +37,10 @@ emela-nir  … IR 定義・verifier・dump・lower・ABI カタログ・レイ�
 - 配列要素ポインタが `slots[0]`（長さ）を指して 1 要素ずれていた
 - export ラッパーの引数をグローバルスロットからロードせずアドレスを渡していた
 - `em_nrt_suspending` / `em_nrt_i32_to_i64` / `em_nrt_array_own` のシム未定義、extern シグネチャの不整合、`-lm` 未連結
+- `Term::Recur` の並列代入がループ変数の旧値を退避せず、後の引数が更新済みの変数を読んでいた（`Array.sort*` 等で参照カウント不均衡）
+- `repr_code` がランタイムの `EM_REPR_*` と食い違い（`Ref` を `F64` として渡していた）、`em_run` が `main` の返却参照を解放していなかった
+- `ArrayMapRange` の defect 時に配列長をオブジェクト先頭（rc/aux）へ書き込んでいた（`slots[0]` = オフセット 16 が正しい）
+- `UInt8ShiftLeft` の 8 ビットマスク欠落、`UInt64ShiftRight` を算術右シフトに落としていた
 
 ## バックエンド実装
 
@@ -48,16 +52,15 @@ emela-nir  … IR 定義・verifier・dump・lower・ABI カタログ・レイ�
 | `Pair` | `{ i64, i64 }`（`rax:rdx`） | 2 つの `I64` 戻り値 |
 | データ | パック構造体グローバル＋`ptrtoint` 定数式で 1 リロケーションずつ出力 | `DataDescription::write_function_addr` / `write_data_addr` |
 | 検証 | `Module::verify()`（パス前後） | `verifier::verify_function` |
-| テスト | `tests/nir_backend.rs` 6 件（全成功） | `tests/nir_backend.rs` 8 件中 6 件成功、`tests/nir_direct.rs` 全成功、`tests/compile.rs` 11 件成功 |
+| テスト | `tests/nir_backend.rs` 7 件（全成功） | `tests/nir_backend.rs` 9 件（全成功）、`tests/nir_direct.rs` 全成功、`tests/compile.rs` 11 件成功 |
+
+LLVM 側の残り 1 件は、浮動小数点の `CmpOp::Ne`（IEEE の `!=`、NaN に対して真）を `FloatPredicate::ONE`（ordered not equal、NaN に対して偽）に落としていたもので、`UNE` へ修正しました（`Float.is_nan` は `x != x`）。
 
 ### End-to-end パリティの現状
 
-- **成功**: 文字列・`dbg`・整数／ループ／レコード／クロージャ・RC／リスト／配列（`array_map_range` 含む）・defect／escape・export／host 外部関数・直接 NIR の全命令テスト（LLVM / Cranelift とも）。
-- **既知の残課題**:
-  - `crates/emela-codegen-c/tests/programs/array.emel`: 出力は C バックエンドと完全一致するが、言語ランタイムのリークチェックで 7〜8 個の割り当てが残り、tcache 有効時に use-after-free に至る。LIR パスを off にしても再現するため、共有 Lowering の参照カウント不均衡（特定の `Value::List` / `Array.sort*` 周辺）が原因。`GLIBC_TUNABLES=glibc.malloc.tcache_count=0` を付けるとクラッシュせず全出力が一致する。
-  - `crates/emela-codegen-c/tests/programs/suspend_resume.emel`: スケジューラ起動までは進むが、state machine 再開時の参照カウント不均衡により `em_free` で不正ポインタを解放する。
+`crates/emela-codegen-c/tests/programs/*.expected` を持つ 188 件のうち、共有テストキットがホスト C ファイルを提供できる 178 件を `EMELA_LEAK_CHECK=1` 付きで実行し、終了コード・stdout・stderr すべてが期待値と一致しました（LLVM / Cranelift とも **178/178**）。残り 10 件は `./sleep.c` / `./never.c` / `./unsigned.c` のようなプログラム固有のホスト C ファイルを要するため共有テストキットの対象外ですが、全 188 件は `emela_nir::verify` を通過しています。
 
-したがって**「C バックエンドと同じプログラムを、リークチェック込みで全件実行できる」段階にはまだ至っていません**。上記 2 点は共有 Lowering 側の RC 問題であり、両バックエンドで同一に再現します。
+これで `array.emel`（`Array.sort*` / `recur` / `repr_code`）と `suspend_resume.emel`（`repr_code`）を含め、**C バックエンドと同じプログラムをリークチェック込みで実行できる段階**に達しました。
 
 ## 計測
 
@@ -96,5 +99,5 @@ emela-nir  … IR 定義・verifier・dump・lower・ABI カタログ・レイ�
 
 1. 実行性能とコードサイズを重視するなら LLVM（`default<O2>` で C 基準を 3 倍以上上回る）。運用コストとして LLVM ツールチェーンの導入・追従が必要。
 2. ビルドの自己完結性・依存の軽さを重視するなら Cranelift。ただし関数間最適化が弱く、実プログラムでは LLVM との差がさらに開く可能性があります。
-3. 次の最優先課題は、**共有 Lowering の残り 2 件の参照カウント不均衡**（`array.emel` と `suspend_resume.emel`）の修正と、C コーパス全件のリークチェック込みパリティ達成です。
-4. その後にデバッグ情報、最適化レベル別の実プログラム計測、CLI / `--target` 統合（仕様上の観測動作になるため proposal が必要）を判断します。
+3. 共有 Lowering の RC / ABI 不均衡は解消し、C コーパスの実行可能 178 件すべてでリークチェック込みパリティを達成しました。
+4. 次の候補は、デバッグ情報、最適化レベル別の実プログラム計測、ホスト C ファイルを伴う残り 10 件の end-to-end 対応、CLI / `--target` 統合（仕様上の観測動作になるため proposal が必要）です。

@@ -843,8 +843,10 @@ impl<'ctx, 'm, 'a> Lowerer<'ctx, 'm, 'a> {
         let cmp = match (ty, lhs, rhs) {
             (Scalar::F64, BasicValueEnum::FloatValue(l), BasicValueEnum::FloatValue(r)) => {
                 let pred = match op {
+                    // IEEE `!=` holds for NaN (`Float.is_nan` is `x != x`); `ONE` is ordered
+                    // not-equal and is false for NaN.
                     CmpOp::Eq => inkwell::FloatPredicate::OEQ,
-                    CmpOp::Ne => inkwell::FloatPredicate::ONE,
+                    CmpOp::Ne => inkwell::FloatPredicate::UNE,
                     CmpOp::Lt | CmpOp::Flt => inkwell::FloatPredicate::OLT,
                     CmpOp::Le | CmpOp::Fle => inkwell::FloatPredicate::OLE,
                     CmpOp::Gt | CmpOp::Fgt => inkwell::FloatPredicate::OGT,
