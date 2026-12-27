@@ -1,94 +1,48 @@
 # `emela-codegen-llvm`
 
-A minimal LLVM IR prototype backend for the Emela low IR (LIR), built with
-[`inkwell`](https://crates.io/crates/inkwell) 0.11 (`llvm23-1`, LLVM 23.1.8). It exists to evaluate
-LLVM code generation against the other native backend on small, numeric LIR programs. It is **not**
-a complete Emela backend and is not wired into `emela-driver`.
+An LLVM backend for Emela's verified native IR (`emela_nir::Module`), built with
+[`inkwell`](https://crates.io/crates/inkwell) 0.11 (`llvm23-1`, LLVM 23.1.8). It is not wired into
+`emela-driver`.
 
 ## API
 
 ```rust
-pub struct Output {
-    pub ir: String,       // valid LLVM 23 IR (`.ll`)
-    pub object: Vec<u8>,  // native ELF object bytes from LLVM's TargetMachine
-    pub functions: usize, // number of defined functions emitted
-    pub stmts: usize,     // number of LIR statements lowered
-}
+pub enum OptLevel { None, Less, Default, Aggressive }  // Default = Default
+pub struct EmitOptions { pub opt: OptLevel }            // Default
+#[derive(Debug)] pub enum EmitError { Unsupported(String), Internal(String) }
 
-pub enum Error {
-    Unsupported { feature: String, detail: String },
-    Internal(String),
-}
-
-pub fn compile(module: &emela_lir::Module) -> Result<Output, Error>;
-pub fn compile_ir(module: &emela_lir::Module) -> Result<String, Error>;
-pub fn compile_with_opt(module: &emela_lir::Module, opt: OptLevel) -> Result<Output, Error>;
+pub fn emit(module: &emela_nir::Module, options: &EmitOptions) -> Result<Vec<u8>, EmitError>
 ```
 
-`compile_with_opt` maps `OptLevel::{None, Less, Default, Aggressive}` to LLVM's
-`OptimizationLevel` and runs `default<O1>` / `default<O2>` / `default<O3>` (which includes
-`mem2reg`) through the LLVM new pass manager at `Less` and above. Native target initialisation
-uses `Target::initialize_native` and `TargetMachine::get_default_triple` with `RelocMode::PIC`;
-`module.verify()` runs before object emission.
-
-## Supported LIR subset
-
-Any `emela_lir::Stage` (Flow or later) is accepted, provided every construct used is in the subset:
-
-- **Representations**: `I32` → `i32`, `I64` → `i64`, `F64` → `double`, `Ref` → opaque `ptr`,
-  `Void` → no SSA value.
-- **Functions**: defined functions and declarations (`body: None`, including `external: Some(..)`).
-  `exported` functions get `ExternalLinkage`; other definitions get `InternalLinkage`. For external
-  declarations, the symbol comes from the first `c` / `native` / any `@external` binding's host
-  name, falling back to the LIR function name. Calls are direct (`Callee::Direct`) only.
-- **Values**:
-  - `Const`: `Int` (`i32`), `Int64` (`i64`), `Float` (`f64`), `Bool` (`i32` 0/1), and `String`
-    (a private constant NUL-terminated `[N x i8]` global, represented as `ptr`). `Unit` has no SSA
-    value.
-  - `Prim` for `PrimTy::{I32, Pos, I64, U8, U32, U64, F64}` with all 13 `PrimOp` variants where
-    defined: `Add`, `Sub`, `Mul`, `Div`, `Rem`, `Neg`, `Not` (unary logical not, `I32` only),
-    `Eq`, `Ne`, `Lt`, `Le`, `Gt`, `Ge`. Signed `sdiv`/`srem`/`slt`/… for `I32`/`Pos`/`I64`/`U8`,
-    unsigned `udiv`/`urem`/`ult`/… for `U32`/`U64`, ordered `fcmp` for `F64`, and low-8-bit
-    masking for `U8` `Add`/`Sub`/`Mul`/`Neg`. Comparisons return an `i32` (0 or 1), not `i1`.
-    Integer division/remainder guards a zero divisor (and the signed `INT_MIN / -1` overflow) with
-    a call to `llvm.trap` plus `unreachable`, avoiding LLVM poison.
-  - `Call` with `suspends: false` and `on_fail: None`.
-  - `Coerce` when source and destination representations agree (identity; no boxing/unboxing).
-- **Statements**: `Let`, `If`, `Loop`, `Block`.
-- **Terminators**: `Return`, `Yield`, `Break`, `Recur`, `Unreachable`.
-
-Everything else returns `Error::Unsupported { feature, detail }`, including `Stmt::Switch`,
-`Stmt::Protect`, `Stmt::Dup`, `Stmt::Drop`, `Value::Builtin`, heap allocation (`Make`, `Tuple`,
-`List`), closures (`Closure`, `FnRef`, `MakeClosure`, `EnvGet`), handlers/evidence (`EvLookup`,
-`EvExtend`, `Handler`, `Callee::Op`), fibers, `Value::Runtime`, `Term::Fail`, `Term::Defect`,
-`Term::Unwind`, suspending functions/calls, `on_defect`, `on_suspend`, and `on_fail`.
+`emit` lowers a NIR module to LLVM IR, verifies it with `Module::verify()`, runs LLVM's new pass
+manager (`default<O1>`/`default<O2>`/`default<O3>` at `OptLevel::Less` and above), verifies again
+and emits an x86-64 Linux ELF object file with `TargetMachine`. Native target initialisation uses
+`Target::initialize_native` with `RelocMode::PIC` and `CodeModel::Default`.
 
 ## Lowering decisions
 
-Every LIR variable gets an `alloca` in the function's entry block; values flow through `load` and
-`store` instead of SSA phi nodes. LIR variables are immutable and single-assignment, so each arm
-of an `If` stores its yielded value directly into the compound statement's `dst` alloca before
-branching to the merge block; `Loop` stores `inits` / `Recur` arguments into the loop variables'
-allocas, and `Term::Break` stores its value into the enclosing `Block`'s `dst` alloca. This keeps
-the lowering small and verifier-clean for nested structured control flow; `mem2reg` (at `OptLevel`
-`Less`+) promotes the allocas to SSA registers.
-
-## Limitations relevant to LLVM vs Cranelift evaluation
-
-- Only scalar numeric control-flow code and direct calls are compiled; no heap/reference counting,
-  exceptions/defects, closures, effects, or suspending state machines. Neither backend's real
-  runtime layout or ABI is exercised here.
-- Strings are raw NUL-terminated private globals, **not** Emela's reference-counted `String`
-  objects. They are useful only for passing literals to C declarations in prototype tests.
-- `Function::borrowed` and `drop_kinds` / `unpacks` / `reuse` / `rc_local_bases` are ignored.
-- Integer division by zero and signed `INT_MIN / -1` trap (abort) instead of propagating an Emela
-  defect; floating-point division by zero follows IEEE 754 (`inf` / `NaN`).
-- No debug info, no tail-call optimisation, no special calling-convention handling, and no
-  integration with `emela-driver` or the Emela runtime.
+- Every function local gets an `alloca` in a dedicated entry block (so `Op::AddrOfLocal` always
+  has a stack address). Incoming parameters are stored into their allocas; `Value::Local` loads
+  from them. `mem2reg` at `OptLevel::Less`+ promotes allocas whose address is never taken.
+- `Ty` mapping: `I32` → `i32`, `I64` → `i64`, `F64` → `double`, `Ptr` → opaque `ptr`, `Void` → no
+  value, `Pair` → `{ i64, i64 }` (the `em_bytes` C struct returned in `rax:rdx` on x86-64 SysV).
+- `Op::Convert` zero-extends or truncates integers and uses `SIToFP` for int-to-double; pointer
+  operands use `ptrtoint`. `Op::Bitcast` handles `i64` ↔ `ptr` and `i64` ↔ `double`.
+- `Op::PtrAdd`, `Op::Load` and `Op::Store` use `i8` GEPs for byte offsets.
+- Shift amounts are masked to `width - 1` before `shl`/`ashr`/`lshr` to avoid LLVM poison.
+- Comparisons produce an `i32` (0 or 1); float comparisons use ordered predicates.
+- `Op::Call` uses the `Sig` on the instruction for direct, extern and indirect calls.
+- `Extern` symbols are classified by use: a called extern becomes an LLVM function declaration;
+  an extern whose address is only taken becomes an external `i8` global declaration. Extern names
+  matching a defined function or data object resolve to that local definition (for example
+  `em_sched`), avoiding duplicate symbols.
+- `DataObject` globals use a packed struct of `[k x i8]` byte chunks and `i64` `ptrtoint` slots
+  for relocations, giving exact byte layout and one 8-byte symbol relocation per relocation.
 
 ## Tests
 
-`cargo test -p emela-codegen-llvm` validates constructed LIR modules with `emela_lir::verify`,
-lowers them, parses the generated IR back with `inkwell` and runs `Module::verify()`, checks
-unsupported constructs, and links an emitted ELF object with `cc` into a native executable whose
-results are asserted at run time.
+`cargo test -p emela-codegen-llvm` runs end-to-end tests with
+`emela_codegen_native::testkit` (Core → NIR → verified object → linked executable, with
+`EMELA_LEAK_CHECK=1`) against corpus `.expected` files and small inline programs, plus direct NIR
+tests covering the full instruction set, control flow, data relocations, externs, the pair ABI
+and all optimisation levels.
