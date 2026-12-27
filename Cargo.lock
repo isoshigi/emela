@@ -650,11 +650,9 @@ dependencies = [
 name = "emela-codegen-llvm"
 version = "0.29.3"
 dependencies = [
- "emela-core",
- "emela-lir",
+ "emela-codegen-native",
+ "emela-nir",
  "inkwell",
- "la-arena",
- "tempfile",
 ]
 
 [[package]]

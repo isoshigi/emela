@@ -1,15 +1,13 @@
 [package]
 name = "emela-codegen-llvm"
-description = "Evaluation prototype LLVM backend for Emela LIR"
+description = "LLVM backend for the Emela native IR (NIR)"
 edition.workspace = true
 version.workspace = true
 license.workspace = true
 
 [dependencies]
-emela-core.workspace = true
-emela-lir.workspace = true
-la-arena.workspace = true
+emela-nir = { path = "../emela-nir" }
 inkwell = { version = "0.11", features = ["llvm23-1"] }
 
 [dev-dependencies]
-tempfile = "3"
+emela-codegen-native = { path = "../emela-codegen-native" }
