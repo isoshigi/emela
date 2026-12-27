@@ -19,11 +19,10 @@ retained for `emela-backend-bench` at the evaluation commit; new callers should 
 
 ## Lowering decisions
 
-- **Locals.** Every NIR local gets one 8-byte, 8-byte-aligned explicit stack slot. Incoming
-  parameters (locals `0..sig.params.len()`) are stored into their slots at entry, every local read
-  loads from its slot, every result stores into its destination slot, and `Op::AddrOfLocal` returns
-  the slot address. There is one source of truth for each local, even when a runtime helper takes
-  its address.
+- **Locals.** NIR is in SSA form: each local is defined exactly once and dominates all its uses.
+  Every local maps directly to a Cranelift `ir::Value` (parameters to entry block parameters),
+  with no explicit stack slots or loads/stores for locals. Each NIR `Op::Phi` becomes a Cranelift
+  block parameter whose incoming values are passed along the corresponding branches.
 - **Types.** `I32 -> i32`, `I64`/`Ptr -> i64` (64-bit host), `F64 -> f64`, `Void` -> no value,
   `Pair` -> two `i64` results (the x86-64 System V C ABI for `em_bytes` in rax:rdx).
 - **Externs.** Externs used through `Op::AddrOfExtern` or data relocations are declared as imported
@@ -44,6 +43,6 @@ retained for `emela-backend-bench` at the evaluation commit; new callers should 
 
 `tests/nir_direct.rs` builds valid NIR modules directly, verifies them with `emela_nir::verify`,
 emits objects, links them with the fixed runtime and executes them (covering arithmetic, control
-flow, stack slots, direct/extern/indirect calls, data/function relocations, exported symbols and
+flow, phis, direct/extern/indirect calls, data/function relocations, exported symbols and
 `Pair` returns). `tests/nir_backend.rs` uses `emela_codegen_native::testkit` to run Emela source
 programs and compare stdout/stderr/exit code with `crates/emela-codegen-c/tests/programs/*.expected`.

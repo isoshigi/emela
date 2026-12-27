@@ -23,8 +23,8 @@ use emela_codegen_llvm::{EmitError, EmitOptions, OptLevel, emit};
 use emela_codegen_native::testkit::{self, PRELUDE, RunResult};
 use emela_codegen_native::{Entry, Options};
 use emela_nir::{
-    Callee, Const, DataBuilder, DataObject, FunctionBuilder, IntBinOp, Linkage, LocalId, Module,
-    Op, Scalar, Sig, Symbol, Ty, UnOp, Value,
+    Callee, DataBuilder, DataObject, FunctionBuilder, IntBinOp, Linkage, LocalId, Module, Op,
+    Scalar, Sig, Symbol, Ty, UnOp, Value,
 };
 
 /// `testkit::build` links with `cc` but does not add `-lm`, which the fixed runtime needs for
@@ -452,24 +452,31 @@ fn full_ops_module() -> Module {
             Sig::new([Ty::I32], Ty::I32),
         );
         let n = fb.param(0);
-        let i = fb.local(Ty::I32);
-        let acc = fb.local(Ty::I32);
-        fb.op(vec![i], Op::Const(Const::I32(1)));
-        fb.op(vec![acc], Op::Const(Const::I32(0)));
+        let i0 = fb.i32(1);
+        let acc0 = fb.i32(0);
         let head = fb.block();
         let body = fb.block();
         let done = fb.block();
+        let sum = fb.local(Ty::I32);
+        let next = fb.local(Ty::I32);
+        let i = fb.local(Ty::I32);
+        let acc = fb.local(Ty::I32);
         fb.at(0);
         fb.br(head);
         fb.at(head);
+        fb.op(vec![i], Op::Phi(vec![(0, i0.into()), (body, next.into())]));
+        fb.op(
+            vec![acc],
+            Op::Phi(vec![(0, acc0.into()), (body, sum.into())]),
+        );
         let gt = fb.cmp(emela_nir::CmpOp::Gt, Scalar::I32, i, n);
         fb.br_if(gt.into(), done, body);
         fb.at(body);
-        let sum = fb.int_bin(IntBinOp::Add, Scalar::I32, acc, i);
+        let s = fb.int_bin(IntBinOp::Add, Scalar::I32, acc, i);
         let c6 = fb.i32(1);
-        let next = fb.int_bin(IntBinOp::Add, Scalar::I32, i, c6);
-        fb.op(vec![acc], Op::Copy(sum.into()));
-        fb.op(vec![i], Op::Copy(next.into()));
+        let nx = fb.int_bin(IntBinOp::Add, Scalar::I32, i, c6);
+        fb.op(vec![sum], Op::Copy(s.into()));
+        fb.op(vec![next], Op::Copy(nx.into()));
         fb.br(head);
         fb.at(done);
         fb.ret(vec![acc.into()]);
@@ -535,10 +542,7 @@ fn full_ops_module() -> Module {
         let fback = fb.bitcast(Scalar::F64, fbits);
         let f_seven = fb.f64(7.0f64.to_bits());
         let fcmp2 = fb.cmp(emela_nir::CmpOp::Fle, Scalar::F64, fback, f_seven);
-        let l = fb.local(Ty::I64);
-        let laddr = fb.local_addr(l);
-        fb.store(Scalar::I64, laddr, 0, fbits);
-        let loaded = fb.load(Scalar::I64, laddr, 0);
+        let loaded = fbits;
         let i64const = fb.i64(7);
         let lsub = fb.int_bin(IntBinOp::Sub, Scalar::I64, loaded, i64const);
         let l32 = fb.convert(Scalar::I32, lsub);

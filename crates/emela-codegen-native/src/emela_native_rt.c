@@ -36,6 +36,15 @@ int32_t em_nrt_const_enter(em_const *c, int64_t *out) {
   *out = w.l;
   return r;
 }
+/* An SSA-friendly entry point: the cell's current word and the evaluation flag are returned in
+ * two integer registers (rax:rdx on x86-64 SysV), so NIR needs no address of a local. */
+typedef struct { int64_t word; int64_t eval; } em_nrt_const_enter_result;
+em_nrt_const_enter_result em_nrt_const_enter_pair(em_const *c) {
+  em_word w;
+  int32_t r = em_const_enter(c, &w) ? 1 : 0;
+  em_nrt_const_enter_result out = { w.l, (int64_t)r };
+  return out;
+}
 uint32_t em_nrt_tag(em_ref o) { return em_tag(o); }
 int32_t em_nrt_is_error(em_ref o, int32_t enum_id) { return em_is_error(o, enum_id); }
 em_fnptr em_nrt_closure_fn(em_ref c) { return em_closure_fn(c); }

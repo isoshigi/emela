@@ -346,7 +346,7 @@ impl<'m> Lowerer<'m> {
     }
 
     fn define(&mut self, id: FuncId, fb: FunctionBuilder) {
-        self.statics.module().functions[id as usize] = fb.finish();
+        self.statics.module().functions[id as usize] = crate::ssa::construct(fb.finish());
     }
 
     fn ext(&mut self, name: &str) -> ExternId {

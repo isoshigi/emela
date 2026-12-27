@@ -126,6 +126,7 @@ impl Const {
 /// An operand of an instruction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Value {
+    /// An SSA value: a function parameter, or the unique result of an instruction.
     Local(LocalId),
     Const(Const),
     /// The null pointer (`NULL`).
@@ -233,15 +234,11 @@ pub enum Callee {
     Indirect(Value),
 }
 
-/// A non-terminating instruction. Every instruction defines zero, one or two locals.
+/// A non-terminating instruction. Every instruction defines zero, one or two SSA values.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Inst {
-    /// The result is returned through `dst` of the instructions, not a separate field: see
-    /// [`InstBuilder`] for the invariant that instruction `i` defines locals starting at
-    /// `first_dst`.
-    ///
-    /// Here every instruction carries its own destination(s). An instruction with no result has
-    /// an empty `dst`.
+    /// Every instruction carries its own destination(s). An instruction with no result has an
+    /// empty `dst`, and every destination is defined by exactly one instruction in the function.
     Assign { dst: Vec<LocalId>, op: Op },
 }
 
@@ -253,9 +250,9 @@ pub enum Op {
     AddrOfData(DataId),
     AddrOfFunc(FuncId),
     AddrOfExtern(ExternId),
-    /// The address of a function-local's storage (a stack slot). Backends give every local an
-    /// addressable slot so that runtime helpers taking `em_word *` or `em_const *` can be called.
-    AddrOfLocal(LocalId),
+    /// A block-start phi: one incoming value per predecessor block. Phis precede every other
+    /// instruction in their block and are the only way a value can depend on the incoming edge.
+    Phi(Vec<(BlockId, Value)>),
     /// Copy (including scalar-to-pointer bit casts of the same width only where the verifier
     /// allows; use [`Op::Convert`] for explicit conversions).
     Copy(Value),
@@ -356,7 +353,8 @@ pub struct Function {
     pub name: String,
     pub linkage: Linkage,
     pub sig: Sig,
-    /// The types of the function-wide mutable locals. Parameters are locals `0..sig.params.len()`.
+    /// The types of the function's SSA values. Parameters are locals `0..sig.params.len()`;
+    /// every other local is defined exactly once by an instruction and dominates all its uses.
     pub locals: Vec<Ty>,
     pub entry: BlockId,
     pub blocks: Vec<Block>,
@@ -572,8 +570,22 @@ impl FunctionBuilder {
         self.ins(Ty::Ptr, Op::AddrOfFunc(f))
     }
 
-    pub fn local_addr(&mut self, l: LocalId) -> LocalId {
-        self.ins(Ty::Ptr, Op::AddrOfLocal(l))
+    /// Inserts a phi at the start of the current block, after any existing phis.
+    pub fn phi(&mut self, ty: Ty, incoming: Vec<(BlockId, Value)>) -> LocalId {
+        let dst = self.local(ty);
+        let insts = &mut self.func.blocks[self.current as usize].insts;
+        let pos = insts
+            .iter()
+            .take_while(|i| matches!(**i, Inst::Assign { op: Op::Phi(_), .. }))
+            .count();
+        insts.insert(
+            pos,
+            Inst::Assign {
+                dst: vec![dst],
+                op: Op::Phi(incoming),
+            },
+        );
+        dst
     }
 
     pub fn copy(&mut self, ty: Ty, value: impl Into<Value>) -> LocalId {

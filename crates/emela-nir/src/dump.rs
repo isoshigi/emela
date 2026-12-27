@@ -102,7 +102,13 @@ fn operation(op: &Op) -> String {
         Op::AddrOfData(d) => format!("addr d{d}"),
         Op::AddrOfFunc(f) => format!("addr f{f}"),
         Op::AddrOfExtern(e) => format!("addr e{e}"),
-        Op::AddrOfLocal(l) => format!("addr %{l}"),
+        Op::Phi(incoming) => {
+            let ins: Vec<String> = incoming
+                .iter()
+                .map(|(b, v)| format!("b{b}: {}", val(*v)))
+                .collect();
+            format!("phi [{}]", ins.join(", "))
+        }
         Op::Copy(v) => format!("copy {}", val(*v)),
         Op::Convert { value, to } => format!("convert {} to {}", val(*value), to.name()),
         Op::PtrAdd { base, offset } => format!("ptradd {}, {}", val(*base), val(*offset)),

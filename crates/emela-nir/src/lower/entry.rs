@@ -135,25 +135,23 @@ impl<'m> Lowerer<'m> {
         let sig = self.lir_sig(f);
         let name = self.statics.module().functions[id as usize].name.clone();
         let mut fb = FunctionBuilder::new(name, Linkage::Internal, sig.clone());
-        let out = fb.local(Ty::I64);
         let cell_p = fb.data(cell);
-        let out_p = fb.ins(Ty::Ptr, Op::AddrOfLocal(out));
-        let enter = self.ext("em_nrt_const_enter");
+        let enter = self.ext("em_nrt_const_enter_pair");
         let enter_sig = self.statics.module().externs[enter as usize].sig.clone();
-        let eval = fb.local(Ty::I32);
+        let entered = [fb.local(Ty::I64), fb.local(Ty::I64)];
         fb.call(
-            vec![eval],
+            entered.to_vec(),
             Callee::Extern(enter),
             enter_sig,
-            vec![Value::Local(cell_p), Value::Local(out_p)],
+            vec![Value::Local(cell_p)],
         );
         let end_b = fb.block();
         let eval_b = fb.block();
-        let zero = fb.i32(0);
+        let zero = fb.i64(0);
         let must_eval = fb.cmp(
             crate::CmpOp::Ne,
-            crate::Scalar::I32,
-            Value::Local(eval),
+            crate::Scalar::I64,
+            Value::Local(entered[1]),
             Value::Local(zero),
         );
         fb.br_if(Value::Local(must_eval), eval_b, end_b);

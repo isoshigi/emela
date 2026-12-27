@@ -138,22 +138,11 @@ fn operations_calls_data_and_pair_return() {
         Sig::new([Ty::I32], Ty::I32),
     );
     let p = h.param(0);
-    let addr = h.local_addr(p);
-    h.store(Scalar::I32, addr, 0, p);
-    let p2 = h.local(Ty::I32);
-    h.op(
-        vec![p2],
-        Op::Load {
-            ty: Scalar::I32,
-            base: Value::Local(addr),
-            offset: 0,
-        },
-    );
     let three = h.const_(Const::I32(3));
     let prod = h.int_bin(
         IntBinOp::Mul,
         Scalar::I32,
-        Value::Local(p2),
+        Value::Local(p),
         Value::Local(three),
     );
     let one = h.const_(Const::I32(1));
@@ -439,7 +428,6 @@ fn operations_calls_data_and_pair_return() {
         Value::Local(target),
         Value::Local(lnot_f0),
     );
-    let out = b.local(Ty::I32);
     let hdr = b.block();
     let c1_b = b.block();
     let c2_b = b.block();
@@ -458,20 +446,20 @@ fn operations_calls_data_and_pair_return() {
         vec![(1, c1_b), (2, c2_b), (3, c3_b)],
         dflt,
     );
+    let mut incoming = Vec::new();
     for (blk, val) in [(c1_b, 20), (c2_b, 30), (c3_b, 40), (dflt, 99)] {
         b.at(blk);
         let v = b.const_(Const::I32(val));
-        b.op(vec![out], Op::Copy(Value::Local(v)));
+        incoming.push((blk, Value::Local(v)));
         b.br(done);
     }
     b.at(done);
+    let out = b.phi(Ty::I32, incoming);
     b.br_if(Value::Local(out), yes, no);
-    for (blk, add) in [(yes, 100), (no, 0)] {
-        b.at(blk);
-        let v = b.const_(Const::I32(add));
-        b.op(vec![out], Op::Copy(Value::Local(v)));
-        b.br(finish);
-    }
+    b.at(yes);
+    b.br(finish);
+    b.at(no);
+    b.br(finish);
     b.at(finish);
 
     // Pair return through two integer registers.

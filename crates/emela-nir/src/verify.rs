@@ -1,9 +1,10 @@
-//! Structural and type verification of an NIR module.
+//! Structural, SSA and type verification of an NIR module.
 //!
 //! A backend only has to handle a module that passes [`verify`]. The verifier checks the shape of
-//! every instruction, that all operands have the declared types, that calls agree with the
-//! callee's signature, that every block ends in a terminator, and that data relocations fit in
-//! their objects.
+//! every instruction, that every local is defined exactly once and every use is dominated by its
+//! definition, that phis sit at block starts with one incoming value per predecessor, that all
+//! operands have the declared types, that calls agree with the callee's signature, that every
+//! block ends in a terminator, and that data relocations fit in their objects.
 
 use rustc_hash::FxHashMap;
 
@@ -27,6 +28,12 @@ pub fn verify(m: &Module) -> Result<(), Vec<VerifyError>> {
         m,
         where_: String::new(),
         errors: &mut errors,
+        defs: FxHashMap::default(),
+        reachable: Vec::new(),
+        dom: Vec::new(),
+        preds: Vec::new(),
+        cur_block: 0,
+        cur_inst: 0,
     };
     let mut names: FxHashMap<&str, &str> = FxHashMap::default();
     for (i, f) in m.functions.iter().enumerate() {
@@ -78,10 +85,25 @@ fn is_symbol_name(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.')
 }
 
+/// Where an SSA value is defined, relative to the current block and instruction index.
+#[derive(Clone, Copy)]
+struct Def {
+    block: BlockId,
+    idx: usize,
+    is_param: bool,
+}
+
 struct Check<'a> {
     m: &'a Module,
     where_: String,
     errors: &'a mut Vec<VerifyError>,
+    defs: FxHashMap<LocalId, Def>,
+    reachable: Vec<bool>,
+    dom: Vec<Vec<bool>>,
+    preds: Vec<Vec<BlockId>>,
+    cur_block: BlockId,
+    /// Index of the current instruction, or `usize::MAX` when checking a predecessor's end.
+    cur_inst: usize,
 }
 
 impl Check<'_> {
@@ -112,15 +134,43 @@ impl Check<'_> {
         }
     }
 
+    fn check_use(&mut self, l: LocalId) {
+        let Some(def) = self.defs.get(&l).copied() else {
+            self.err(format!("local #{l} used without a definition"));
+            return;
+        };
+        if def.is_param
+            || !self
+                .reachable
+                .get(self.cur_block as usize)
+                .copied()
+                .unwrap_or(false)
+        {
+            return;
+        }
+        if !self.reachable[def.block as usize] {
+            self.err(format!("local #{l} defined in an unreachable block"));
+            return;
+        }
+        if !self.dom[self.cur_block as usize][def.block as usize] {
+            self.err(format!("local #{l} does not dominate its use"));
+        } else if def.block == self.cur_block && def.idx >= self.cur_inst {
+            self.err(format!("local #{l} used before its definition"));
+        }
+    }
+
     fn value_ty(&mut self, f: &Function, v: Value) -> Option<Ty> {
         match v {
-            Value::Local(l) => match f.local_ty(l) {
-                Some(t) => Some(t),
-                None => {
-                    self.err(format!("local #{l} out of range"));
-                    None
+            Value::Local(l) => {
+                self.check_use(l);
+                match f.local_ty(l) {
+                    Some(t) => Some(t),
+                    None => {
+                        self.err(format!("local #{l} out of range"));
+                        None
+                    }
                 }
-            },
+            }
             Value::Const(c) => Some(c.ty()),
             Value::Null => Some(Ty::Ptr),
             Value::Data(d) => {
@@ -160,6 +210,18 @@ impl Check<'_> {
         }
     }
 
+    /// Successor blocks of a terminator (with duplicates).
+    fn successors(term: &Term) -> Vec<BlockId> {
+        match term {
+            Term::Br(t) => vec![*t],
+            Term::BrIf { then_, else_, .. } => vec![*then_, *else_],
+            Term::Switch { cases, default, .. } => {
+                cases.iter().map(|&(_, b)| b).chain([*default]).collect()
+            }
+            Term::Return(_) | Term::Unreachable => Vec::new(),
+        }
+    }
+
     fn function(&mut self, f: &Function) {
         self.sig(&f.sig);
         if f.blocks.is_empty() {
@@ -168,6 +230,7 @@ impl Check<'_> {
         }
         if f.entry as usize >= f.blocks.len() {
             self.err("entry block out of range");
+            return;
         }
         if f.locals.len() < f.sig.params.len() {
             self.err("fewer locals than parameters");
@@ -177,11 +240,128 @@ impl Check<'_> {
                 self.err(format!("local #{i} has type {}", t.name()));
             }
         }
+        let n = f.blocks.len();
+        let mut preds: Vec<Vec<BlockId>> = vec![Vec::new(); n];
+        for (bi, b) in f.blocks.iter().enumerate() {
+            for s in Self::successors(&b.term) {
+                if (s as usize) < n && !preds[s as usize].contains(&(bi as BlockId)) {
+                    preds[s as usize].push(bi as BlockId);
+                }
+            }
+        }
+        let mut reachable = vec![false; n];
+        let mut stack = vec![f.entry];
+        reachable[f.entry as usize] = true;
+        while let Some(b) = stack.pop() {
+            for s in Self::successors(&f.blocks[b as usize].term) {
+                if (s as usize) < n && !reachable[s as usize] {
+                    reachable[s as usize] = true;
+                    stack.push(s);
+                }
+            }
+        }
+        // Dominator sets over the reachable CFG.
+        let mut dom = vec![vec![false; n]; n];
+        for b in 0..n {
+            if reachable[b] {
+                dom[b].copy_from_slice(&reachable);
+            }
+        }
+        dom[f.entry as usize].fill(false);
+        dom[f.entry as usize][f.entry as usize] = true;
+        loop {
+            let mut changed = false;
+            for b in 0..n {
+                if !reachable[b] || b == f.entry as usize {
+                    continue;
+                }
+                let mut next = vec![false; n];
+                next[b] = true;
+                let mut first = true;
+                for &p in &preds[b] {
+                    if !reachable[p as usize] {
+                        continue;
+                    }
+                    if first {
+                        next.copy_from_slice(&dom[p as usize]);
+                        first = false;
+                    } else {
+                        for i in 0..n {
+                            next[i] &= dom[p as usize][i];
+                        }
+                    }
+                }
+                if !first {
+                    next[b] = true;
+                    if next != dom[b] {
+                        dom[b] = next;
+                        changed = true;
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        self.defs.clear();
+        for i in 0..f.sig.params.len() {
+            self.defs.insert(
+                i as LocalId,
+                Def {
+                    block: f.entry,
+                    idx: 0,
+                    is_param: true,
+                },
+            );
+        }
+        self.reachable = reachable;
+        self.dom = dom;
+        self.preds = preds;
+
+        // First pass: collect every definition (including loop back-edge blocks) so that phi
+        // incoming values can refer to definitions in later blocks.
         for (bi, b) in f.blocks.iter().enumerate() {
             self.where_ = format!("function `{}` block #{bi}", f.name);
-            for inst in &b.insts {
-                self.inst(f, inst);
+            for (ii, inst) in b.insts.iter().enumerate() {
+                self.cur_block = bi as BlockId;
+                self.cur_inst = ii;
+                let Inst::Assign { dst, .. } = inst;
+                for &l in dst {
+                    if self
+                        .defs
+                        .insert(
+                            l,
+                            Def {
+                                block: bi as BlockId,
+                                idx: ii,
+                                is_param: false,
+                            },
+                        )
+                        .is_some()
+                    {
+                        self.err(format!("local #{l} defined more than once (SSA violation)"));
+                    }
+                }
             }
+        }
+        // Second pass: check every operand and phi.
+        for (bi, b) in f.blocks.iter().enumerate() {
+            self.where_ = format!("function `{}` block #{bi}", f.name);
+            self.cur_block = bi as BlockId;
+            let mut seen_non_phi = false;
+            for (ii, inst) in b.insts.iter().enumerate() {
+                self.cur_inst = ii;
+                let Inst::Assign { op, .. } = inst;
+                if matches!(op, Op::Phi(_)) {
+                    if seen_non_phi {
+                        self.err("phi must precede all non-phi instructions in its block");
+                    }
+                } else {
+                    seen_non_phi = true;
+                }
+                self.inst_no_defs(f, inst);
+            }
+            self.cur_inst = usize::MAX;
             self.term(f, &b.term);
         }
     }
@@ -208,18 +388,13 @@ impl Check<'_> {
         }
     }
 
-    fn inst(&mut self, f: &Function, inst: &Inst) {
+    fn inst_no_defs(&mut self, f: &Function, inst: &Inst) {
         let Inst::Assign { dst, op } = inst;
         match op {
             Op::Const(c) => self.defined(f, dst, &[c.ty()]),
             Op::Null => self.defined(f, dst, &[Ty::Ptr]),
-            Op::AddrOfData(_) | Op::AddrOfFunc(_) | Op::AddrOfExtern(_) | Op::AddrOfLocal(_) => {
+            Op::AddrOfData(_) | Op::AddrOfFunc(_) | Op::AddrOfExtern(_) => {
                 self.defined(f, dst, &[Ty::Ptr]);
-                if let Op::AddrOfLocal(l) = op {
-                    if f.local_ty(*l).is_none() {
-                        self.err("local index out of range");
-                    }
-                }
                 if let Op::AddrOfData(d) = op {
                     self.symbol(Symbol::Data(*d));
                 }
@@ -229,6 +404,34 @@ impl Check<'_> {
                 if let Op::AddrOfExtern(e) = op {
                     self.symbol(Symbol::Extern(*e));
                 }
+            }
+            Op::Phi(incoming) => {
+                let t = match dst.first().and_then(|&l| f.local_ty(l)) {
+                    Some(t) => t,
+                    None => Ty::Void,
+                };
+                let b = self.cur_block as usize;
+                if incoming.len() != self.preds[b].len() {
+                    self.err(format!(
+                        "phi has {} incoming values, block has {} predecessors",
+                        incoming.len(),
+                        self.preds[b].len()
+                    ));
+                }
+                let saved_block = self.cur_block;
+                let saved_inst = self.cur_inst;
+                for &(pred, v) in incoming {
+                    if !self.preds[b].contains(&pred) {
+                        self.err(format!("phi incoming from b{pred}, not a predecessor"));
+                    } else if (pred as usize) < self.dom.len() {
+                        self.cur_block = pred;
+                        self.cur_inst = usize::MAX;
+                        self.expect(f, v, t);
+                    }
+                }
+                self.cur_block = saved_block;
+                self.cur_inst = saved_inst;
+                self.defined(f, dst, &[t]);
             }
             Op::Copy(v) => {
                 let t = self.value_ty(f, *v);

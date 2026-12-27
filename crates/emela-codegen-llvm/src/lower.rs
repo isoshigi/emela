@@ -1,15 +1,14 @@
-//! Lowers a verified [`emela_nir::Module`] to LLVM IR.
+//! Lowers a verified SSA [`emela_nir::Module`] to LLVM IR.
 //!
-//! Every NIR local gets an `alloca` in a dedicated entry block of its function so
-//! `Op::AddrOfLocal` always has a stack address. Parameters are stored into their allocas, and
-//! `Op::Copy` / `Value::Local` load from them. LLVM's `mem2reg` (run at `OptLevel::Less` and above)
-//! promotes the allocas whose address is never taken to SSA registers.
+//! Each NIR SSA local maps directly to an LLVM SSA value: parameters to function parameters,
+//! each instruction result to its emitted value, and each `Op::Phi` to an LLVM `phi` at the start
+//! of its block. No `alloca`s or `mem2reg` are needed.
 
 use std::collections::{HashMap, HashSet};
 
 use emela_nir::{
-    BlockId, Callee, Const, DataId, ExternId, FuncId, Function, Inst, Linkage, LocalId, Module, Op,
-    Scalar, Sig, Symbol, Term, Ty, Value,
+    BlockId, Callee, Const, DataId, ExternId, FuncId, Function, Inst, Linkage, Module, Op, Scalar,
+    Sig, Symbol, Term, Ty, Value,
 };
 use inkwell::basic_block::BasicBlock;
 use inkwell::builder::Builder;
@@ -18,9 +17,10 @@ use inkwell::module::{Linkage as LlvmLinkage, Module as LlvmModule};
 use inkwell::types::{
     AsTypeRef, BasicMetadataTypeEnum, BasicType, BasicTypeEnum, FunctionType, IntType, StructType,
 };
+use inkwell::values::BasicValue;
 use inkwell::values::{
     AsValueRef, BasicMetadataValueEnum, BasicValueEnum, FunctionValue, GlobalValue, IntValue,
-    PointerValue, ValueKind,
+    PhiValue, PointerValue, ValueKind,
 };
 
 use crate::EmitError;
@@ -62,9 +62,10 @@ pub(super) fn lower_module<'ctx>(
         functions: Vec::new(),
         data: Vec::new(),
         externs: Vec::new(),
-        locals: Vec::new(),
+        values: Vec::new(),
         blocks: Vec::new(),
-        local_types: &[],
+        phi_nodes: Vec::new(),
+        pending_incoming: Vec::new(),
     };
     lower.declare_all()?;
     lower.emit_functions()?;
@@ -79,12 +80,14 @@ struct Lowerer<'ctx, 'm, 'a> {
     functions: Vec<FunctionValue<'ctx>>,
     data: Vec<GlobalValue<'ctx>>,
     externs: Vec<ExternSymbol<'ctx>>,
-    /// Entry-block stack slots of the current function, indexed by `LocalId`.
-    locals: Vec<PointerValue<'ctx>>,
+    /// LLVM SSA values of the current function, indexed by `LocalId`.
+    values: Vec<Option<BasicValueEnum<'ctx>>>,
     /// LLVM basic blocks of the current function, indexed by `BlockId`.
     blocks: Vec<BasicBlock<'ctx>>,
-    /// Types of the current function's locals, indexed by `LocalId`.
-    local_types: &'a [Ty],
+    /// LLVM `phi` instruction of each phi SSA local.
+    phi_nodes: Vec<Option<PhiValue<'ctx>>>,
+    /// Incoming `(predecessor, value)` pairs collected for each phi SSA local.
+    pending_incoming: Vec<Vec<(BlockId, BasicValueEnum<'ctx>)>>,
 }
 
 impl<'ctx, 'm, 'a> Lowerer<'ctx, 'm, 'a> {
@@ -340,74 +343,106 @@ impl<'ctx, 'm, 'a> Lowerer<'ctx, 'm, 'a> {
 
     fn emit_function(&mut self, id: FuncId, f: &'a Function) -> Result<(), EmitError> {
         let fn_value = self.functions[id as usize];
-        self.locals.clear();
+        self.values = vec![None; f.locals.len()];
         self.blocks.clear();
-        self.local_types = &f.locals;
+        self.phi_nodes = vec![None; f.locals.len()];
+        self.pending_incoming = vec![Vec::new(); f.locals.len()];
 
-        // A dedicated entry block for allocas and parameter stores. NIR blocks are separate
-        // LLVM blocks, so `f.entry` can be any block index (including one other than 0).
-        let entry = self.context.append_basic_block(fn_value, "entry");
-        self.builder.position_at_end(entry);
-        for (i, &ty) in f.locals.iter().enumerate() {
-            let basic = self.value_basic_type(ty).ok_or_else(|| {
-                internal(format!("local #{i} of `{}` has type {}", f.name, ty.name()))
-            })?;
-            let slot = self
-                .builder
-                .build_alloca(basic, &format!("local{i}"))
-                .map_err(|e| internal(format!("alloca for local #{i} of `{}`: {e}", f.name)))?;
-            self.locals.push(slot);
-        }
-        for (i, _) in f.sig.params.iter().enumerate() {
+        for i in 0..f.sig.params.len() {
             let value = fn_value
                 .get_nth_param(i as u32)
                 .ok_or_else(|| internal(format!("missing parameter {i} of `{}`", f.name)))?;
-            self.builder
-                .build_store(self.locals[i], value)
-                .map_err(|e| internal(format!("store parameter {i} of `{}`: {e}", f.name)))?;
+            self.values[i] = Some(value);
         }
 
-        for (i, _) in f.blocks.iter().enumerate() {
-            self.blocks
-                .push(self.context.append_basic_block(fn_value, &format!("b{i}")));
+        // Append LLVM blocks in dominator order so `f.entry` is the function's first LLVM block
+        // (LLVM's entry) even when its NIR block index is not 0.
+        let order = emela_nir::dom_preorder(f);
+        let mut slots: Vec<Option<BasicBlock<'ctx>>> = vec![None; f.blocks.len()];
+        for &bi in &order {
+            slots[bi as usize] = Some(self.context.append_basic_block(fn_value, &format!("b{bi}")));
         }
-        self.builder
-            .build_unconditional_branch(self.blocks[f.entry as usize])
-            .map_err(|e| internal(format!("branch to entry of `{}`: {e}", f.name)))?;
+        self.blocks = slots.into_iter().map(Option::unwrap).collect();
 
+        // Create all phi nodes first so they can be referenced by other blocks' terminators.
         for (bi, block) in f.blocks.iter().enumerate() {
             self.builder.position_at_end(self.blocks[bi]);
             for inst in &block.insts {
+                let Inst::Assign {
+                    dst,
+                    op: Op::Phi(_),
+                } = inst
+                else {
+                    break;
+                };
+                let ty = self
+                    .value_basic_type(f.locals[dst[0] as usize])
+                    .ok_or_else(|| internal("phi has no value type"))?;
+                let phi = self
+                    .builder
+                    .build_phi(ty, &format!("phi{}", dst[0]))
+                    .map_err(|e| internal(format!("phi for local #{}: {e}", dst[0])))?;
+                self.phi_nodes[dst[0] as usize] = Some(phi);
+                self.values[dst[0] as usize] = Some(phi.as_basic_value());
+            }
+        }
+
+        // Emit blocks in dominator-tree preorder so every SSA definition is lowered before uses.
+        for &bi in &order {
+            let block = &f.blocks[bi as usize];
+            self.builder.position_at_end(self.blocks[bi as usize]);
+            for inst in &block.insts {
                 self.emit_inst(inst)?;
             }
-            self.emit_term(&block.term)?;
+            self.emit_term(f, bi, &block.term)?;
+        }
+        for (dst, phi) in self.phi_nodes.iter().enumerate() {
+            let Some(phi) = *phi else { continue };
+            let incoming: Vec<(&dyn BasicValue<'ctx>, BasicBlock<'ctx>)> = self.pending_incoming
+                [dst]
+                .iter()
+                .map(|(pred, v)| (v as &dyn BasicValue<'ctx>, self.blocks[*pred as usize]))
+                .collect();
+            phi.add_incoming(&incoming);
         }
         Ok(())
     }
 
-    fn local(&self, l: LocalId) -> Result<PointerValue<'ctx>, EmitError> {
-        self.locals
-            .get(l as usize)
-            .copied()
-            .ok_or_else(|| internal(format!("local #{l} out of range")))
+    /// Records the phi incoming values along the edge from `cur` to `target`.
+    fn record_edge(
+        &mut self,
+        f: &'a Function,
+        cur: BlockId,
+        target: BlockId,
+    ) -> Result<(), EmitError> {
+        for inst in &f.blocks[target as usize].insts {
+            let Inst::Assign {
+                dst,
+                op: Op::Phi(incoming),
+            } = inst
+            else {
+                break;
+            };
+            let val = incoming
+                .iter()
+                .find(|(pred, _)| *pred == cur)
+                .map(|&(_, v)| v)
+                .ok_or_else(|| {
+                    internal(format!("phi in b{target} missing incoming from b{cur}"))
+                })?;
+            let value = self.value(val)?;
+            self.pending_incoming[dst[0] as usize].push((cur, value));
+        }
+        Ok(())
     }
 
     fn value(&self, v: Value) -> Result<BasicValueEnum<'ctx>, EmitError> {
         Ok(match v {
-            Value::Local(l) => {
-                let slot = self.local(l)?;
-                let ty = self
-                    .local_types
-                    .get(l as usize)
-                    .copied()
-                    .and_then(|t| self.value_basic_type(t))
-                    .ok_or_else(|| {
-                        internal(format!("local #{l} out of range or has no value type"))
-                    })?;
-                self.builder
-                    .build_load(ty, slot, &format!("v{l}"))
-                    .map_err(|e| internal(format!("load local #{l}: {e}")))?
-            }
+            Value::Local(l) => self
+                .values
+                .get(l as usize)
+                .and_then(|v| *v)
+                .ok_or_else(|| internal(format!("local #{l} has no definition")))?,
             Value::Const(c) => self.constant(c)?,
             Value::Null => self.ptr_type().const_null().into(),
             Value::Data(d) => self.data[d as usize].as_pointer_value().into(),
@@ -451,8 +486,11 @@ impl<'ctx, 'm, 'a> Lowerer<'ctx, 'm, 'a> {
         })
     }
 
-    fn emit_inst(&self, inst: &Inst) -> Result<(), EmitError> {
+    fn emit_inst(&mut self, inst: &Inst) -> Result<(), EmitError> {
         let Inst::Assign { dst, op } = inst;
+        if matches!(op, Op::Phi(_)) {
+            return Ok(());
+        }
         let results = self.emit_op(op)?;
         if results.len() != dst.len() {
             return Err(internal(format!(
@@ -462,17 +500,7 @@ impl<'ctx, 'm, 'a> Lowerer<'ctx, 'm, 'a> {
             )));
         }
         for (&l, value) in dst.iter().zip(results) {
-            let slot = self.local(l)?;
-            let store = self
-                .builder
-                .build_store(slot, value)
-                .map_err(|e| internal(format!("store local #{l}: {e}")))?;
-            let align = if self.local_types[l as usize] == Ty::I32 {
-                4
-            } else {
-                8
-            };
-            let _ = store.set_alignment(align);
+            self.values[l as usize] = Some(value);
         }
         Ok(())
     }
@@ -480,12 +508,12 @@ impl<'ctx, 'm, 'a> Lowerer<'ctx, 'm, 'a> {
     fn emit_op(&self, op: &Op) -> Result<Vec<BasicValueEnum<'ctx>>, EmitError> {
         let one = |v: BasicValueEnum<'ctx>| Ok(vec![v]);
         match op {
+            Op::Phi(_) => Ok(Vec::new()),
             Op::Const(c) => one(self.constant(*c)?),
             Op::Null => one(self.ptr_type().const_null().into()),
             Op::AddrOfData(d) => one(self.address_of_data(*d)?.into()),
             Op::AddrOfFunc(f) => one(self.address_of_func(*f)?.into()),
             Op::AddrOfExtern(e) => one(self.externs[*e as usize].pointer().into()),
-            Op::AddrOfLocal(l) => one(self.local(*l)?.into()),
             Op::Copy(v) => one(self.value(*v)?),
             Op::Convert { value, to } => one(self.emit_convert(*value, *to)?),
             Op::Bitcast { value, to } => one(self.emit_bitcast(*value, *to)?),
@@ -952,15 +980,18 @@ impl<'ctx, 'm, 'a> Lowerer<'ctx, 'm, 'a> {
         })
     }
 
-    fn emit_term(&self, term: &Term) -> Result<(), EmitError> {
+    fn emit_term(&mut self, f: &'a Function, cur: BlockId, term: &Term) -> Result<(), EmitError> {
         match term {
             Term::Br(b) => {
+                self.record_edge(f, cur, *b)?;
                 self.builder
                     .build_unconditional_branch(self.block(*b)?)
                     .map_err(|e| internal(format!("br: {e}")))?;
             }
             Term::BrIf { cond, then_, else_ } => {
-                let cond = self.as_int(self.value(*cond)?)?;
+                let cond = self
+                    .as_int(self.value(*cond)?)
+                    .map_err(|_| internal("br_if condition is not an integer"))?;
                 let test = self
                     .builder
                     .build_int_compare(
@@ -970,6 +1001,8 @@ impl<'ctx, 'm, 'a> Lowerer<'ctx, 'm, 'a> {
                         "br.cond",
                     )
                     .map_err(|e| internal(format!("br_if condition: {e}")))?;
+                self.record_edge(f, cur, *then_)?;
+                self.record_edge(f, cur, *else_)?;
                 self.builder
                     .build_conditional_branch(test, self.block(*then_)?, self.block(*else_)?)
                     .map_err(|e| internal(format!("br_if: {e}")))?;
@@ -980,16 +1013,20 @@ impl<'ctx, 'm, 'a> Lowerer<'ctx, 'm, 'a> {
                 cases,
                 default,
             } => {
-                let scrutinee = self.as_int(self.value(*on)?)?;
+                let scrutinee = self
+                    .as_int(self.value(*on)?)
+                    .map_err(|_| internal("switch scrutinee is not an integer"))?;
                 let ty = match ty {
                     Scalar::I32 => self.i32_type(),
                     Scalar::I64 => self.i64_type(),
                     _ => return Err(internal("switch scrutinee must be i32 or i64")),
                 };
-                let case_vals: Vec<(IntValue<'ctx>, BasicBlock<'ctx>)> = cases
-                    .iter()
-                    .map(|&(key, b)| Ok((ty.const_int(key as u64, true), self.block(b)?)))
-                    .collect::<Result<_, EmitError>>()?;
+                let mut case_vals: Vec<(IntValue<'ctx>, BasicBlock<'ctx>)> = Vec::new();
+                for &(key, b) in cases {
+                    self.record_edge(f, cur, b)?;
+                    case_vals.push((ty.const_int(key as u64, true), self.block(b)?));
+                }
+                self.record_edge(f, cur, *default)?;
                 self.builder
                     .build_switch(scrutinee, self.block(*default)?, &case_vals)
                     .map_err(|e| internal(format!("switch: {e}")))?;

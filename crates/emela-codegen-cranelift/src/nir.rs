@@ -1,10 +1,11 @@
-//! Lowering from the verified Emela NIR to Cranelift IR and an ELF object file.
+//! Lowering from the verified SSA Emela NIR to Cranelift IR and an ELF object file.
 //!
 //! Decisions made here (all observable behavior belongs in `spec/`):
 //!
-//! - Every NIR local gets one 8-byte, 8-byte-aligned explicit stack slot. Parameters are stored
-//!   into their slots at function entry; every local read loads from the slot and every local write
-//!   stores to it, so `Op::AddrOfLocal` hands out the very storage used by all other operations.
+//! - NIR is already in SSA form: every local is defined exactly once and dominates its uses. Each
+//!   SSA value is mapped directly to a Cranelift `ir::Value` (no stack slots or loads/stores for
+//!   locals), and each NIR `Op::Phi` becomes one Cranelift block parameter with the incoming
+//!   values passed on the corresponding branch.
 //! - `Ptr` is represented as `types::I64` (64-bit host) and `Ty::Pair` as two `types::I64` results,
 //!   matching the x86-64 System V C ABI for `em_bytes` (rax:rdx).
 //! - Externs referenced only by address (`Op::AddrOfExtern` or a data relocation) are declared as
@@ -13,7 +14,7 @@
 //!   turned into an import.
 
 use cranelift_codegen::ir::{
-    self, InstBuilder, MemFlagsData, StackSlotData, StackSlotKind, TrapCode,
+    self, BlockArg, InstBuilder, MemFlagsData, TrapCode,
     condcodes::{FloatCC, IntCC},
     types,
 };
@@ -24,8 +25,8 @@ use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 use cranelift_module::{DataDescription, Linkage, Module as ClModule};
 use cranelift_object::{ObjectBuilder, ObjectModule};
 use emela_nir::{
-    Callee, Const, ExternId, Inst, IntBinOp, Linkage as NirLinkage, Module, Op, Scalar, Sig,
-    Symbol, Term, Ty, UnOp, Value,
+    BlockId, Callee, Const, ExternId, Inst, IntBinOp, Linkage as NirLinkage, Module, Op, Scalar,
+    Sig, Symbol, Term, Ty, UnOp, Value,
 };
 
 use crate::{EmitError, EmitOptions};
@@ -357,12 +358,8 @@ fn op_values(op: &Op, out: &mut Vec<Value>) {
             out.extend_from_slice(args);
         }
         Op::Call { args, .. } => out.extend_from_slice(args),
-        Op::Const(_)
-        | Op::Null
-        | Op::AddrOfData(_)
-        | Op::AddrOfFunc(_)
-        | Op::AddrOfExtern(_)
-        | Op::AddrOfLocal(_) => {}
+        Op::Phi(incoming) => out.extend(incoming.iter().map(|&(_, v)| v)),
+        Op::Const(_) | Op::Null | Op::AddrOfData(_) | Op::AddrOfFunc(_) | Op::AddrOfExtern(_) => {}
     }
 }
 
@@ -377,8 +374,10 @@ fn term_values(term: &Term, out: &mut Vec<Value>) {
 
 struct Lowerer<'a> {
     f: &'a emela_nir::Function,
-    slots: Vec<ir::StackSlot>,
+    /// The Cranelift value of each SSA local, populated at its single definition.
+    values: Vec<Option<ir::Value>>,
     blocks: Vec<ir::Block>,
+    cur_block: BlockId,
     func_ids: &'a [cranelift_module::FuncId],
     data_ids: &'a [cranelift_module::DataId],
     ext_func_ids: &'a [Option<cranelift_module::FuncId>],
@@ -389,31 +388,18 @@ struct Lowerer<'a> {
 }
 
 impl<'a> Lowerer<'a> {
-    fn local_addr(&self, b: &mut FunctionBuilder<'_>, local: u32) -> ir::Value {
-        b.ins()
-            .stack_addr(types::I64, self.slots[local as usize], 0)
-    }
-
-    fn store_local(&self, b: &mut FunctionBuilder<'_>, local: u32, val: ir::Value) {
-        let addr = self.local_addr(b, local);
-        b.ins().store(MEM, val, addr, 0);
-    }
-
     fn value(&mut self, b: &mut FunctionBuilder<'_>, v: Value) -> Result<ir::Value, EmitError> {
         let out = match v {
-            Value::Local(l) => {
-                let ty = self.f.local_ty(l).ok_or_else(|| {
-                    internal(format!("fn `{}`: local #{l} out of range", self.f.name))
-                })?;
-                let cl_ty = cl_type(ty).ok_or_else(|| {
+            Value::Local(l) => self
+                .values
+                .get(l as usize)
+                .and_then(|v| *v)
+                .ok_or_else(|| {
                     internal(format!(
-                        "fn `{}`: local #{l} has no value type",
+                        "fn `{}`: local #{l} has no definition",
                         self.f.name
                     ))
-                })?;
-                let addr = self.local_addr(b, l);
-                b.ins().load(cl_ty, MEM, addr, 0)
-            }
+                })?,
             Value::Const(c) => self.constant(b, c),
             Value::Null => b.ins().iconst(types::I64, 0),
             Value::Data(d) => {
@@ -501,6 +487,7 @@ impl<'a> Lowerer<'a> {
     ) -> Result<(), EmitError> {
         let mut results: Vec<ir::Value> = Vec::with_capacity(dst.len());
         match op {
+            Op::Phi(_) => return Ok(()),
             Op::Const(c) => results.push(self.constant(b, *c)),
             Op::Null => results.push(b.ins().iconst(types::I64, 0)),
             Op::AddrOfData(d) => {
@@ -516,7 +503,6 @@ impl<'a> Lowerer<'a> {
                 results.push(b.ins().func_addr(types::I64, fr));
             }
             Op::AddrOfExtern(e) => results.push(self.value(b, Value::Extern(*e))?),
-            Op::AddrOfLocal(l) => results.push(self.local_addr(b, *l)),
             Op::Copy(v) => results.push(self.value(b, *v)?),
             Op::Convert { value, to } => {
                 let v = self.value(b, *value)?;
@@ -715,24 +701,54 @@ impl<'a> Lowerer<'a> {
             )));
         }
         for (&local, &val) in dst.iter().zip(&results) {
-            self.store_local(b, local, val);
+            self.values[local as usize] = Some(val);
         }
         Ok(())
+    }
+
+    /// Branch arguments for the phis at `target`, taken from the current block's incoming values.
+    fn phi_args(
+        &mut self,
+        b: &mut FunctionBuilder<'_>,
+        target: BlockId,
+    ) -> Result<Vec<BlockArg>, EmitError> {
+        let f = self.f;
+        let mut args = Vec::new();
+        for inst in &f.blocks[target as usize].insts {
+            let Inst::Assign {
+                op: Op::Phi(incoming),
+                ..
+            } = inst
+            else {
+                break;
+            };
+            let Some(&(_, val)) = incoming.iter().find(|(pred, _)| *pred == self.cur_block) else {
+                return Err(internal(format!(
+                    "fn `{}`: phi in b{target} missing incoming from b{}",
+                    f.name, self.cur_block
+                )));
+            };
+            args.push(BlockArg::Value(self.value(b, val)?));
+        }
+        Ok(args)
     }
 
     fn lower_term(&mut self, b: &mut FunctionBuilder<'_>, term: &Term) -> Result<(), EmitError> {
         match term {
             Term::Br(t) => {
-                b.ins().jump(self.blocks[*t as usize], &[]);
+                let args = self.phi_args(b, *t)?;
+                b.ins().jump(self.blocks[*t as usize], &args);
             }
             Term::BrIf { cond, then_, else_ } => {
                 let c = self.value(b, *cond)?;
+                let then_args = self.phi_args(b, *then_)?;
+                let else_args = self.phi_args(b, *else_)?;
                 b.ins().brif(
                     c,
                     self.blocks[*then_ as usize],
-                    &[],
+                    &then_args,
                     self.blocks[*else_ as usize],
-                    &[],
+                    &else_args,
                 );
             }
             Term::Switch {
@@ -751,12 +767,14 @@ impl<'a> Lowerer<'a> {
                 // Linear comparison chain; works for both i32 and i64 and for sparse keys.
                 for &(key, target) in cases {
                     let cmp = b.ins().icmp_imm_s(IntCC::Equal, scrutinee, key);
+                    let args = self.phi_args(b, target)?;
                     let next = b.create_block();
                     b.ins()
-                        .brif(cmp, self.blocks[target as usize], &[], next, &[]);
+                        .brif(cmp, self.blocks[target as usize], &args, next, &[]);
                     b.switch_to_block(next);
                 }
-                b.ins().jump(self.blocks[*default as usize], &[]);
+                let args = self.phi_args(b, *default)?;
+                b.ins().jump(self.blocks[*default as usize], &args);
             }
             Term::Return(values) => {
                 let vals = values
@@ -787,20 +805,8 @@ fn lower_function(
     cl: &mut ObjectModule,
 ) -> Result<(), EmitError> {
     let mut builder = FunctionBuilder::new(func, builder_ctx);
-    // All locals are 8-byte, 8-byte-aligned slots: runtime helpers receiving `AddrOfLocal` may
-    // treat them as `em_word *` regardless of the local's declared scalar type.
-    let slots: Vec<ir::StackSlot> = f
-        .locals
-        .iter()
-        .map(|_| {
-            builder.func.create_sized_stack_slot(StackSlotData::new(
-                StackSlotKind::ExplicitSlot,
-                8,
-                3,
-            ))
-        })
-        .collect();
     // Create the NIR entry first so it is Cranelift's `block0`, carrying the signature parameters.
+    // Each phi at a block start becomes one Cranelift block parameter.
     let entry = f.entry;
     let mut block_ids: Vec<Option<ir::Block>> = vec![None; f.blocks.len()];
     block_ids[entry as usize] = Some(builder.create_block());
@@ -810,11 +816,30 @@ fn lower_function(
         }
     }
     let blocks: Vec<ir::Block> = block_ids.into_iter().map(Option::unwrap).collect();
+    builder.append_block_params_for_function_params(blocks[entry as usize]);
+    let func_params: Vec<ir::Value> = builder.block_params(blocks[entry as usize]).to_vec();
+    let mut values: Vec<Option<ir::Value>> = vec![None; f.locals.len()];
+    for (bi, block) in f.blocks.iter().enumerate() {
+        for inst in &block.insts {
+            let Inst::Assign {
+                dst,
+                op: Op::Phi(_),
+            } = inst
+            else {
+                break;
+            };
+            let ty = cl_type(f.local_ty(dst[0]).expect("phi local in range"))
+                .expect("phi has a scalar type");
+            let param = builder.append_block_param(blocks[bi], ty);
+            values[dst[0] as usize] = Some(param);
+        }
+    }
 
     let mut lower = Lowerer {
         f,
-        slots,
+        values,
         blocks: blocks.clone(),
+        cur_block: entry,
         func_ids,
         data_ids,
         ext_func_ids,
@@ -824,22 +849,20 @@ fn lower_function(
         fmod_id: None,
     };
 
-    // Emit the effective entry first so Cranelift's layout puts it at `entry_block`.
-    let mut order = vec![entry as usize];
-    order.extend((0..f.blocks.len()).filter(|&i| i != entry as usize));
-    for bi in order {
-        let block = &f.blocks[bi];
-        let cl_block = blocks[bi];
-        if bi as u32 == entry {
-            builder.append_block_params_for_function_params(cl_block);
-            builder.switch_to_block(cl_block);
+    // Emit blocks in dominator-tree preorder so that every dominating definition is lowered before
+    // any of its uses (NIR block indices need not follow the dominator order, e.g. state-machine
+    // resume blocks are created before the dispatch blocks that dominate them).
+    let order = emela_nir::dom_preorder(f);
+    for &bi in &order {
+        let block = &f.blocks[bi as usize];
+        let cl_block = blocks[bi as usize];
+        lower.cur_block = bi;
+        builder.switch_to_block(cl_block);
+        if bi == entry {
             // NIR invariant: parameters are locals `0..sig.params.len()`.
-            for i in 0..f.sig.params.len() {
-                let val = builder.block_params(cl_block)[i];
-                lower.store_local(&mut builder, i as u32, val);
+            for (i, &val) in func_params.iter().enumerate() {
+                lower.values[i] = Some(val);
             }
-        } else {
-            builder.switch_to_block(cl_block);
         }
         for inst in &block.insts {
             let Inst::Assign { dst, op } = inst;

@@ -10,9 +10,10 @@
 //!   Every aggregate Emela value is a `Ptr` to a heap object laid out according to the fixed
 //!   runtime ABI (`emela_runtime.h`). The C backend's by-value struct representation is a local
 //!   optimisation and is deliberately absent here.
-//! - **Functions** have function-wide typed mutable locals and a CFG of basic blocks. Lowering
-//!   resolves LIR's structured statements, RC, defect/failure landings and state-machine resume
-//!   points into explicit edges once, in [`lower`].
+//! - **Functions** are in SSA form: typed values with a single definition dominated by all uses,
+//!   `Op::Phi` at block starts to merge control flow, and a CFG of basic blocks. Lowering resolves
+//!   LIR's structured statements, RC, defect/failure landings and state-machine resume points into
+//!   explicit edges and SSA once, in [`lower`].
 //! - **Data objects** are byte arrays with symbol relocations, so descriptors, static objects,
 //!   string literals, constant cells and the scheduler table are emitted as ELF data by each
 //!   backend. No program-specific C glue is needed.
@@ -27,11 +28,13 @@ mod ir;
 mod layout;
 mod lower;
 mod names;
+mod ssa;
 mod verify;
 
 pub use dump::dump;
 pub use ir::*;
 pub use lower::{Output, Run, lower};
+pub use ssa::dom_preorder;
 pub use verify::{VerifyError, verify};
 
 /// Why a program cannot be lowered to NIR.

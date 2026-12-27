@@ -41,3 +41,73 @@ fn rejects_type_mismatch() {
     m.add_function(fb.finish());
     assert!(verify(&m).is_err());
 }
+
+#[test]
+fn rejects_duplicate_definition() {
+    let mut fb = FunctionBuilder::new("f", Linkage::Internal, Sig::new([], Ty::I32));
+    let a = fb.local(Ty::I32);
+    fb.op(vec![a], Op::Const(Const::I32(1)));
+    fb.op(vec![a], Op::Const(Const::I32(2)));
+    fb.ret(vec![Value::Local(a)]);
+    let mut m = Module::default();
+    m.add_function(fb.finish());
+    let errors = verify(&m).unwrap_err();
+    assert!(errors.iter().any(|e| e.message.contains("more than once")));
+}
+
+#[test]
+fn rejects_use_not_dominated_by_definition() {
+    let mut fb = FunctionBuilder::new("f", Linkage::Internal, Sig::new([Ty::I32], Ty::I32));
+    let arg = fb.param(0);
+    let then_b = fb.block();
+    let else_b = fb.block();
+    let end_b = fb.block();
+    fb.br_if(Value::Local(arg), then_b, else_b);
+    let in_then = fb.local(Ty::I32);
+    fb.at(then_b);
+    fb.op(vec![in_then], Op::Const(Const::I32(1)));
+    fb.br(end_b);
+    fb.at(else_b);
+    fb.br(end_b);
+    fb.at(end_b);
+    // `in_then` is only defined on the then-path and does not dominate `end_b`.
+    fb.ret(vec![Value::Local(in_then)]);
+    let mut m = Module::default();
+    m.add_function(fb.finish());
+    let errors = verify(&m).unwrap_err();
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.message.contains("does not dominate"))
+    );
+}
+
+#[test]
+fn accepts_phi_at_merge_and_rejects_incomplete_phi() {
+    let build = |complete: bool| {
+        let mut fb = FunctionBuilder::new("f", Linkage::Internal, Sig::new([Ty::I32], Ty::I32));
+        let arg = fb.param(0);
+        let then_b = fb.block();
+        let else_b = fb.block();
+        let end_b = fb.block();
+        fb.br_if(Value::Local(arg), then_b, else_b);
+        fb.at(then_b);
+        let a = fb.i32(1);
+        fb.br(end_b);
+        fb.at(else_b);
+        let b = fb.i32(2);
+        fb.br(end_b);
+        fb.at(end_b);
+        let mut incoming = vec![(then_b, Value::Local(a))];
+        if complete {
+            incoming.push((else_b, Value::Local(b)));
+        }
+        let merged = fb.phi(Ty::I32, incoming);
+        fb.ret(vec![Value::Local(merged)]);
+        let mut m = Module::default();
+        m.add_function(fb.finish());
+        m
+    };
+    verify(&build(true)).unwrap();
+    assert!(verify(&build(false)).is_err());
+}

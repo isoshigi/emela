@@ -21,9 +21,10 @@ and emits an x86-64 Linux ELF object file with `TargetMachine`. Native target in
 
 ## Lowering decisions
 
-- Every function local gets an `alloca` in a dedicated entry block (so `Op::AddrOfLocal` always
-  has a stack address). Incoming parameters are stored into their allocas; `Value::Local` loads
-  from them. `mem2reg` at `OptLevel::Less`+ promotes allocas whose address is never taken.
+- NIR is in SSA form: each local is defined exactly once and dominates all its uses. Each local
+  maps directly to an LLVM SSA value (parameters to function parameters), and each `Op::Phi`
+  becomes an LLVM `phi` at the start of its block. No `alloca`s are emitted; `mem2reg` remains in
+  the pass pipeline at `OptLevel::Less`+ but has nothing to promote.
 - `Ty` mapping: `I32` → `i32`, `I64` → `i64`, `F64` → `double`, `Ptr` → opaque `ptr`, `Void` → no
   value, `Pair` → `{ i64, i64 }` (the `em_bytes` C struct returned in `rax:rdx` on x86-64 SysV).
 - `Op::Convert` zero-extends or truncates integers and uses `SIToFP` for int-to-double; pointer
