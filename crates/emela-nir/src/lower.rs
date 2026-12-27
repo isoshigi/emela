@@ -521,10 +521,28 @@ impl<'m> Lowerer<'m> {
             fb.func.entry = d;
         }
         fb.at(body_entry);
+        // NIR parameters are locals `0..sig.params.len()`. For a state machine, locals 0 and 1
+        // are `em_fr` and `em_in`, so LIR parameter `i` is local `2 + i`. Map by `VarId` rather
+        // than by position: closure conversion can allocate non-parameter variables before a
+        // lifted function's parameters.
+        let offset = usize::from(machine) * 2;
+        let param_locals: FxHashMap<VarId, LocalId> = f
+            .params
+            .iter()
+            .enumerate()
+            .map(|(i, &v)| (v, (offset + i) as LocalId))
+            .collect();
         let vars: Vec<LocalId> = f
             .vars
             .iter()
-            .map(|(_, v)| fb.local(nir_ty(self.core(), v.ty)))
+            .enumerate()
+            .map(|(l, (_, v))| {
+                let vid = VarId::from_raw(la_arena::RawIdx::from(l as u32));
+                match param_locals.get(&vid) {
+                    Some(&local) => local,
+                    None => fb.local(nir_ty(self.core(), v.ty)),
+                }
+            })
             .collect();
         let mut cx = Cx {
             f,
