@@ -1,0 +1,14 @@
+[package]
+name = "emela-backend-bench"
+description = "Evaluation harness comparing the LLVM and Cranelift LIR prototype backends"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+emela-core.workspace = true
+emela-lir.workspace = true
+emela-codegen-llvm = { path = "../emela-codegen-llvm" }
+emela-codegen-cranelift = { path = "../emela-codegen-cranelift" }
+tempfile.workspace = true
