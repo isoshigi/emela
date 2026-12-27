@@ -492,13 +492,20 @@ impl FunctionBuilder {
         self.func.param(i)
     }
 
-    /// Starts a new basic block and makes it current. The first block created is the entry.
+    /// Allocates a new basic block without changing the current block. The first block of a
+    /// function (created in [`FunctionBuilder::new`]) is its entry.
     pub fn block(&mut self) -> BlockId {
         let b = self.func.blocks.len() as BlockId;
         self.func.blocks.push(Block {
             insts: Vec::new(),
             term: Term::Unreachable,
         });
+        b
+    }
+
+    /// Allocates a new basic block and makes it current.
+    pub fn start_block(&mut self) -> BlockId {
+        let b = self.block();
         self.current = b;
         b
     }

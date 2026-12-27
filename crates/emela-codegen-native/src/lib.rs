@@ -72,7 +72,7 @@ pub fn link(
     for f in host_files {
         cmd.arg(PathBuf::from(f));
     }
-    cmd.arg("-o").arg(exe);
+    cmd.arg("-lm").arg("-o").arg(exe);
     let out = cmd.output().map_err(|e| e.to_string())?;
     if !out.status.success() {
         return Err(format!(

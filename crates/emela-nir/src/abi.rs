@@ -58,6 +58,7 @@ pub fn ext(m: &mut crate::Module, name: &str) -> ExternId {
             Sig::new([I32, I32], I32)
         }
         "em_nrt_ineg" => Sig::new([I32], I32),
+        "em_nrt_i32_to_i64" => Sig::new([I32], I64),
         "em_nrt_ladd" | "em_nrt_lsub" | "em_nrt_lmul" | "em_nrt_ldiv" | "em_nrt_lrem" => {
             Sig::new([I64, I64], I64)
         }

@@ -276,7 +276,8 @@ impl<'m> Lowerer<'m> {
             Builtin::Int64ShiftLeft | Builtin::UInt64ShiftLeft => named(self, cx, "em_lshl"),
             Builtin::Int64ShiftRight | Builtin::UInt64ShiftRight => named(self, cx, "em_lshr"),
             Builtin::Int64ShiftRightUnsigned => named(self, cx, "em_lushr"),
-            Builtin::Int64FromInt => cx.fb.convert(Scalar::I64, v(a[0])),
+            // NIR `Convert` zero-extends, so sign extension goes through the fixed runtime shim.
+            Builtin::Int64FromInt => self.ext_word(cx, "em_nrt_i32_to_i64", vec![v(a[0])]),
             Builtin::Int64ToString => named(self, cx, "em_int64_to_string"),
             Builtin::Int64ToInt => cx.fb.convert(Scalar::I32, v(a[0])),
             Builtin::Int64CheckedAdd => named(self, cx, "em_int64_checked_add"),

@@ -13,6 +13,9 @@
 #include "emela_runtime.h"
 #include <math.h>
 
+int32_t em_nrt_suspending(void) { return em_suspending ? 1 : 0; }
+int64_t em_nrt_i32_to_i64(int32_t x) { return (int64_t)x; }
+
 void em_nrt_dup(em_ref o) { em_dup(o); }
 void em_nrt_drop(em_ref o) { em_drop(o); }
 void em_nrt_drop_block(em_ref o) { em_drop_block(o); }
