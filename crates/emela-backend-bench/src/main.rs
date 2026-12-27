@@ -1,10 +1,16 @@
-//! Compares the LLVM and Cranelift NIR backends on the same synthetic LIR module.
+//! Compares the LLVM and Cranelift NIR backends on the same NIR module.
 //!
-//! Unlike the earlier LIR prototype benchmark, this measures the real shared pipeline:
-//! LIR → NIR (`emela-nir-lower`) → ELF object (each backend) → link with the fixed runtime
-//! (`emela-codegen-native::link`) → execution. Run with
-//! `cargo run -p emela-backend-bench --release` and paste the Markdown output into
-//! `docs/backend-evaluation.md`. All timings are host-dependent; record the machine and versions.
+//! Both modes measure the real shared pipeline: LIR → NIR (`emela-nir::lower`) → ELF object
+//! (each backend and optimisation level) → link with the fixed runtime → execution with
+//! `EMELA_LEAK_CHECK=1`.
+//!
+//! - `cargo run -p emela-backend-bench --release`: synthetic LIR module (all backends plus a C
+//!   baseline).
+//! - `cargo run -p emela-backend-bench --release -- real`: real Emela programs at every LLVM and
+//!   Cranelift optimisation level; `BENCH_PROGRAMS` selects corpus names or `.emel` paths.
+//!
+//! Paste the Markdown output into `docs/backend-evaluation.md`. All timings are host-dependent;
+//! record the machine, versions and load.
 
 use std::path::Path;
 use std::process::Command;
@@ -234,6 +240,10 @@ fn link_and_run(
 }
 
 fn main() {
+    if std::env::args().nth(1).as_deref() == Some("real") {
+        real_programs();
+        return;
+    }
     let lir = build_module(HELPERS);
     let c_source = equivalent_c(HELPERS);
     let dir = tempfile::tempdir().unwrap();
@@ -425,4 +435,268 @@ fn main() {
         rows.iter().all(|r| r.5 == first),
         "all backends must agree on the result"
     );
+}
+
+/// Measures real Emela corpus programs at every optimisation level of both backends.
+///
+/// `cargo run -p emela-backend-bench --release -- real` (optionally `BENCH_PROGRAMS=a,b,c`).
+/// Each program is lowered to NIR once; then every backend/opt-level combination emits an ELF
+/// object, links against the fixed runtime archive and runs with `EMELA_LEAK_CHECK=1`.
+fn real_programs() {
+    use emela_codegen_native::{Entry, Options, testkit};
+
+    let names: Vec<String> = std::env::var("BENCH_PROGRAMS")
+        .unwrap_or_else(|_| "array,array_compose,suspend_resume,core_numeric,unsigned".to_owned())
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect();
+    let programs = Path::new(env!("CARGO_MANIFEST_DIR")).join("../emela-codegen-c/tests/programs");
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("emela_runtime.c"),
+        emela_codegen_native::RUNTIME_C,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("emela_runtime.h"),
+        emela_codegen_native::RUNTIME_H,
+    )
+    .unwrap();
+    std::fs::write(dir.path().join("emela.h"), emela_codegen_native::EMELA_H).unwrap();
+    std::fs::write(
+        dir.path().join("emela_native_rt.c"),
+        emela_codegen_native::SHIM_C,
+    )
+    .unwrap();
+    std::fs::write(dir.path().join("helper.c"), testkit::HELPER).unwrap();
+
+    let archive = dir.path().join("libemela_rt.a");
+    let compile_obj = |src: &str, out: &str| {
+        let r = Command::new("cc")
+            .arg("-std=c11")
+            .arg("-fno-strict-aliasing")
+            .arg("-pthread")
+            .arg("-O2")
+            .arg("-I")
+            .arg(dir.path())
+            .arg("-c")
+            .arg(dir.path().join(src))
+            .arg("-o")
+            .arg(dir.path().join(out))
+            .output()
+            .unwrap();
+        assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+    };
+    compile_obj("emela_runtime.c", "runtime.o");
+    compile_obj("emela_native_rt.c", "shim.o");
+    compile_obj("helper.c", "helper.o");
+    let ar = Command::new("ar")
+        .arg("crs")
+        .arg(&archive)
+        .arg(dir.path().join("runtime.o"))
+        .arg(dir.path().join("shim.o"))
+        .arg(dir.path().join("helper.o"))
+        .output()
+        .unwrap();
+    assert!(ar.status.success());
+
+    println!("# Real-program opt-level comparison (NIR backends)\n");
+    println!(
+        "- Workload: {} corpus programs, `EMELA_LEAK_CHECK=1`; compile times are the best of {}, execution is the median of {} runs.\n",
+        names.len(),
+        ITERATIONS,
+        ITERATIONS
+    );
+    println!(
+        "| Program | Backend | LIR→NIR (ms) | NIR→object (ms) | Link (ms) | Object (B) | Exec (ms) | Expected |"
+    );
+    println!("|---|---|---:|---:|---:|---:|---:|---|");
+
+    let llvm_opts = [
+        ("LLVM none", emela_codegen_llvm::OptLevel::None),
+        ("LLVM less", emela_codegen_llvm::OptLevel::Less),
+        ("LLVM default (O2)", emela_codegen_llvm::OptLevel::Default),
+        (
+            "LLVM aggressive (O3)",
+            emela_codegen_llvm::OptLevel::Aggressive,
+        ),
+    ];
+    let cr_opts = [
+        ("Cranelift none", emela_codegen_cranelift::OptLevel::None),
+        ("Cranelift speed", emela_codegen_cranelift::OptLevel::Speed),
+        ("Cranelift size", emela_codegen_cranelift::OptLevel::Size),
+    ];
+
+    for name in &names {
+        let path = if name.contains('/') {
+            Path::new(name).to_owned()
+        } else {
+            programs.join(format!("{name}.emel"))
+        };
+        let src = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+            .replace(
+                "@external(c, \"./print.c\", \"emela_test_print\")",
+                "@external(c, \"emela_test_print\")",
+            );
+        let expected_output = std::fs::read_to_string(path.with_extension("expected"))
+            .ok()
+            .map(|expected| {
+                let (head, rest) = expected.split_once("\n--- stdout\n").unwrap();
+                let (stdout, stderr) = rest.split_once("--- stderr\n").unwrap();
+                let code: i32 = head
+                    .trim_start_matches("exit")
+                    .trim_start_matches([':', ' '])
+                    .parse()
+                    .unwrap();
+                (
+                    code,
+                    stdout.trim_end_matches('\n').to_owned(),
+                    stderr.trim_end_matches('\n').to_owned(),
+                )
+            });
+
+        let core = testkit::to_core(&src);
+        let prepared =
+            emela_codegen_native::prepare::prepare(&core, &Entry::Main, Options::default())
+                .unwrap_or_else(|e| panic!("{name}: prepare: {e:#?}"));
+        let (lower_t, nir) = time(ITERATIONS, || {
+            emela_nir::lower(&prepared.lir, &prepared.entry, &prepared.scheduler)
+                .unwrap_or_else(|e| panic!("{name}: lower: {e:?}"))
+                .nir
+        });
+
+        let mut results: Vec<(String, f64, f64, usize, f64, bool)> = Vec::new();
+        let mut run_one = |label: &str, compile_t: Duration, bytes: Vec<u8>| {
+            let tag: String = label
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric())
+                .collect();
+            let obj = dir.path().join(format!("{name}_{tag}.o"));
+            std::fs::write(&obj, &bytes).unwrap();
+            let exe = dir.path().join(format!("{name}_{tag}.bin"));
+            let link_start = Instant::now();
+            let out = Command::new("cc")
+                .arg("-O2")
+                .arg("-lm")
+                .arg(&obj)
+                .arg(&archive)
+                .arg("-o")
+                .arg(&exe)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "link {name}/{label}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let link_t = link_start.elapsed();
+
+            let mut times = Vec::with_capacity(ITERATIONS);
+            let mut got = None;
+            for _ in 0..ITERATIONS {
+                let start = Instant::now();
+                let r = Command::new(&exe)
+                    .env("EMELA_LEAK_CHECK", "1")
+                    .output()
+                    .unwrap();
+                times.push(start.elapsed());
+                got = Some((
+                    r.status.code().unwrap_or(-1),
+                    String::from_utf8_lossy(&r.stdout)
+                        .trim_end_matches('\n')
+                        .to_owned(),
+                    String::from_utf8_lossy(&r.stderr)
+                        .trim_end_matches('\n')
+                        .to_owned(),
+                ));
+            }
+            times.sort();
+            let ok = match &expected_output {
+                Some(e) => got.as_ref() == Some(e),
+                None => true,
+            };
+            results.push((
+                label.to_owned(),
+                ms(compile_t),
+                ms(link_t),
+                bytes.len(),
+                ms(times[ITERATIONS / 2]),
+                ok,
+            ));
+        };
+
+        for (label, opt) in llvm_opts {
+            let (t, bytes) = time(ITERATIONS, || {
+                emela_codegen_llvm::emit(&nir, &emela_codegen_llvm::EmitOptions { opt })
+                    .unwrap_or_else(|e| panic!("{name}/{label}: emit: {e}"))
+            });
+            run_one(label, t, bytes);
+        }
+        for (label, opt) in cr_opts {
+            let (t, bytes) = time(ITERATIONS, || {
+                emela_codegen_cranelift::emit(&nir, &emela_codegen_cranelift::EmitOptions { opt })
+                    .unwrap_or_else(|e| panic!("{name}/{label}: emit: {e}"))
+            });
+            run_one(label, t, bytes);
+        }
+
+        for (label, compile_t, link_t, size, exec, ok) in &results {
+            println!(
+                "| {} | {} | {:.2} | {:.2} | {:.2} | {} | {:.2} | {} |",
+                name,
+                label,
+                ms(lower_t),
+                compile_t,
+                link_t,
+                size,
+                exec,
+                if *ok { "ok" } else { "MISMATCH" }
+            );
+        }
+        assert!(results.iter().all(|r| r.5), "{name}: output mismatch");
+        if expected_output.is_none() {
+            // Without a checked-in `.expected`, all backends must agree with each other.
+            let baseline = Command::new(dir.path().join(format!("{name}_LLVMdefaultO2.bin")))
+                .env("EMELA_LEAK_CHECK", "1")
+                .output()
+                .unwrap();
+            let baseline = (
+                baseline.status.code().unwrap_or(-1),
+                String::from_utf8_lossy(&baseline.stdout)
+                    .trim_end_matches('\n')
+                    .to_owned(),
+                String::from_utf8_lossy(&baseline.stderr)
+                    .trim_end_matches('\n')
+                    .to_owned(),
+            );
+            let tags = [
+                "LLVMnone",
+                "LLVMless",
+                "LLVMdefaultO2",
+                "LLVMaggressiveO3",
+                "Craneliftnone",
+                "Craneliftspeed",
+                "Craneliftsize",
+            ];
+            for tag in tags {
+                let out = Command::new(dir.path().join(format!("{name}_{tag}.bin")))
+                    .env("EMELA_LEAK_CHECK", "1")
+                    .output()
+                    .unwrap();
+                let got = (
+                    out.status.code().unwrap_or(-1),
+                    String::from_utf8_lossy(&out.stdout)
+                        .trim_end_matches('\n')
+                        .to_owned(),
+                    String::from_utf8_lossy(&out.stderr)
+                        .trim_end_matches('\n')
+                        .to_owned(),
+                );
+                assert_eq!(got, baseline, "{name}/{tag}: output mismatch");
+            }
+        }
+    }
 }
