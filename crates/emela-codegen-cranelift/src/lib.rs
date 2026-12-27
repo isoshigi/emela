@@ -1,11 +1,12 @@
-//! Minimal Cranelift backend prototype for the Emela LIR.
+//! Cranelift backend for the verified Emela NIR.
 //!
-//! [`compile`] lowers a [`emela_lir::Module`] (Flow or any later stage) to Cranelift IR and emits
-//! a native ELF object file for the host, so a caller can link it with `cc` and run it. Only a
-//! scalar subset of the LIR is implemented; everything else returns [`Error::Unsupported`].
-//! See `README.md` for the supported subset and the design decisions.
+//! [`emit`] compiles an [`emela_nir::Module`] to a host-native ELF object file carrying all
+//! functions, data objects and external linkage symbols. The older LIR prototype API
+//! ([`compile`], [`compile_with_opt`], [`compile_ir`], [`Output`], [`Error`]) is retained for
+//! `emela-backend-bench` at the evaluation commit. See `README.md` for the lowering decisions.
 
 mod lower;
+mod nir;
 
 use cranelift_codegen::ir;
 use cranelift_codegen::isa::{self, CallConv};
@@ -68,12 +69,46 @@ pub(crate) fn ix<T>(id: la_arena::Idx<T>) -> usize {
     u32::from(id.into_raw()) as usize
 }
 
-/// Cranelift optimisation level used by [`compile_with_opt`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Cranelift optimisation level.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum OptLevel {
     None,
+    #[default]
     Speed,
     Size,
+}
+
+/// Options for [`emit`].
+#[derive(Debug, Clone, Default)]
+pub struct EmitOptions {
+    pub opt: OptLevel,
+}
+
+/// Why compiling an NIR module with this backend failed.
+#[derive(Debug)]
+pub enum EmitError {
+    /// A valid NIR construct this backend cannot lower yet.
+    Unsupported { feature: String, detail: String },
+    /// A malformed NIR module or a bug in this backend.
+    Internal(String),
+}
+
+impl std::fmt::Display for EmitError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            EmitError::Unsupported { feature, detail } => {
+                write!(f, "unsupported NIR feature `{feature}`: {detail}")
+            }
+            EmitError::Internal(msg) => write!(f, "internal error in Cranelift NIR backend: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for EmitError {}
+
+/// Compile a verified [`emela_nir::Module`] to a native ELF object file.
+pub fn emit(module: &emela_nir::Module, options: &EmitOptions) -> Result<Vec<u8>, EmitError> {
+    nir::emit(module, options)
 }
 
 impl OptLevel {
