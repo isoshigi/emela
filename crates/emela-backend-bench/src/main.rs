@@ -643,6 +643,101 @@ fn real_programs() {
             run_one(label, t, bytes);
         }
 
+        // C baseline: Core → C source (`emela_codegen_c::compile`) → `cc -O2 -c`. Its compile
+        // column is the sum of both steps, unlike NIR's shared lowering plus backend emission.
+        let (gen_t, c_out) = time(ITERATIONS, || {
+            emela_codegen_c::compile(&core, &emela_codegen_c::Entry::Main)
+                .unwrap_or_else(|e| panic!("{name}: C compile: {e:?}"))
+        });
+        let c_src = dir.path().join(format!("{name}_equiv.c"));
+        std::fs::write(&c_src, &c_out.main).unwrap();
+        let mut c_bundled_objs = Vec::new();
+        for (i, (path, contents)) in c_out.bundled.iter().enumerate() {
+            let target = dir.path().join("bundled").join(path);
+            std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+            std::fs::write(&target, contents).unwrap();
+            let obj = dir.path().join(format!("{name}_bundled{i}.o"));
+            let r = Command::new("cc")
+                .arg("-std=c11")
+                .arg("-fno-strict-aliasing")
+                .arg("-pthread")
+                .arg("-O2")
+                .arg("-I")
+                .arg(dir.path())
+                .arg("-c")
+                .arg(&target)
+                .arg("-o")
+                .arg(&obj)
+                .output()
+                .unwrap();
+            assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+            c_bundled_objs.push(obj);
+        }
+        let c_obj = dir.path().join(format!("{name}_CbaselineO2.o"));
+        let (cc_t, _) = time(ITERATIONS, || {
+            let r = Command::new("cc")
+                .arg("-std=c11")
+                .arg("-fno-strict-aliasing")
+                .arg("-pthread")
+                .arg("-O2")
+                .arg("-I")
+                .arg(dir.path())
+                .arg("-c")
+                .arg(&c_src)
+                .arg("-o")
+                .arg(&c_obj)
+                .output()
+                .unwrap();
+            assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+        });
+        let exe = dir.path().join(format!("{name}_CbaselineO2.bin"));
+        let link_start = Instant::now();
+        let mut cmd = Command::new("cc");
+        cmd.arg("-O2").arg("-lm").arg(&c_obj);
+        for obj in &c_bundled_objs {
+            cmd.arg(obj);
+        }
+        cmd.arg(&archive).arg("-o").arg(&exe);
+        let out = cmd.output().unwrap();
+        assert!(
+            out.status.success(),
+            "link {name}/C: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let link_t = link_start.elapsed();
+        let mut times = Vec::with_capacity(ITERATIONS);
+        let mut got = None;
+        for _ in 0..ITERATIONS {
+            let start = Instant::now();
+            let r = Command::new(&exe)
+                .env("EMELA_LEAK_CHECK", "1")
+                .output()
+                .unwrap();
+            times.push(start.elapsed());
+            got = Some((
+                r.status.code().unwrap_or(-1),
+                String::from_utf8_lossy(&r.stdout)
+                    .trim_end_matches('\n')
+                    .to_owned(),
+                String::from_utf8_lossy(&r.stderr)
+                    .trim_end_matches('\n')
+                    .to_owned(),
+            ));
+        }
+        times.sort();
+        let ok = match &expected_output {
+            Some(e) => got.as_ref() == Some(e),
+            None => true,
+        };
+        results.push((
+            format!("C baseline (gen {:.1} + cc {:.1})", ms(gen_t), ms(cc_t)),
+            ms(gen_t) + ms(cc_t),
+            ms(link_t),
+            std::fs::metadata(&c_obj).unwrap().len() as usize,
+            ms(times[ITERATIONS / 2]),
+            ok,
+        ));
+
         for (label, compile_t, link_t, size, exec, ok) in &results {
             println!(
                 "| {} | {} | {:.2} | {:.2} | {:.2} | {} | {:.2} | {} |",
@@ -680,6 +775,7 @@ fn real_programs() {
                 "Craneliftnone",
                 "Craneliftspeed",
                 "Craneliftsize",
+                "CbaselineO2",
             ];
             for tag in tags {
                 let out = Command::new(dir.path().join(format!("{name}_{tag}.bin")))

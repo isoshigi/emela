@@ -90,30 +90,34 @@ LLVM 側の残り 1 件は、浮動小数点の `CmpOp::Ne`（IEEE の `!=`、Na
 
 ### 実プログラムの opt レベル別計測
 
-`cargo run -p emela-backend-bench --release -- real` で、実 Emela プログラムを Core→NIR→object→link→実行（いずれも `EMELA_LEAK_CHECK=1`）し、LLVM `{none, less, default<O2>, aggressive<O3>}` と Cranelift `{none, speed, size}` の全レベルを比較できます（`BENCH_PROGRAMS` で対象を指定可能）。
+`cargo run -p emela-backend-bench --release -- real` で、実 Emela プログラムを Core→NIR→object→link→実行（いずれも `EMELA_LEAK_CHECK=1`）し、LLVM `{none, less, default<O2>, aggressive<O3>}`、Cranelift `{none, speed, size}`、および **C バックエンド基準（`emela_codegen_c::compile` → `cc -O2 -c`）** を比較できます（`BENCH_PROGRAMS` で対象を指定可能）。C のコンパイル時間は Core→C 生成と `cc -O2 -c` の合計で、括弧内に内訳を添えます。計測時 load average は約 47。
 
-コーパスの小規模プログラム 5 件（`array`, `array_compose`, `suspend_resume`, `core_numeric`, `unsigned`）は全 35 組が期待出力と一致しましたが、実行時間は 1〜2 ms 程度でプロセス起動・ランタイム初期化が支配的でした。そこで計算量の大きい 2 プログラム（エントロピーを宿主関数 `half32` から得て定数畳み込みを防いだもの）で opt レベルの差を測りました。
+コーパスの小規模プログラム 5 件（`array`, `array_compose`, `suspend_resume`, `core_numeric`, `unsigned`）は全 40 組が期待出力と一致しましたが、実行時間は 1〜3 ms 程度でプロセス起動・ランタイム初期化が支配的でした。一方コンパイル時間の差は明確で、C 基準の `cc -O2 -c` は生成 C が大きいため **1.14〜3.23 s**（例: `array_compose` は生成 37.7 ms + cc 3195.9 ms）かかり、LLVM `default`（0.21〜0.72 s）、Cranelift `speed`（0.06〜0.21 s）より大幅に遅いです。
+
+計算量の大きい 2 プログラム（エントロピーを宿主関数 `half32` から得て定数畳み込みを防いだもの）で opt レベルと C 基準を比較しました。
 
 | プログラム | Backend | LIR→NIR (ms) | NIR→object (ms) | Link (ms) | Object (B) | Exec (ms) |
 |---|---|---:|---:|---:|---:|---:|
-| ループ中心（`hot(20000)` × 10） | LLVM none | 0.03 | 1.34 | 31.63 | 3848 | 10.52 |
-| 同上 | LLVM less | 0.03 | 12.42 | 31.86 | 2488 | 1.54 |
-| 同上 | LLVM default (O2) | 0.03 | 11.25 | 33.59 | 2000 | 1.47 |
-| 同上 | LLVM aggressive (O3) | 0.03 | 17.02 | 32.55 | 2488 | 1.42 |
-| 同上 | Cranelift none | 0.03 | 1.10 | 32.23 | 3664 | 9.97 |
-| 同上 | Cranelift speed | 0.03 | 1.53 | 33.07 | 3440 | 9.03 |
-| 同上 | Cranelift size | 0.03 | 1.70 | 32.73 | 3440 | 9.49 |
-| 配列中心（`Array.map` × 2 + `sort` + `fold`、6000 要素） | LLVM none | 0.16 | 4.21 | 33.23 | 16200 | 3.93 |
-| 同上 | LLVM less | 0.16 | 27.54 | 32.20 | 6408 | 2.36 |
-| 同上 | LLVM default (O2) | 0.16 | 30.30 | 32.37 | 6424 | 2.97 |
-| 同上 | LLVM aggressive (O3) | 0.16 | 32.98 | 33.02 | 6440 | 2.67 |
-| 同上 | Cranelift none | 0.16 | 4.41 | 35.46 | 16112 | 5.52 |
-| 同上 | Cranelift speed | 0.16 | 6.47 | 33.18 | 14472 | 3.60 |
-| 同上 | Cranelift size | 0.16 | 6.14 | 31.53 | 14472 | 3.87 |
+| ループ中心（`hot(20000)` × 10） | LLVM none | 0.02 | 1.17 | 25.69 | 3848 | 8.34 |
+| 同上 | LLVM less | 0.02 | 9.22 | 25.19 | 2488 | 1.15 |
+| 同上 | LLVM default (O2) | 0.02 | 8.81 | 25.22 | 2000 | 1.17 |
+| 同上 | LLVM aggressive (O3) | 0.02 | 12.90 | 24.88 | 2488 | 1.11 |
+| 同上 | Cranelift none | 0.02 | 1.08 | 25.15 | 3664 | 8.40 |
+| 同上 | Cranelift speed | 0.02 | 1.40 | 24.99 | 3440 | 8.38 |
+| 同上 | Cranelift size | 0.02 | 1.40 | 24.83 | 3440 | 8.42 |
+| 同上 | **C baseline (`cc -O2`, gen 0.3 + cc 37.3)** | - | 37.52 | 23.88 | 2592 | **0.84** |
+| 配列中心（`Array.map` × 2 + `sort` + `fold`、6000 要素） | LLVM none | 0.10 | 3.38 | 25.49 | 16200 | 3.26 |
+| 同上 | LLVM less | 0.10 | 23.16 | 25.56 | 6408 | 2.11 |
+| 同上 | LLVM default (O2) | 0.10 | 26.04 | 24.91 | 6424 | 2.08 |
+| 同上 | LLVM aggressive (O3) | 0.10 | 26.00 | 25.83 | 6440 | 2.11 |
+| 同上 | Cranelift none | 0.10 | 4.26 | 25.29 | 16112 | 3.28 |
+| 同上 | Cranelift speed | 0.10 | 5.35 | 25.40 | 14472 | 2.95 |
+| 同上 | Cranelift size | 0.10 | 5.37 | 24.51 | 14472 | 2.95 |
+| 同上 | **C baseline (`cc -O2`, gen 1.7 + cc 150.3)** | - | 152.00 | 25.31 | 9160 | **1.41** |
 
-- **LLVM**: `none` → `less` で関数間インライン化と `mem2reg` が効き、ループ中心の実行が 10.52 ms → 1.54 ms（約 6.8 倍）、オブジェクトも 3848 B → 2488 B に縮小。`default` / `aggressive` はこれ以上ほぼ伸びず、コンパイル時間のみ増える（`less` 12.42 ms → `aggressive` 17.02 ms）。配列中心でも `none` → `less` が 3.93 ms → 2.36 ms、16200 B → 6408 B。
-- **Cranelift**: `none` → `speed` でループ 9.97 ms → 9.03 ms、配列 5.52 ms → 3.60 ms と改善するが、LLVM `less` 以上には及ばない（ループで約 6 倍差）。`size` は `speed` とほぼ同一のオブジェクトサイズ・実行時間。コンパイルは 1〜6 ms と LLVM 最適化レベルより大幅に速い。
-- 結論として、**LLVM `default<O2>` が実行性能・コードサイズのバランスで最良**。`less` との差は小さく、実プログラムでは `default` を選ぶ利点が主にコンパイル時間の増加として現れます。Cranelift はコンパイル速度を優先する選択肢です。
+- **C 基準**: 実プログラムの実行は最も速い（ループ 0.84 ms、配列 1.41 ms）。C の by-value 構造体最適化と gcc の最適化が効いています。ただしコンパイルは 37.52 / 152.00 ms と LLVM `default`（8.81 / 26.04 ms）の 4〜6 倍、Cranelift `speed`（1.40 / 5.35 ms）の 27〜28 倍遅く、オブジェクトサイズも LLVM `default` より大きいです。合成 LIR ベンチで LLVM O2 が C 基準を上回っていたのは、C 側が手書きの等価 C であり、実プログラムの生成 C とは条件が異なるためです。
+- **LLVM**: `none` → `less` で関数間インライン化と `mem2reg` が効き、ループ中心の実行が 8.34 ms → 1.15 ms（約 7.3 倍）、オブジェクトも 3848 B → 2488 B に縮小。`default` / `aggressive` はこれ以上ほぼ伸びず、コンパイル時間のみ増えます。実行は C 基準に近く（1.17 vs 0.84 ms、2.08 vs 1.41 ms）、オブジェクトは C より小さいです。
+- **Cranelift**: `none` → `speed` で配列 3.28 ms → 2.95 ms と改善しますが、ループ中心では 8.40 → 8.38 ms とほぼ変わりません（関数境界を跨ぐ呼び出しが残るため）。LLVM `default` より遅い一方、コンパイルは 1〜6 ms と最速です。
 
 ### 保守性・運用
 
@@ -124,7 +128,7 @@ LLVM 側の残り 1 件は、浮動小数点の `CmpOp::Ne`（IEEE の `!=`、Na
 
 ## 判断と次のステップ
 
-1. 実行性能とコードサイズを重視するなら LLVM（`default<O2>` で C 基準を 3 倍以上上回り、実プログラムでも `less` とほぼ同等の実行性能）。運用コストとして LLVM ツールチェーンの導入・追従が必要。
-2. ビルドの自己完結性・依存の軽さ・コンパイル速度を重視するなら Cranelift（`speed` で 1〜6 ms）。ただし関数間最適化が弱く、ループ中心の実プログラムでは LLVM O2 より約 6 倍遅い。
+1. 既存の C バックエンドは実プログラムの実行が最速だが、生成 C が大きくコンパイルが遅い（1〜3 s）。LLVM `default<O2>` は実行が C に近く、コンパイルが 4〜6 倍速くオブジェクトも小さいため、**実行・コンパイルの総合バランスで最良**。運用コストとして LLVM ツールチェーンの導入・追従が必要。
+2. ビルドの自己完結性・依存の軽さ・コンパイル速度を重視するなら Cranelift（`speed` で 1〜6 ms）。ただし関数間最適化が弱く、ループ中心の実プログラムでは LLVM O2 / C より大幅に遅い。
 3. 共有 Lowering の RC / ABI 不均衡は解消し、C コーパスの実行可能 178 件すべてでリークチェック込みパリティを達成しました。
 4. 次の候補は、デバッグ情報、ホスト C ファイルを伴う残り 10 件の end-to-end 対応、CLI / `--target` 統合（仕様上の観測動作になるため proposal が必要）です。

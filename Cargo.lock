@@ -581,6 +581,7 @@ dependencies = [
 name = "emela-backend-bench"
 version = "0.29.3"
 dependencies = [
+ "emela-codegen-c",
  "emela-codegen-cranelift",
  "emela-codegen-llvm",
  "emela-codegen-native",

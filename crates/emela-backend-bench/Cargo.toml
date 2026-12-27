@@ -11,6 +11,7 @@ emela-core.workspace = true
 emela-lir.workspace = true
 emela-nir = { path = "../emela-nir" }
 emela-codegen-native = { path = "../emela-codegen-native" }
+emela-codegen-c = { path = "../emela-codegen-c" }
 emela-codegen-llvm = { path = "../emela-codegen-llvm" }
 emela-codegen-cranelift = { path = "../emela-codegen-cranelift" }
 tempfile.workspace = true
