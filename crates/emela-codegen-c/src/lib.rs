@@ -13,10 +13,10 @@
 //! (`Rootstock.Kernel`) and calls it (`em_sched`). `suspend fn` external functions complete a task later, through the runtime's event loop ([`EMELA_H`], spec 12.6). There are
 //! no callbacks to host functions; reaching one is a [`CError`].
 
-mod check;
+pub mod check;
 mod emit;
 mod layout;
-mod names;
+pub mod names;
 mod symbols;
 mod writer;
 

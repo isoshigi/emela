@@ -4,7 +4,7 @@ use std::fmt::Write as _;
 
 /// A C identifier for the IR function `index` named `name`: `e12_show_List_Int_`. The index makes
 /// it unique; the name is for reading.
-pub(crate) fn function(index: usize, name: &str) -> String {
+pub fn function(index: usize, name: &str) -> String {
     let mut out = format!("e{index}_");
     for c in name.chars().take(48) {
         out.push(if c.is_ascii_alphanumeric() { c } else { '_' });
@@ -13,7 +13,7 @@ pub(crate) fn function(index: usize, name: &str) -> String {
 }
 
 /// Whether `name` can be used as a C identifier (a host function name, spec 12.1).
-pub(crate) fn is_c_identifier(name: &str) -> bool {
+pub fn is_c_identifier(name: &str) -> bool {
     let mut chars = name.chars();
     chars
         .next()
@@ -23,7 +23,7 @@ pub(crate) fn is_c_identifier(name: &str) -> bool {
 
 /// A C string literal holding exactly `bytes`. Bytes other than printable ASCII are written as
 /// three-digit octal escapes, which cannot run into the following characters.
-pub(crate) fn string_literal(bytes: &[u8]) -> String {
+pub fn string_literal(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len() + 2);
     out.push('"');
     for &b in bytes {
@@ -42,7 +42,7 @@ pub(crate) fn string_literal(bytes: &[u8]) -> String {
     out
 }
 
-pub(crate) fn int32(n: i32) -> String {
+pub fn int32(n: i32) -> String {
     if n == i32::MIN {
         "(-2147483647 - 1)".to_owned()
     } else {
@@ -50,7 +50,7 @@ pub(crate) fn int32(n: i32) -> String {
     }
 }
 
-pub(crate) fn int64(n: i64) -> String {
+pub fn int64(n: i64) -> String {
     if n == i64::MIN {
         "(-INT64_C(9223372036854775807) - 1)".to_owned()
     } else {
@@ -58,7 +58,7 @@ pub(crate) fn int64(n: i64) -> String {
     }
 }
 
-pub(crate) fn float(x: f64) -> String {
+pub fn float(x: f64) -> String {
     if x.is_nan() {
         "(0.0 / 0.0)".to_owned()
     } else if x.is_infinite() {

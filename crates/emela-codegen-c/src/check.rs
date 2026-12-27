@@ -10,7 +10,7 @@ use crate::{CError, CErrorKind};
 
 /// Every construct reachable from the entry (the module holds only reachable functions after
 /// monomorphisation) that the native target cannot compile yet.
-pub(crate) fn unsupported(m: &Module) -> Vec<CError> {
+pub fn unsupported(m: &Module) -> Vec<CError> {
     let mut found = Found::default();
     for (_, f) in m.functions.iter() {
         if let Some(ext) = &f.external {
@@ -66,6 +66,6 @@ fn external(m: &Module, f: &Function, found: &mut Found) {
 
 /// The source name of an IR function: without the suffixes of generated functions (`$closure0`)
 /// and monomorphized copies (`[Int]`).
-pub(crate) fn display_name(name: &str) -> &str {
+pub fn display_name(name: &str) -> &str {
     name.split(['$', '[']).next().unwrap_or(name)
 }
