@@ -52,8 +52,9 @@ LIR (after lowering; heap passes after reference counting)
                     Suspension frame pruning is reserved.
 Lowering and code generation
   6 representation  string concat, value records (on by default in the
-                    WASM backend since E1 step 6), unboxed arrays (opt-in,
-                    E2), tagging, dead code and import pruning, switches
+                    WASM backend since E1 step 6 and in both native NIR
+                    backends), unboxed arrays (opt-in, E2), tagging, dead
+                    code and import pruning, switches
 Runtime
   A fixed implementation of reference counting, allocation, strings and
   the scheduler. It is not an optimisation layer: no JIT, no runtime
@@ -76,6 +77,16 @@ function or operation, or of a call that may suspend, and a function value passe
 operation together with its parameters and result. Array elements stay boxed unless the opt-in E2
 `aggregate_arrays` stores an all-scalar element inline. `WasmOptions::boxed()` selects the
 representation from before E1 step 6.
+
+The native backends share this representation in `emela-nir`: `values::Values` decides which Core
+types are `Ty::Agg` (all-scalar, non-recursive records and tuples, excluding the same boundaries
+plus the fixed C ABI of scheduler callbacks, roots, externals, constants and error shows), and
+both LLVM and Cranelift lower each aggregate as one scalar SSA value per leaf. Where a reference
+is needed, NIR allocates a box with `value_size = 8 * leaves.len()` and `refs` all false, writing
+one 8-byte word per leaf (zero-extending a 32-bit scalar, bitcasting a float or pointer), which
+matches the C backend's `em_box_value`; reading a box back unboxes it. An aggregate with more than
+two leaves stays boxed because Cranelift's x86-64 ABI cannot return more than two scalar values
+in registers.
 
 In the WASM and C backends, the result of a function passed to an operation with type parameters of
 its own (`start[A]` of `Tasks`) stays boxed as well: the operation has one implementation, which

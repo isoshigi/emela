@@ -185,6 +185,7 @@ pub(crate) fn construct(f: Function) -> Function {
                 Ty::I64 => Op::Const(Const::I64(0)),
                 Ty::F64 => Op::Const(Const::F64Bits(0)),
                 Ty::Ptr => Op::Null,
+                Ty::Agg(id) => Op::AggZero(id),
                 ty => unreachable!("SSA local #{v} has type {}", ty.name()),
             };
             out_blocks[f.entry as usize].insts.push(Inst::Assign {
@@ -419,7 +420,18 @@ fn collect_uses(op: &Op, out: &mut [u64]) {
                 push_use(v, out);
             }
         }
-        Op::Const(_) | Op::Null | Op::AddrOfData(_) | Op::AddrOfFunc(_) | Op::AddrOfExtern(_) => {}
+        Op::Agg(values) => {
+            for &v in values {
+                push_use(v, out);
+            }
+        }
+        Op::AggGet { base, .. } => push_use(*base, out),
+        Op::Const(_)
+        | Op::Null
+        | Op::AggZero(_)
+        | Op::AddrOfData(_)
+        | Op::AddrOfFunc(_)
+        | Op::AddrOfExtern(_) => {}
     }
 }
 
@@ -500,8 +512,15 @@ fn rename(
                     rewrite_value(a, stacks);
                 }
             }
+            Op::Agg(values) => {
+                for v in values {
+                    rewrite_value(v, stacks);
+                }
+            }
+            Op::AggGet { base, .. } => rewrite_value(base, stacks),
             Op::Const(_)
             | Op::Null
+            | Op::AggZero(_)
             | Op::AddrOfData(_)
             | Op::AddrOfFunc(_)
             | Op::AddrOfExtern(_) => {}

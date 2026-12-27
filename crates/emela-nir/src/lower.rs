@@ -8,6 +8,7 @@
 mod builtin;
 mod entry;
 mod expr;
+mod values;
 
 use crate::{
     BlockId, Callee, Const, DataId, ExternId, FuncId, FunctionBuilder, Linkage, LocalId, Module,
@@ -21,7 +22,8 @@ use rustc_hash::FxHashMap;
 
 use crate::abi;
 use crate::layout::{self, DescKey, Statics};
-use crate::{LowerError, LowerErrorKind, abi::nir_ty};
+use crate::values::Values;
+use crate::{LowerError, LowerErrorKind};
 
 /// The output of [`lower`]: the NIR module plus the host C files it needs.
 #[derive(Debug, Clone)]
@@ -80,11 +82,12 @@ struct Yield {
     end: BlockId,
 }
 
-/// One saved variable of a state-machine resume point: its NIR local and ABI representation.
+/// One saved variable of a state-machine resume point: its NIR local, ABI representation and
+/// optional by-value aggregate layout (the frame slot holds a box of it).
 struct ResumePoint {
     state: u32,
-    saved: Vec<(LocalId, Repr)>,
-    dst: Option<(LocalId, Repr)>,
+    saved: Vec<(LocalId, Repr, Option<crate::AggId>)>,
+    dst: Option<(LocalId, Repr, Option<crate::AggId>)>,
 }
 
 /// The function being lowered.
@@ -119,6 +122,10 @@ impl Cx<'_> {
             }
             Ty::Ptr => {
                 let z = self.fb.null();
+                self.fb.ret(vec![Value::Local(z)]);
+            }
+            Ty::Agg(id) => {
+                let z = self.fb.ins(Ty::Agg(id), Op::AggZero(id));
                 self.fb.ret(vec![Value::Local(z)]);
             }
             t => {
@@ -167,6 +174,8 @@ struct Lowerer<'m> {
     host_files: Vec<String>,
     cleanup: Option<FuncId>,
     error_shows: FxHashMap<emela_core::EnumId, FuncId>,
+    /// The Layer 6 by-value layouts shared by both native backends.
+    values: Values<'m>,
 }
 
 pub(crate) fn ix<T>(id: la_arena::Idx<T>) -> usize {
@@ -184,6 +193,10 @@ pub fn lower(
         Stage::RefCounted,
         "the NIR lowerer reads the Heap IR"
     );
+    let values = Values::new(lir, scheduler, &entry.roots());
+    for agg in values.all_aggs() {
+        module.add_agg(agg.clone());
+    }
 
     let mut lower = Lowerer {
         lir,
@@ -200,6 +213,7 @@ pub fn lower(
         host_files: Vec::new(),
         cleanup: None,
         error_shows: FxHashMap::default(),
+        values,
     };
 
     // Declare all LIR functions first, so calls (including recursion) have stable indices.
@@ -324,6 +338,10 @@ pub fn lower(
 }
 
 impl<'m> Lowerer<'m> {
+    fn nir_ty(&self, ty: emela_core::TypeId) -> Ty {
+        self.values.nir_ty(ty)
+    }
+
     fn lir(&self) -> &'m LirModule {
         &self.lir
     }
@@ -399,10 +417,9 @@ impl<'m> Lowerer<'m> {
     }
 
     fn lir_sig(&self, f: &LirFunction) -> Sig {
-        let c = self.core();
         Sig::new(
-            f.params.iter().map(|&p| nir_ty(c, f.vars[p].ty)),
-            nir_ty(c, f.ret),
+            f.params.iter().map(|&p| self.nir_ty(f.vars[p].ty)),
+            self.nir_ty(f.ret),
         )
     }
 
@@ -456,6 +473,12 @@ impl<'m> Lowerer<'m> {
     }
 
     fn word(&mut self, cx: &mut Cx<'_>, o: &Operand) -> LocalId {
+        if let Operand::Var(v) = o
+            && let Some(id) = self.values.agg(cx.f.vars[*v].ty)
+        {
+            let boxed = self.box_agg(cx, id, Value::Local(cx.v(*v)));
+            return cx.fb.bitcast(crate::Scalar::I64, Value::Local(boxed));
+        }
         let v = self.operand(cx, o);
         match Self::operand_repr(cx.f, o) {
             Repr::F64 => cx.fb.bitcast(crate::Scalar::I64, v),
@@ -550,7 +573,7 @@ impl<'m> Lowerer<'m> {
                 let vid = VarId::from_raw(la_arena::RawIdx::from(l as u32));
                 match param_locals.get(&vid) {
                     Some(&local) => local,
-                    None => fb.local(nir_ty(self.core(), v.ty)),
+                    None => fb.local(self.nir_ty(v.ty)),
                 }
             })
             .collect();
@@ -614,12 +637,15 @@ impl<'m> Lowerer<'m> {
                 };
                 if let (Some(dst), Some(v)) = (y.dst, v) {
                     let v = self.operand(cx, v);
-                    cx.fb.op(vec![cx.v(dst)], Op::Copy(v));
+                    self.copy_to(cx, dst, v);
                 }
                 cx.fb.br(y.end);
             }
             Term::Return(v) => {
-                let vals: Vec<Value> = v.iter().map(|o| self.operand(cx, o)).collect();
+                let vals: Vec<Value> = v
+                    .iter()
+                    .map(|o| self.operand_for(cx, o, cx.f.ret))
+                    .collect();
                 cx.fb.ret(vals);
             }
             Term::Fail(v) => {
@@ -635,7 +661,7 @@ impl<'m> Lowerer<'m> {
                 };
                 if let (Some(dst), Some(v)) = (target.dst, value) {
                     let v = self.operand(cx, v);
-                    cx.fb.op(vec![cx.v(dst)], Op::Copy(v));
+                    self.copy_to(cx, dst, v);
                 }
                 cx.fb.br(target.end);
             }
@@ -648,10 +674,22 @@ impl<'m> Lowerer<'m> {
                 // because a later argument may refer to an earlier loop variable's old value.
                 let vals: Vec<LocalId> = args
                     .iter()
-                    .map(|a| {
-                        let v = self.operand_value(cx, a);
-                        let ty = cx.fb.func.local_ty(v).unwrap();
-                        cx.fb.copy(ty, Value::Local(v))
+                    .zip(&vars)
+                    .map(|(a, &var)| {
+                        let want = cx.fb.func.local_ty(var).unwrap();
+                        let v = self.operand_for_ty(cx, a, want);
+                        let l = match v {
+                            Value::Local(l) => l,
+                            _ => {
+                                let ty = match v {
+                                    Value::Const(c) => c.ty(),
+                                    _ => Ty::Ptr,
+                                };
+                                cx.fb.copy(ty, v)
+                            }
+                        };
+                        let ty = cx.fb.func.local_ty(l).unwrap();
+                        cx.fb.copy(ty, Value::Local(l))
                     })
                     .collect();
                 for (&v, &val) in vars.iter().zip(&vals) {
@@ -820,12 +858,18 @@ impl<'m> Lowerer<'m> {
                 let def_b = cx.fb.block();
                 let (scrutinee, ty) = match on {
                     SwitchOn::Tag(v) => {
-                        let base = Value::Local(cx.v(*v));
-                        if f.vars[*v].repr == Repr::Ref {
-                            let t = self.ext_word(cx, "em_nrt_tag", vec![base]);
-                            (Value::Local(t), crate::Scalar::I32)
+                        if self.values.agg(f.vars[*v].ty).is_some() {
+                            // A by-value record has one constructor.
+                            let zero = cx.fb.i32(0);
+                            (Value::Local(zero), crate::Scalar::I32)
                         } else {
-                            (base, crate::Scalar::I32)
+                            let base = Value::Local(cx.v(*v));
+                            if f.vars[*v].repr == Repr::Ref {
+                                let t = self.ext_word(cx, "em_nrt_tag", vec![base]);
+                                (Value::Local(t), crate::Scalar::I32)
+                            } else {
+                                (base, crate::Scalar::I32)
+                            }
                         }
                     }
                     SwitchOn::Lit(v) => {
@@ -874,7 +918,7 @@ impl<'m> Lowerer<'m> {
                 let locals: Vec<LocalId> = vars.iter().map(|&v| cx.v(v)).collect();
                 for (&v, init) in vars.iter().zip(inits) {
                     let init = self.operand(cx, init);
-                    cx.fb.op(vec![cx.v(v)], Op::Copy(init));
+                    self.copy_to(cx, v, init);
                 }
                 cx.fb.br(head);
                 cx.fb.at(head);
@@ -911,10 +955,17 @@ impl<'m> Lowerer<'m> {
             }
             Stmt::Protect { .. } => self.internal(format!("protect left in {}", f.name)),
             Stmt::Dup(v) => {
+                // A by-value aggregate has only scalar leaves and owns nothing.
+                if self.values.agg(f.vars[*v].ty).is_some() {
+                    return;
+                }
                 let val = Value::Local(cx.v(*v));
                 self.ext_void(cx, "em_nrt_dup", vec![val]);
             }
             Stmt::Drop(v) => {
+                if self.values.agg(f.vars[*v].ty).is_some() {
+                    return;
+                }
                 if let Some(unpack) = f.unpacks.get(&id) {
                     self.unpack(cx, *v, unpack);
                     return;
@@ -939,6 +990,7 @@ impl<'m> Lowerer<'m> {
     }
 
     fn unpack(&mut self, cx: &mut Cx<'_>, v: VarId, unpack: &Unpack) {
+        let f = cx.f;
         let v = Value::Local(cx.v(v));
         let uniq = self.ext_word(cx, "em_nrt_unique", vec![v]);
         let then_b = cx.fb.block();
@@ -953,7 +1005,14 @@ impl<'m> Lowerer<'m> {
         );
         cx.fb.br_if(Value::Local(is_uniq), then_b, else_b);
         cx.fb.at(then_b);
+        // A moved value held by value owns nothing: its slot in the matched cell is a box that
+        // nothing takes over, so drop the box and do not `dup` the moved local.
         let mut rest = unpack.rest.clone();
+        for &(slot, x) in &unpack.moved {
+            if self.values.agg(f.vars[x].ty).is_some() {
+                rest.push(slot);
+            }
+        }
         rest.sort_unstable();
         for slot in rest {
             let p = cx.fb.load(crate::Scalar::Ptr, v, 16 + slot as i64 * 8);
@@ -969,6 +1028,9 @@ impl<'m> Lowerer<'m> {
         cx.fb.br(end_b);
         cx.fb.at(else_b);
         for &(_, x) in &unpack.moved {
+            if self.values.agg(f.vars[x].ty).is_some() {
+                continue;
+            }
             let l = Value::Local(cx.v(x));
             self.ext_void(cx, "em_nrt_dup", vec![l]);
         }
@@ -1000,6 +1062,7 @@ impl<'m> Lowerer<'m> {
             name: crate::names::display_name(&f.name).to_owned(),
             show: None,
             refs,
+            value_size: 0,
         });
         let flag = self.ext_word(cx, "em_nrt_suspending", vec![]);
         let zero = cx.fb.i32(0);
@@ -1048,9 +1111,9 @@ impl<'m> Lowerer<'m> {
             saved: edge
                 .saved
                 .iter()
-                .map(|&v| (cx.v(v), f.vars[v].repr))
+                .map(|&v| (cx.v(v), f.vars[v].repr, self.values.agg(f.vars[v].ty)))
                 .collect(),
-            dst: dst.map(|d| (cx.v(d), f.vars[d].repr)),
+            dst: dst.map(|d| (cx.v(d), f.vars[d].repr, self.values.agg(f.vars[d].ty))),
         });
         cx.resume_blocks.push(resume_block);
     }

@@ -91,3 +91,22 @@ fn lowers_all_corpus_programs() {
     assert!(count > 50, "lowered only {count} programs");
     assert!(failures.is_empty(), "failures:\n{}", failures.join("\n"));
 }
+
+#[test]
+fn lowers_all_scalar_records_by_value() {
+    let src = format!(
+        "{}\ntype Pair(a: Float, b: Float)\nfn step(p: Pair) -> Pair {{\n  Pair(p.a * 0.5, p.b + p.a)\n}}\nfn main() {{\n  p = step(Pair(1.0, 2.0))\n  print(\"#{{p.a}}\")\n}}\n",
+        testkit::PRELUDE
+    );
+    let m = lower_source(&src);
+    emela_nir::verify(&m).unwrap();
+    assert!(
+        m.aggs
+            .iter()
+            .any(|a| a.name == "Pair" && a.leaves.len() == 2),
+        "the Pair layout is missing from NIR"
+    );
+    let text = emela_nir::dump(&m);
+    assert!(text.contains("agg a0 Pair (f64, f64)"), "{text}");
+    assert!(text.contains("= agg_get "), "{text}");
+}

@@ -16,6 +16,45 @@ pub enum Ty {
     /// `{ uint8_t *data; size_t len; }` (`em_bytes`), returned in two integer registers on
     /// x86-64 SysV. Allowed only as a function result.
     Pair,
+    /// A by-value aggregate: [`Module::aggs`] holds its scalar leaves in field order.
+    /// Each leaf occupies one 8-byte slot when the value is boxed at a runtime boundary.
+    Agg(AggId),
+}
+
+/// An index into [`Module::aggs`].
+pub type AggId = u32;
+
+/// The by-value layout of a record or tuple: its scalar leaves, in field order.
+///
+/// A nested record or tuple expands in place, so the leaves are the slots a box of the value
+/// has (`I32` occupies one 8-byte slot, with the high four bytes zero). A value of this type
+/// is held as one scalar SSA value per leaf in locals, parameters and results; it is boxed
+/// only where the runtime ABI needs a heap reference.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Agg {
+    /// The record, tuple or variant name (for box descriptors and dumps).
+    pub name: String,
+    /// The flattened scalar leaves.
+    pub leaves: Vec<Scalar>,
+    /// The leaf span `[start, start + len)` of each field in field-definition order.
+    pub fields: Vec<FieldSpan>,
+}
+
+/// The leaf range of one field of an [`Agg`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FieldSpan {
+    pub start: usize,
+    pub len: usize,
+}
+
+impl Agg {
+    pub fn slots(&self) -> usize {
+        self.leaves.len()
+    }
+
+    pub fn field(&self, index: usize) -> FieldSpan {
+        self.fields[index]
+    }
 }
 
 impl Ty {
@@ -31,6 +70,7 @@ impl Ty {
             Ty::Ptr => "ptr",
             Ty::Void => "void",
             Ty::Pair => "pair",
+            Ty::Agg(_) => "agg",
         }
     }
 }
@@ -278,6 +318,16 @@ pub enum Op {
         value: Value,
         to: Scalar,
     },
+    /// A zero-initialised by-value aggregate: one zero scalar per leaf of `id`.
+    /// SSA construction uses it for an aggregate local that can be read before its first store.
+    AggZero(AggId),
+    /// Builds a by-value aggregate from its scalar leaves, in field order.
+    Agg(Vec<Value>),
+    /// Reads one scalar leaf of a by-value aggregate.
+    AggGet {
+        base: Value,
+        index: u32,
+    },
     /// Adds a signed 64-bit byte offset to a pointer, producing a pointer.
     PtrAdd {
         base: Value,
@@ -434,6 +484,8 @@ pub struct Module {
     pub functions: Vec<Function>,
     pub data: Vec<DataObject>,
     pub externs: Vec<Extern>,
+    /// The by-value aggregate layouts used by this module.
+    pub aggs: Vec<Agg>,
 }
 
 impl Module {
@@ -442,6 +494,21 @@ impl Module {
         let i = self.functions.len() as FuncId;
         self.functions.push(f);
         i
+    }
+
+    /// Adds a by-value aggregate layout and returns its index.
+    pub fn add_agg(&mut self, agg: Agg) -> AggId {
+        let i = self.aggs.len() as AggId;
+        self.aggs.push(agg);
+        i
+    }
+
+    /// The leaves of `ty`, for an aggregate type.
+    pub fn agg_leaves(&self, ty: Ty) -> &[Scalar] {
+        match ty {
+            Ty::Agg(id) => &self.aggs[id as usize].leaves,
+            _ => &[],
+        }
     }
 
     /// Adds a data object and returns its index.
@@ -602,6 +669,20 @@ impl FunctionBuilder {
 
     pub fn copy(&mut self, ty: Ty, value: impl Into<Value>) -> LocalId {
         self.ins(ty, Op::Copy(value.into()))
+    }
+
+    pub fn agg(&mut self, id: AggId, leaves: Vec<Value>) -> LocalId {
+        self.ins(Ty::Agg(id), Op::Agg(leaves))
+    }
+
+    pub fn agg_get(&mut self, ty: Ty, base: impl Into<Value>, index: u32) -> LocalId {
+        self.ins(
+            ty,
+            Op::AggGet {
+                base: base.into(),
+                index,
+            },
+        )
     }
 
     pub fn select(

@@ -6,6 +6,10 @@ use crate::*;
 
 pub fn dump(m: &Module) -> String {
     let mut s = String::new();
+    for (i, a) in m.aggs.iter().enumerate() {
+        let leaves: Vec<&str> = a.leaves.iter().map(|l| l.name()).collect();
+        let _ = writeln!(s, "agg a{i} {} ({})", a.name, leaves.join(", "));
+    }
     for (i, e) in m.externs.iter().enumerate() {
         let _ = writeln!(s, "extern e{i} {} {}", e.name, sig(&e.sig));
     }
@@ -31,7 +35,7 @@ pub fn dump(m: &Module) -> String {
             } else {
                 "local"
             };
-            let _ = writeln!(s, "  {role} %{l}: {}", t.name());
+            let _ = writeln!(s, "  {role} %{l}: {}", ty_name(t));
         }
         for (bi, b) in f.blocks.iter().enumerate() {
             let _ = writeln!(s, "  b{bi}:");
@@ -53,9 +57,16 @@ fn linkage(l: Linkage) -> &'static str {
     }
 }
 
+fn ty_name(t: Ty) -> String {
+    match t {
+        Ty::Agg(id) => format!("agg{id}"),
+        _ => t.name().to_owned(),
+    }
+}
+
 fn sig(s: &Sig) -> String {
-    let ps: Vec<&str> = s.params.iter().map(|t| t.name()).collect();
-    format!("({}) -> {}", ps.join(", "), s.ret.name())
+    let ps: Vec<String> = s.params.iter().map(|t| ty_name(*t)).collect();
+    format!("({}) -> {}", ps.join(", "), ty_name(s.ret))
 }
 
 fn sym(s: Symbol) -> String {
@@ -111,6 +122,12 @@ fn operation(op: &Op) -> String {
                 .collect();
             format!("phi [{}]", ins.join(", "))
         }
+        Op::AggZero(id) => format!("agg_zero a{id}"),
+        Op::Agg(values) => {
+            let vs: Vec<String> = values.iter().map(|v| val(*v)).collect();
+            format!("agg [{}]", vs.join(", "))
+        }
+        Op::AggGet { base, index } => format!("agg_get {}, {index}", val(*base)),
         Op::Copy(v) => format!("copy {}", val(*v)),
         Op::Select { cond, then_, else_ } => {
             format!("select {}, {}, {}", val(*cond), val(*then_), val(*else_))

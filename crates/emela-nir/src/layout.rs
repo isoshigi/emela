@@ -1,8 +1,8 @@
 //! The fixed runtime layout: descriptors and static data objects emitted as NIR data.
 //!
-//! All shapes follow `emela_runtime.h`. With NIR's layout every Emela aggregate is a heap
-//! reference, so descriptors have `value_size = 0` and there are no by-value C structs or
-//! `_agg` array descriptors.
+//! All shapes follow `emela_runtime.h`. A by-value aggregate ([`crate::Agg`]) is a heap
+//! reference at runtime boundaries, boxed in an object whose descriptor has `value_size =
+//! 8 * leaves.len()` and `refs` all false, matching the C backend's `em_box_value`.
 
 use crate::{DataBuilder, DataId, FuncId, Linkage, Module, Scalar, Symbol};
 use emela_lir::Repr;
@@ -17,6 +17,9 @@ pub struct DescKey {
     pub name: String,
     pub show: Option<FuncId>,
     pub refs: Vec<bool>,
+    /// Byte size of one value stored inline in the slots (`em_desc.value_size`), 0 for a
+    /// one-word element. A box of a by-value aggregate uses `8 * leaves.len()`.
+    pub value_size: u32,
 }
 
 pub struct Statics<'a> {
@@ -67,6 +70,7 @@ impl<'a> Statics<'a> {
             name: "String".into(),
             show: None,
             refs: Vec::new(),
+            value_size: 0,
         });
         let name = format!("em_s{}", self.lits.len());
         let sym = self.m.add_data({
@@ -109,7 +113,7 @@ impl<'a> Statics<'a> {
             b.reloc8(Symbol::Data(name), 0);
             b.opt_reloc8(key.show.map(Symbol::Func), 0);
             b.opt_reloc8(refs.map(Symbol::Data), 0);
-            b.i32(0); // value_size
+            b.i32(key.value_size as i32);
             b.i32(0); // padding before `fin`
             b.word(0); // fin
             debug_assert_eq!(b.len(), 56);
@@ -150,6 +154,7 @@ impl<'a> Statics<'a> {
             name: name.to_owned(),
             show: None,
             refs: vec![false],
+            value_size: 0,
         });
         let sym = self.m.add_data({
             let mut b = DataBuilder::new(format!("em_k{n}"), Linkage::Internal, 8);

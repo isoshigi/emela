@@ -169,7 +169,7 @@ impl<'m> Lowerer<'m> {
                 let idx32 = cx.fb.convert(Scalar::I32, v(i));
                 let arg = cx.fb.int_bin(IntBinOp::Add, Scalar::I32, v(lo), v(idx32));
                 let fnptr = self.ext_word(cx, "em_nrt_closure_fn", vec![v(fun)]);
-                let call_sig = Sig::new([Ty::Ptr, Ty::I32], abi::nir_ty(self.core(), elem_ty));
+                let call_sig = Sig::new([Ty::Ptr, Ty::I32], self.nir_ty(elem_ty));
                 let r = cx.fb.local(call_sig.ret);
                 cx.fb.call(
                     vec![r],
@@ -448,6 +448,10 @@ impl<'m> Lowerer<'m> {
     }
 
     fn repr_to_word(&mut self, cx: &mut Cx<'_>, repr: Repr, l: LocalId) -> LocalId {
+        if let Some(Ty::Agg(id)) = cx.fb.func.local_ty(l) {
+            let boxed = self.box_agg(cx, id, Value::Local(l));
+            return cx.fb.bitcast(Scalar::I64, Value::Local(boxed));
+        }
         match repr {
             Repr::F64 => cx.fb.bitcast(Scalar::I64, l),
             Repr::I32 => cx.fb.convert(Scalar::I64, l),

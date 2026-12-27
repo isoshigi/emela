@@ -48,9 +48,14 @@ impl<'m> Lowerer<'m> {
         fb.unreachable();
         for ((r, &b), &target) in resumes.iter().zip(&restore_blocks).zip(blocks) {
             fb.at(b);
-            for (i, &(v, repr)) in r.saved.iter().enumerate() {
+            for (i, &(v, repr, agg)) in r.saved.iter().enumerate() {
                 let loaded = self.load_fb(fb, repr, fr, 40 + i as i64 * 8);
-                fb.op(vec![v], Op::Copy(Value::Local(loaded)));
+                let restored = if let Some(id) = agg {
+                    self.unbox_agg_fb(fb, id, Value::Local(loaded))
+                } else {
+                    loaded
+                };
+                fb.op(vec![v], Op::Copy(Value::Local(restored)));
             }
             let e = self.ext("em_frame_free");
             fb.call(
@@ -59,8 +64,13 @@ impl<'m> Lowerer<'m> {
                 Sig::new([Ty::Ptr], Ty::Void),
                 vec![fr],
             );
-            if let Some((dst, repr)) = r.dst {
+            if let Some((dst, repr, agg)) = r.dst {
                 let val = word_to_repr(fb, repr, Value::Local(fb.param(1)));
+                let val = if let Some(id) = agg {
+                    self.unbox_agg_fb(fb, id, Value::Local(val))
+                } else {
+                    val
+                };
                 fb.op(vec![dst], Op::Copy(Value::Local(val)));
             }
             fb.br(target);
@@ -107,6 +117,7 @@ impl<'m> Lowerer<'m> {
                 Ty::I32 => fb.i32(0),
                 Ty::I64 => fb.i64(0),
                 Ty::F64 => fb.f64(0),
+                Ty::Agg(id) => fb.ins(Ty::Agg(*id), Op::AggZero(*id)),
                 _ => fb.null(),
             };
             args.push(Value::Local(z));
@@ -501,11 +512,11 @@ impl<'m> Lowerer<'m> {
                 if matches!(core.ty(f.vars[p].ty), Type::Evidence) {
                     kinds.push(None);
                 } else {
-                    params.push(abi::nir_ty(core, f.vars[p].ty));
-                    kinds.push(Some(abi::nir_ty(core, f.vars[p].ty)));
+                    params.push(self.nir_ty(f.vars[p].ty));
+                    kinds.push(Some(self.nir_ty(f.vars[p].ty)));
                 }
             }
-            let ret = abi::nir_ty(core, f.ret);
+            let ret = self.nir_ty(f.ret);
             let mut fb = FunctionBuilder::new(
                 format!("em_sched_{name}"),
                 Linkage::Internal,

@@ -80,14 +80,15 @@ struct Lowerer<'ctx, 'm, 'a> {
     functions: Vec<FunctionValue<'ctx>>,
     data: Vec<GlobalValue<'ctx>>,
     externs: Vec<ExternSymbol<'ctx>>,
-    /// LLVM SSA values of the current function, indexed by `LocalId`.
-    values: Vec<Option<BasicValueEnum<'ctx>>>,
+    /// LLVM SSA leaves of the current function, indexed by `LocalId`. A scalar local has one
+    /// leaf; a `Ty::Agg` local has one leaf per scalar of its layout.
+    values: Vec<Option<Vec<BasicValueEnum<'ctx>>>>,
     /// LLVM basic blocks of the current function, indexed by `BlockId`.
     blocks: Vec<BasicBlock<'ctx>>,
-    /// LLVM `phi` instruction of each phi SSA local.
-    phi_nodes: Vec<Option<PhiValue<'ctx>>>,
-    /// Incoming `(predecessor, value)` pairs collected for each phi SSA local.
-    pending_incoming: Vec<Vec<(BlockId, BasicValueEnum<'ctx>)>>,
+    /// LLVM `phi` instruction of each leaf of each phi SSA local.
+    phi_nodes: Vec<Vec<PhiValue<'ctx>>>,
+    /// Incoming `(predecessor, leaves)` pairs collected for each phi SSA local.
+    pending_incoming: Vec<Vec<(BlockId, Vec<BasicValueEnum<'ctx>>)>>,
 }
 
 impl<'ctx, 'm, 'a> Lowerer<'ctx, 'm, 'a> {
@@ -133,23 +134,44 @@ impl<'ctx, 'm, 'a> Lowerer<'ctx, 'm, 'a> {
             Ty::I64 => Some(self.i64_type().into()),
             Ty::F64 => Some(self.f64_type().into()),
             Ty::Ptr => Some(self.ptr_type().into()),
-            Ty::Void | Ty::Pair => None,
+            Ty::Void | Ty::Pair | Ty::Agg(_) => None,
+        }
+    }
+
+    /// The LLVM leaf types of `ty`, in NIR leaf order.
+    fn leaf_types(&self, ty: Ty) -> Vec<BasicTypeEnum<'ctx>> {
+        match ty {
+            Ty::Void => Vec::new(),
+            Ty::Agg(id) => self.nir.aggs[id as usize]
+                .leaves
+                .iter()
+                .map(|&s| self.scalar_basic_type(s))
+                .collect(),
+            t => vec![self.value_basic_type(t).expect("non-void scalar type")],
+        }
+    }
+
+    /// LLVM's C-ABI return type of `Ty::Agg(id)`: one struct of the scalar leaves (or the
+    /// single leaf itself), matching the C backend's struct-by-value return.
+    fn agg_ret_type(&self, id: u32) -> BasicTypeEnum<'ctx> {
+        let leaves = self.leaf_types(Ty::Agg(id));
+        match leaves.len() {
+            1 => leaves[0],
+            _ => self.context.struct_type(&leaves, false).into(),
         }
     }
 
     fn fn_type(&self, sig: &Sig) -> Result<FunctionType<'ctx>, EmitError> {
-        let params: Vec<BasicMetadataTypeEnum<'ctx>> = sig
-            .params
-            .iter()
-            .map(|&ty| {
-                self.value_basic_type(ty)
-                    .map(Into::into)
-                    .ok_or_else(|| internal(format!("invalid parameter type {}", ty.name())))
-            })
-            .collect::<Result<_, _>>()?;
+        let mut params = Vec::new();
+        for &ty in &sig.params {
+            for leaf in self.leaf_types(ty) {
+                params.push(BasicMetadataTypeEnum::from(leaf));
+            }
+        }
         Ok(match sig.ret {
             Ty::Void => self.context.void_type().fn_type(&params, false),
             Ty::Pair => self.pair_type().fn_type(&params, false),
+            Ty::Agg(id) => self.agg_ret_type(id).fn_type(&params, false),
             ret => self
                 .value_basic_type(ret)
                 .ok_or_else(|| internal(format!("invalid return type {}", ret.name())))?
@@ -345,14 +367,25 @@ impl<'ctx, 'm, 'a> Lowerer<'ctx, 'm, 'a> {
         let fn_value = self.functions[id as usize];
         self.values = vec![None; f.locals.len()];
         self.blocks.clear();
-        self.phi_nodes = vec![None; f.locals.len()];
+        self.phi_nodes = vec![Vec::new(); f.locals.len()];
         self.pending_incoming = vec![Vec::new(); f.locals.len()];
 
-        for i in 0..f.sig.params.len() {
-            let value = fn_value
-                .get_nth_param(i as u32)
-                .ok_or_else(|| internal(format!("missing parameter {i} of `{}`", f.name)))?;
-            self.values[i] = Some(value);
+        let mut pi = 0u32;
+        for (i, &ty) in f.sig.params.iter().enumerate() {
+            let n = self.leaf_types(ty).len();
+            let mut leaves = Vec::with_capacity(n);
+            for k in 0..n {
+                let value = fn_value.get_nth_param(pi + k as u32).ok_or_else(|| {
+                    internal(format!(
+                        "missing parameter {} of `{}`",
+                        pi + k as u32,
+                        f.name
+                    ))
+                })?;
+                leaves.push(value);
+            }
+            pi += n as u32;
+            self.values[i] = Some(leaves);
         }
 
         // Append LLVM blocks in dominator order so `f.entry` is the function's first LLVM block
@@ -375,15 +408,20 @@ impl<'ctx, 'm, 'a> Lowerer<'ctx, 'm, 'a> {
                 else {
                     break;
                 };
-                let ty = self
-                    .value_basic_type(f.locals[dst[0] as usize])
-                    .ok_or_else(|| internal("phi has no value type"))?;
-                let phi = self
-                    .builder
-                    .build_phi(ty, &format!("phi{}", dst[0]))
-                    .map_err(|e| internal(format!("phi for local #{}: {e}", dst[0])))?;
-                self.phi_nodes[dst[0] as usize] = Some(phi);
-                self.values[dst[0] as usize] = Some(phi.as_basic_value());
+                let l = dst[0];
+                let phis: Vec<PhiValue<'ctx>> = self
+                    .leaf_types(f.locals[l as usize])
+                    .into_iter()
+                    .enumerate()
+                    .map(|(k, ty)| {
+                        self.builder
+                            .build_phi(ty, &format!("phi{}.{k}", l))
+                            .map_err(|e| internal(format!("phi for local #{l}: {e}")))
+                    })
+                    .collect::<Result<_, _>>()?;
+                self.phi_nodes[l as usize] = phis.clone();
+                self.values[l as usize] =
+                    Some(phis.into_iter().map(|p| p.as_basic_value()).collect());
             }
         }
 
@@ -392,18 +430,24 @@ impl<'ctx, 'm, 'a> Lowerer<'ctx, 'm, 'a> {
             let block = &f.blocks[bi as usize];
             self.builder.position_at_end(self.blocks[bi as usize]);
             for inst in &block.insts {
-                self.emit_inst(inst)?;
+                self.emit_inst(f, inst)?;
             }
             self.emit_term(f, bi, &block.term)?;
         }
-        for (dst, phi) in self.phi_nodes.iter().enumerate() {
-            let Some(phi) = *phi else { continue };
-            let incoming: Vec<(&dyn BasicValue<'ctx>, BasicBlock<'ctx>)> = self.pending_incoming
-                [dst]
-                .iter()
-                .map(|(pred, v)| (v as &dyn BasicValue<'ctx>, self.blocks[*pred as usize]))
-                .collect();
-            phi.add_incoming(&incoming);
+        for (dst, phis) in self.phi_nodes.iter().enumerate() {
+            for (k, phi) in phis.iter().enumerate() {
+                let incoming: Vec<(&dyn BasicValue<'ctx>, BasicBlock<'ctx>)> = self
+                    .pending_incoming[dst]
+                    .iter()
+                    .map(|(pred, leaves)| {
+                        (
+                            &leaves[k] as &dyn BasicValue<'ctx>,
+                            self.blocks[*pred as usize],
+                        )
+                    })
+                    .collect();
+                phi.add_incoming(&incoming);
+            }
         }
         Ok(())
     }
@@ -430,28 +474,38 @@ impl<'ctx, 'm, 'a> Lowerer<'ctx, 'm, 'a> {
                 .ok_or_else(|| {
                     internal(format!("phi in b{target} missing incoming from b{cur}"))
                 })?;
-            let value = self.value(val)?;
+            let value = self.value_leaves(val)?;
             self.pending_incoming[dst[0] as usize].push((cur, value));
         }
         Ok(())
     }
 
-    fn value(&self, v: Value) -> Result<BasicValueEnum<'ctx>, EmitError> {
+    fn value_leaves(&self, v: Value) -> Result<Vec<BasicValueEnum<'ctx>>, EmitError> {
         Ok(match v {
             Value::Local(l) => self
                 .values
                 .get(l as usize)
-                .and_then(|v| *v)
+                .and_then(|v| v.clone())
                 .ok_or_else(|| internal(format!("local #{l} has no definition")))?,
-            Value::Const(c) => self.constant(c)?,
-            Value::Null => self.ptr_type().const_null().into(),
-            Value::Data(d) => self.data[d as usize].as_pointer_value().into(),
-            Value::Func(f) => self.functions[f as usize]
-                .as_global_value()
-                .as_pointer_value()
-                .into(),
-            Value::Extern(e) => self.externs[e as usize].pointer().into(),
+            Value::Const(c) => vec![self.constant(c)?],
+            Value::Null => vec![self.ptr_type().const_null().into()],
+            Value::Data(d) => vec![self.data[d as usize].as_pointer_value().into()],
+            Value::Func(f) => vec![
+                self.functions[f as usize]
+                    .as_global_value()
+                    .as_pointer_value()
+                    .into(),
+            ],
+            Value::Extern(e) => vec![self.externs[e as usize].pointer().into()],
         })
+    }
+
+    fn value(&self, v: Value) -> Result<BasicValueEnum<'ctx>, EmitError> {
+        let mut leaves = self.value_leaves(v)?;
+        if leaves.len() != 1 {
+            return Err(internal("expected a scalar value"));
+        }
+        Ok(leaves.pop().unwrap())
     }
 
     fn constant(&self, c: Const) -> Result<BasicValueEnum<'ctx>, EmitError> {
@@ -486,21 +540,26 @@ impl<'ctx, 'm, 'a> Lowerer<'ctx, 'm, 'a> {
         })
     }
 
-    fn emit_inst(&mut self, inst: &Inst) -> Result<(), EmitError> {
+    fn emit_inst(&mut self, f: &Function, inst: &Inst) -> Result<(), EmitError> {
         let Inst::Assign { dst, op } = inst;
         if matches!(op, Op::Phi(_)) {
             return Ok(());
         }
         let results = self.emit_op(op)?;
-        if results.len() != dst.len() {
-            return Err(internal(format!(
-                "instruction defines {} values for {} destinations",
-                results.len(),
-                dst.len()
-            )));
+        let mut results = results.into_iter();
+        for &l in dst {
+            let n = self.leaf_types(f.locals[l as usize]).len();
+            let leaves = (0..n)
+                .map(|_| {
+                    results
+                        .next()
+                        .ok_or_else(|| internal("instruction has too few results"))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            self.values[l as usize] = Some(leaves);
         }
-        for (&l, value) in dst.iter().zip(results) {
-            self.values[l as usize] = Some(value);
+        if results.next().is_some() {
+            return Err(internal("instruction has too many results"));
         }
         Ok(())
     }
@@ -514,7 +573,28 @@ impl<'ctx, 'm, 'a> Lowerer<'ctx, 'm, 'a> {
             Op::AddrOfData(d) => one(self.address_of_data(*d)?.into()),
             Op::AddrOfFunc(f) => one(self.address_of_func(*f)?.into()),
             Op::AddrOfExtern(e) => one(self.externs[*e as usize].pointer().into()),
-            Op::Copy(v) => one(self.value(*v)?),
+            Op::AggZero(id) => Ok(self
+                .leaf_types(Ty::Agg(*id))
+                .into_iter()
+                .map(|ty| match ty {
+                    BasicTypeEnum::IntType(i) => i.const_zero().into(),
+                    BasicTypeEnum::FloatType(f) => f.const_zero().into(),
+                    BasicTypeEnum::PointerType(p) => p.const_null().into(),
+                    _ => unreachable!("aggregate leaf must be a scalar"),
+                })
+                .collect()),
+            Op::Agg(values) => values
+                .iter()
+                .map(|&v| self.value(v))
+                .collect::<Result<_, _>>(),
+            Op::AggGet { base, index } => {
+                let leaves = self.value_leaves(*base)?;
+                let v = *leaves
+                    .get(*index as usize)
+                    .ok_or_else(|| internal("agg_get index out of range"))?;
+                one(v)
+            }
+            Op::Copy(v) => self.value_leaves(*v),
             Op::Select { cond, then_, else_ } => {
                 let cond = self
                     .builder
@@ -525,12 +605,19 @@ impl<'ctx, 'm, 'a> Lowerer<'ctx, 'm, 'a> {
                         "sel.cond",
                     )
                     .map_err(|e| internal(format!("select condition: {e}")))?;
-                let t = self.value(*then_)?;
-                let f = self.value(*else_)?;
-                one(self
-                    .builder
-                    .build_select(cond, t, f, "select")
-                    .map_err(|e| internal(format!("select: {e}")))?)
+                let t = self.value_leaves(*then_)?;
+                let f = self.value_leaves(*else_)?;
+                if t.len() != f.len() {
+                    return Err(internal("select arms have different leaf counts"));
+                }
+                t.into_iter()
+                    .zip(f)
+                    .map(|(t, f)| {
+                        self.builder
+                            .build_select(cond, t, f, "select")
+                            .map_err(|e| internal(format!("select: {e}")))
+                    })
+                    .collect()
             }
             Op::Convert { value, to } => one(self.emit_convert(*value, *to)?),
             Op::Bitcast { value, to } => one(self.emit_bitcast(*value, *to)?),
@@ -953,9 +1040,11 @@ impl<'ctx, 'm, 'a> Lowerer<'ctx, 'm, 'a> {
                 sig.params.len()
             )));
         }
-        let mut call_args: Vec<BasicMetadataValueEnum<'ctx>> = Vec::with_capacity(args.len());
+        let mut call_args: Vec<BasicMetadataValueEnum<'ctx>> = Vec::new();
         for &a in args {
-            call_args.push(self.value(a)?.into());
+            for leaf in self.value_leaves(a)? {
+                call_args.push(leaf.into());
+            }
         }
         let fn_ty = self.fn_type(sig)?;
         let site = match callee {
@@ -999,6 +1088,24 @@ impl<'ctx, 'm, 'a> Lowerer<'ctx, 'm, 'a> {
                         .build_extract_value(pair, 1, "pair.1")
                         .map_err(|e| internal(format!("extract pair.1: {e}")))?;
                     vec![a, b]
+                }
+                Ty::Agg(id) => {
+                    let n = self.nir.aggs[id as usize].leaves.len();
+                    if n == 1 {
+                        vec![v]
+                    } else {
+                        let s = match v {
+                            BasicValueEnum::StructValue(s) => s,
+                            _ => return Err(internal("aggregate call result")),
+                        };
+                        (0..n)
+                            .map(|i| {
+                                self.builder
+                                    .build_extract_value(s, i as u32, "agg.leaf")
+                                    .map_err(|e| internal(format!("extract agg leaf {i}: {e}")))
+                            })
+                            .collect::<Result<_, _>>()?
+                    }
                 }
                 _ => vec![v],
             },
@@ -1061,6 +1168,40 @@ impl<'ctx, 'm, 'a> Lowerer<'ctx, 'm, 'a> {
                     self.builder
                         .build_return(None)
                         .map_err(|e| internal(format!("ret void: {e}")))?;
+                }
+                1 if matches!(f.sig.ret, Ty::Agg(_)) => {
+                    let leaves = self.value_leaves(values[0])?;
+                    let v = match f.sig.ret {
+                        Ty::Agg(id) if self.nir.aggs[id as usize].leaves.len() == 1 => leaves[0],
+                        Ty::Agg(_) => {
+                            let ty = self.agg_ret_type(match f.sig.ret {
+                                Ty::Agg(id) => id,
+                                _ => unreachable!(),
+                            });
+                            let mut agg = match ty {
+                                BasicTypeEnum::StructType(s) => {
+                                    inkwell::values::AggregateValueEnum::StructValue(s.get_undef())
+                                }
+                                _ => return Err(internal("expected an aggregate return type")),
+                            };
+                            for (i, leaf) in leaves.iter().enumerate() {
+                                agg = self
+                                    .builder
+                                    .build_insert_value(agg, *leaf, i as u32, "agg.leaf")
+                                    .map_err(|e| internal(format!("ret agg insert {i}: {e}")))?;
+                            }
+                            match agg {
+                                inkwell::values::AggregateValueEnum::StructValue(s) => {
+                                    BasicValueEnum::StructValue(s)
+                                }
+                                _ => return Err(internal("ret agg: expected a struct")),
+                            }
+                        }
+                        _ => unreachable!(),
+                    };
+                    self.builder
+                        .build_return(Some(&v))
+                        .map_err(|e| internal(format!("ret agg: {e}")))?;
                 }
                 1 => {
                     let v = self.value(values[0])?;

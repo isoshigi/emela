@@ -76,7 +76,7 @@ pub fn emit(module: &Module, options: &EmitOptions) -> Result<Vec<u8>, EmitError
             cl.declare_function(
                 &f.name,
                 cl_linkage(f.linkage),
-                &signature(&f.sig, call_conv),
+                &signature(module, &f.sig, call_conv),
             )
             .map_err(|e| internal(format!("declaring function `{}`: {e}", f.name)))
         })
@@ -97,7 +97,7 @@ pub fn emit(module: &Module, options: &EmitOptions) -> Result<Vec<u8>, EmitError
     for (e, ext) in module.externs.iter().enumerate() {
         match extern_kinds[e] {
             Some(ExternKind::Func) => {
-                let sig = signature(&ext.sig, call_conv);
+                let sig = signature(module, &ext.sig, call_conv);
                 let id = if let Some(i) = module.functions.iter().position(|f| f.name == ext.name) {
                     if module.functions[i].sig != ext.sig {
                         return Err(internal(format!(
@@ -137,9 +137,10 @@ pub fn emit(module: &Module, options: &EmitOptions) -> Result<Vec<u8>, EmitError
         let fid = func_ids[i];
         let mut ctx = cl.make_context();
         ctx.func.name = ir::UserFuncName::user(0, fid.as_u32());
-        ctx.func.signature = signature(&f.sig, call_conv);
+        ctx.func.signature = signature(module, &f.sig, call_conv);
         lower_function(
             f,
+            module,
             &func_ids,
             &data_ids,
             &ext_func_ids,
@@ -251,7 +252,7 @@ fn cl_type(ty: Ty) -> Option<types::Type> {
         Ty::I32 => Some(types::I32),
         Ty::I64 | Ty::Ptr => Some(types::I64),
         Ty::F64 => Some(types::F64),
-        Ty::Void | Ty::Pair => None,
+        Ty::Void | Ty::Pair | Ty::Agg(_) => None,
     }
 }
 
@@ -259,22 +260,32 @@ fn cl_scalar(ty: Scalar) -> types::Type {
     cl_type(ty.ty()).expect("scalar has a value type")
 }
 
-fn signature(sig: &Sig, call_conv: CallConv) -> ir::Signature {
+/// The Cranelift value types of `ty`, one per NIR leaf.
+fn cl_leaves(module: &Module, ty: Ty) -> Vec<types::Type> {
+    match ty {
+        Ty::Void | Ty::Pair => Vec::new(),
+        Ty::Agg(id) => module.aggs[id as usize]
+            .leaves
+            .iter()
+            .map(|&s| cl_scalar(s))
+            .collect(),
+        t => vec![cl_type(t).expect("non-void scalar type")],
+    }
+}
+
+fn signature(module: &Module, sig: &Sig, call_conv: CallConv) -> ir::Signature {
     let mut out = ir::Signature::new(call_conv);
     for &p in &sig.params {
-        out.params.push(ir::AbiParam::new(
-            cl_type(p).expect("NIR parameter cannot be void or pair"),
-        ));
-    }
-    match sig.ret {
-        Ty::Void => {}
-        Ty::Pair => {
-            out.returns.push(ir::AbiParam::new(types::I64));
-            out.returns.push(ir::AbiParam::new(types::I64));
+        for leaf in cl_leaves(module, p) {
+            out.params.push(ir::AbiParam::new(leaf));
         }
-        t => out
-            .returns
-            .push(ir::AbiParam::new(cl_type(t).expect("scalar return"))),
+    }
+    for leaf in cl_leaves(module, sig.ret) {
+        out.returns.push(ir::AbiParam::new(leaf));
+    }
+    if sig.ret == Ty::Pair {
+        out.returns.push(ir::AbiParam::new(types::I64));
+        out.returns.push(ir::AbiParam::new(types::I64));
     }
     out
 }
@@ -339,6 +350,8 @@ fn classify_externs(module: &Module) -> Result<Vec<Option<ExternKind>>, EmitErro
 
 fn op_values(op: &Op, out: &mut Vec<Value>) {
     match op {
+        Op::Agg(args) => out.extend_from_slice(args),
+        Op::AggGet { base, .. } => out.push(*base),
         Op::Copy(v)
         | Op::Convert { value: v, .. }
         | Op::Bitcast { value: v, .. }
@@ -360,7 +373,12 @@ fn op_values(op: &Op, out: &mut Vec<Value>) {
         }
         Op::Call { args, .. } => out.extend_from_slice(args),
         Op::Phi(incoming) => out.extend(incoming.iter().map(|&(_, v)| v)),
-        Op::Const(_) | Op::Null | Op::AddrOfData(_) | Op::AddrOfFunc(_) | Op::AddrOfExtern(_) => {}
+        Op::Const(_)
+        | Op::Null
+        | Op::AggZero(_)
+        | Op::AddrOfData(_)
+        | Op::AddrOfFunc(_)
+        | Op::AddrOfExtern(_) => {}
     }
 }
 
@@ -375,8 +393,9 @@ fn term_values(term: &Term, out: &mut Vec<Value>) {
 
 struct Lowerer<'a> {
     f: &'a emela_nir::Function,
-    /// The Cranelift value of each SSA local, populated at its single definition.
-    values: Vec<Option<ir::Value>>,
+    f_module: &'a Module,
+    /// The Cranelift leaves of each SSA local, populated at its single definition.
+    values: Vec<Option<Vec<ir::Value>>>,
     blocks: Vec<ir::Block>,
     cur_block: BlockId,
     func_ids: &'a [cranelift_module::FuncId],
@@ -389,40 +408,44 @@ struct Lowerer<'a> {
 }
 
 impl<'a> Lowerer<'a> {
-    fn value(&mut self, b: &mut FunctionBuilder<'_>, v: Value) -> Result<ir::Value, EmitError> {
-        let out = match v {
+    fn value_leaves(
+        &mut self,
+        b: &mut FunctionBuilder<'_>,
+        v: Value,
+    ) -> Result<Vec<ir::Value>, EmitError> {
+        Ok(match v {
             Value::Local(l) => self
                 .values
                 .get(l as usize)
-                .and_then(|v| *v)
+                .and_then(|v| v.clone())
                 .ok_or_else(|| {
                     internal(format!(
                         "fn `{}`: local #{l} has no definition",
                         self.f.name
                     ))
                 })?,
-            Value::Const(c) => self.constant(b, c),
-            Value::Null => b.ins().iconst(types::I64, 0),
+            Value::Const(c) => vec![self.constant(b, c)],
+            Value::Null => vec![b.ins().iconst(types::I64, 0)],
             Value::Data(d) => {
                 let gv = self
                     .cl
                     .declare_data_in_func(self.data_ids[d as usize], b.func);
-                b.ins().symbol_value(types::I64, gv)
+                vec![b.ins().symbol_value(types::I64, gv)]
             }
             Value::Func(g) => {
                 let fr = self
                     .cl
                     .declare_func_in_func(self.func_ids[g as usize], b.func);
-                b.ins().func_addr(types::I64, fr)
+                vec![b.ins().func_addr(types::I64, fr)]
             }
             Value::Extern(e) => {
                 let idx = e as usize;
                 if let Some(id) = self.ext_data_ids[idx] {
                     let gv = self.cl.declare_data_in_func(id, b.func);
-                    b.ins().symbol_value(types::I64, gv)
+                    vec![b.ins().symbol_value(types::I64, gv)]
                 } else if let Some(id) = self.ext_func_ids[idx] {
                     let fr = self.cl.declare_func_in_func(id, b.func);
-                    b.ins().func_addr(types::I64, fr)
+                    vec![b.ins().func_addr(types::I64, fr)]
                 } else {
                     return Err(internal(format!(
                         "fn `{}`: extern #{} has no declaration",
@@ -430,8 +453,15 @@ impl<'a> Lowerer<'a> {
                     )));
                 }
             }
-        };
-        Ok(out)
+        })
+    }
+
+    fn value(&mut self, b: &mut FunctionBuilder<'_>, v: Value) -> Result<ir::Value, EmitError> {
+        let mut leaves = self.value_leaves(b, v)?;
+        if leaves.len() != 1 {
+            return Err(internal("expected a scalar value"));
+        }
+        Ok(leaves.pop().unwrap())
     }
 
     fn constant(&self, b: &mut FunctionBuilder<'_>, c: Const) -> ir::Value {
@@ -468,7 +498,10 @@ impl<'a> Lowerer<'a> {
 
     fn fmod(&mut self, b: &mut FunctionBuilder<'_>, a: ir::Value, c: ir::Value) -> ir::Value {
         if self.fmod_id.is_none() {
-            let sig = signature(&Sig::new([Ty::F64, Ty::F64], Ty::F64), self.call_conv);
+            let mut sig = ir::Signature::new(self.call_conv);
+            sig.params.push(ir::AbiParam::new(types::F64));
+            sig.params.push(ir::AbiParam::new(types::F64));
+            sig.returns.push(ir::AbiParam::new(types::F64));
             self.fmod_id = Some(
                 self.cl
                     .declare_function("em_fmod", Linkage::Import, &sig)
@@ -489,6 +522,17 @@ impl<'a> Lowerer<'a> {
         let mut results: Vec<ir::Value> = Vec::with_capacity(dst.len());
         match op {
             Op::Phi(_) => return Ok(()),
+            Op::AggZero(id) => {
+                for &s in &self.f_module.aggs[*id as usize].leaves {
+                    let ty = cl_scalar(s);
+                    let zero = if ty == types::F64 {
+                        b.ins().f64const(0.0)
+                    } else {
+                        b.ins().iconst(ty, 0)
+                    };
+                    results.push(zero);
+                }
+            }
             Op::Const(c) => results.push(self.constant(b, *c)),
             Op::Null => results.push(b.ins().iconst(types::I64, 0)),
             Op::AddrOfData(d) => {
@@ -504,12 +548,29 @@ impl<'a> Lowerer<'a> {
                 results.push(b.ins().func_addr(types::I64, fr));
             }
             Op::AddrOfExtern(e) => results.push(self.value(b, Value::Extern(*e))?),
-            Op::Copy(v) => results.push(self.value(b, *v)?),
+            Op::Agg(values) => {
+                for &v in values {
+                    results.push(self.value(b, v)?);
+                }
+            }
+            Op::AggGet { base, index } => {
+                let leaves = self.value_leaves(b, *base)?;
+                let v = *leaves
+                    .get(*index as usize)
+                    .ok_or_else(|| internal("agg_get index out of range"))?;
+                results.push(v);
+            }
+            Op::Copy(v) => results.extend(self.value_leaves(b, *v)?),
             Op::Select { cond, then_, else_ } => {
                 let c = self.value(b, *cond)?;
-                let t = self.value(b, *then_)?;
-                let f = self.value(b, *else_)?;
-                results.push(b.ins().select(c, t, f));
+                let t = self.value_leaves(b, *then_)?;
+                let f = self.value_leaves(b, *else_)?;
+                if t.len() != f.len() {
+                    return Err(internal("select arms have different leaf counts"));
+                }
+                for (t, f) in t.into_iter().zip(f) {
+                    results.push(b.ins().select(c, t, f));
+                }
             }
             Op::Convert { value, to } => {
                 let v = self.value(b, *value)?;
@@ -670,10 +731,10 @@ impl<'a> Lowerer<'a> {
                         sig.params.len()
                     )));
                 }
-                let arg_vals = args
-                    .iter()
-                    .map(|v| self.value(b, *v))
-                    .collect::<Result<Vec<_>, _>>()?;
+                let mut arg_vals = Vec::new();
+                for &a in args {
+                    arg_vals.extend(self.value_leaves(b, a)?);
+                }
                 let inst = match callee {
                     Callee::Direct(g) => {
                         let fr = self
@@ -694,23 +755,33 @@ impl<'a> Lowerer<'a> {
                     }
                     Callee::Indirect(v) => {
                         let callee_val = self.value(b, *v)?;
-                        let sig_ref = b.func.import_signature(signature(sig, self.call_conv));
+                        let sig_ref =
+                            b.func
+                                .import_signature(signature(self.f_module, sig, self.call_conv));
                         b.ins().call_indirect(sig_ref, callee_val, &arg_vals)
                     }
                 };
                 results.extend_from_slice(b.inst_results(inst));
             }
         }
-        if results.len() != dst.len() {
-            return Err(internal(format!(
-                "fn `{}`: instruction defines {} locals, got {} results",
-                self.f.name,
-                dst.len(),
-                results.len()
-            )));
+        let mut results = results.into_iter();
+        for &local in dst {
+            let n = cl_leaves(
+                self.f_module,
+                self.f.local_ty(local).expect("local in range"),
+            )
+            .len();
+            let leaves = (0..n)
+                .map(|_| {
+                    results
+                        .next()
+                        .ok_or_else(|| internal("instruction has too few results"))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            self.values[local as usize] = Some(leaves);
         }
-        for (&local, &val) in dst.iter().zip(&results) {
-            self.values[local as usize] = Some(val);
+        if results.next().is_some() {
+            return Err(internal("instruction has too many results"));
         }
         Ok(())
     }
@@ -737,7 +808,9 @@ impl<'a> Lowerer<'a> {
                     f.name, self.cur_block
                 )));
             };
-            args.push(BlockArg::Value(self.value(b, val)?));
+            for leaf in self.value_leaves(b, val)? {
+                args.push(BlockArg::Value(leaf));
+            }
         }
         Ok(args)
     }
@@ -786,10 +859,10 @@ impl<'a> Lowerer<'a> {
                 b.ins().jump(self.blocks[*default as usize], &args);
             }
             Term::Return(values) => {
-                let vals = values
-                    .iter()
-                    .map(|v| self.value(b, *v))
-                    .collect::<Result<Vec<_>, _>>()?;
+                let mut vals = Vec::new();
+                for &v in values {
+                    vals.extend(self.value_leaves(b, v)?);
+                }
                 b.ins().return_(&vals);
             }
             Term::Unreachable => {
@@ -803,6 +876,7 @@ impl<'a> Lowerer<'a> {
 #[allow(clippy::too_many_arguments)]
 fn lower_function(
     f: &emela_nir::Function,
+    f_module: &Module,
     func_ids: &[cranelift_module::FuncId],
     data_ids: &[cranelift_module::DataId],
     ext_func_ids: &[Option<cranelift_module::FuncId>],
@@ -827,7 +901,7 @@ fn lower_function(
     let blocks: Vec<ir::Block> = block_ids.into_iter().map(Option::unwrap).collect();
     builder.append_block_params_for_function_params(blocks[entry as usize]);
     let func_params: Vec<ir::Value> = builder.block_params(blocks[entry as usize]).to_vec();
-    let mut values: Vec<Option<ir::Value>> = vec![None; f.locals.len()];
+    let mut values: Vec<Option<Vec<ir::Value>>> = vec![None; f.locals.len()];
     for (bi, block) in f.blocks.iter().enumerate() {
         for inst in &block.insts {
             let Inst::Assign {
@@ -837,15 +911,18 @@ fn lower_function(
             else {
                 break;
             };
-            let ty = cl_type(f.local_ty(dst[0]).expect("phi local in range"))
-                .expect("phi has a scalar type");
-            let param = builder.append_block_param(blocks[bi], ty);
-            values[dst[0] as usize] = Some(param);
+            let params: Vec<ir::Value> =
+                cl_leaves(f_module, f.local_ty(dst[0]).expect("phi local in range"))
+                    .into_iter()
+                    .map(|ty| builder.append_block_param(blocks[bi], ty))
+                    .collect();
+            values[dst[0] as usize] = Some(params);
         }
     }
 
     let mut lower = Lowerer {
         f,
+        f_module,
         values,
         blocks: blocks.clone(),
         cur_block: entry,
@@ -868,9 +945,12 @@ fn lower_function(
         lower.cur_block = bi;
         builder.switch_to_block(cl_block);
         if bi == entry {
-            // NIR invariant: parameters are locals `0..sig.params.len()`.
-            for (i, &val) in func_params.iter().enumerate() {
-                lower.values[i] = Some(val);
+            // NIR invariant: parameters are locals `0..sig.params.len()`, flattened per leaf.
+            let mut pi = 0;
+            for (i, &ty) in f.sig.params.iter().enumerate() {
+                let n = cl_leaves(f_module, ty).len();
+                lower.values[i] = Some(func_params[pi..pi + n].to_vec());
+                pi += n;
             }
         }
         for inst in &block.insts {

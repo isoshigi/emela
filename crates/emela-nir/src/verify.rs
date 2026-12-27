@@ -128,9 +128,27 @@ impl Check<'_> {
             if !t.is_value() {
                 self.err("a parameter cannot be void or pair");
             }
+            if let Ty::Agg(id) = t
+                && self
+                    .m
+                    .aggs
+                    .get(id as usize)
+                    .is_none_or(|a| a.leaves.is_empty())
+            {
+                self.err("an aggregate parameter must have a non-empty layout");
+            }
         }
         if matches!(sig.ret, Ty::Pair) && sig.params.contains(&Ty::Pair) {
             self.err("pair cannot be a parameter");
+        }
+        if let Ty::Agg(id) = sig.ret
+            && self
+                .m
+                .aggs
+                .get(id as usize)
+                .is_none_or(|a| a.leaves.is_empty())
+        {
+            self.err("an aggregate result must have a non-empty layout");
         }
     }
 
@@ -238,6 +256,15 @@ impl Check<'_> {
         for (i, &t) in f.locals.iter().enumerate() {
             if !t.is_value() {
                 self.err(format!("local #{i} has type {}", t.name()));
+            }
+            if let Ty::Agg(id) = t
+                && self
+                    .m
+                    .aggs
+                    .get(id as usize)
+                    .is_none_or(|a| a.leaves.is_empty())
+            {
+                self.err(format!("local #{i} has an invalid aggregate layout"));
             }
         }
         let n = f.blocks.len();
@@ -432,6 +459,63 @@ impl Check<'_> {
                 self.cur_block = saved_block;
                 self.cur_inst = saved_inst;
                 self.defined(f, dst, &[t]);
+            }
+            Op::AggZero(id) => {
+                if self
+                    .m
+                    .aggs
+                    .get(*id as usize)
+                    .is_none_or(|a| a.leaves.is_empty())
+                {
+                    self.err("agg_zero has an invalid layout");
+                }
+                self.defined(f, dst, &[Ty::Agg(*id)]);
+            }
+            Op::Agg(values) => {
+                let id = match dst.first().and_then(|&l| f.local_ty(l)) {
+                    Some(Ty::Agg(id)) => id,
+                    _ => {
+                        self.err("agg must define an aggregate local");
+                        return;
+                    }
+                };
+                let Some(agg) = self.m.aggs.get(id as usize) else {
+                    self.err("agg has an invalid layout");
+                    return;
+                };
+                if values.len() != agg.leaves.len() {
+                    self.err(format!(
+                        "agg has {} leaves, expected {}",
+                        values.len(),
+                        agg.leaves.len()
+                    ));
+                }
+                for (v, &s) in values.iter().zip(&agg.leaves) {
+                    self.expect(f, *v, s.ty());
+                }
+                self.defined(f, dst, &[Ty::Agg(id)]);
+            }
+            Op::AggGet { base, index } => {
+                let id = match self.value_ty(f, *base) {
+                    Some(Ty::Agg(id)) => id,
+                    Some(t) => {
+                        self.err(format!(
+                            "agg_get base has type {}, expected an aggregate",
+                            t.name()
+                        ));
+                        return;
+                    }
+                    None => return,
+                };
+                let Some(agg) = self.m.aggs.get(id as usize) else {
+                    self.err("agg_get base has an invalid layout");
+                    return;
+                };
+                let Some(&s) = agg.leaves.get(*index as usize) else {
+                    self.err("agg_get index out of range");
+                    return;
+                };
+                self.defined(f, dst, &[s.ty()]);
             }
             Op::Copy(v) => {
                 let t = self.value_ty(f, *v);
