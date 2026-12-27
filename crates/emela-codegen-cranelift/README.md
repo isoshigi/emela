@@ -1,110 +1,49 @@
 # emela-codegen-cranelift
 
-Minimal evaluation prototype of a Cranelift native backend for the Emela LIR. It lowers a
-`emela_lir::Module` to Cranelift IR and emits a host-native ELF object file that can be linked
-with `cc` and executed.
-
-This is **not** a complete backend: only a scalar, heap-free subset of the LIR is implemented,
-and every other construct returns `Error::Unsupported { feature, detail }` rather than producing
-incorrect code.
+Cranelift backend for the verified Emela NIR (`emela-nir`). It lowers a `emela_nir::Module` to
+Cranelift IR and emits a host-native ELF object file carrying all functions, data objects and
+external linkage symbols, so a caller can link it with the fixed Emela C runtime and `cc`.
 
 ## API
 
 ```rust
-pub struct Output {
-    pub object: Vec<u8>,
-    pub functions: usize,
-    pub stmts: usize,
-}
+pub enum OptLevel { None, Speed, Size } // Default: Speed
+pub struct EmitOptions { pub opt: OptLevel } // Default
+pub enum EmitError { Unsupported { feature, detail }, Internal(String) }
 
-pub enum Error {
-    Unsupported { feature: String, detail: String },
-    Internal(String),
-}
-
-pub enum OptLevel { None, Speed, Size }
-
-pub fn compile(module: &emela_lir::Module) -> Result<Output, Error>;
-pub fn compile_with_opt(module: &emela_lir::Module, opt_level: OptLevel) -> Result<Output, Error>;
-pub fn compile_ir(module: &emela_lir::Module) -> Result<String, Error>;
+pub fn emit(module: &emela_nir::Module, options: &EmitOptions) -> Result<Vec<u8>, EmitError>;
 ```
 
-`compile` defaults to `OptLevel::Speed`. `OptLevel` maps to Cranelift's `opt_level` setting
-(`none`, `speed`, `speed_and_size`). `compile_ir` runs the same lowering and Cranelift verifier
-but returns a readable IR dump without assembling, for lowering-time measurements and inspection.
-The target ISA is selected with `cranelift_native::builder()` and `cranelift_codegen::settings::Flags`;
-object emission uses `cranelift_object::{ObjectBuilder, ObjectModule}` and `module.finish().emit()`.
+The older LIR prototype API (`compile`, `compile_with_opt`, `compile_ir`, `Output`, `Error`) is
+retained for `emela-backend-bench` at the evaluation commit; new callers should use `emit`.
 
-## Supported LIR subset
+## Lowering decisions
 
-Input may be at `Stage::Flow` or any later stage; unsupported stage-specific constructs are
-rejected individually.
-
-| LIR construct | Support |
-|---|---|
-| `Repr` | `I32` → `i32`, `I64` → `i64`, `F64` → `f64`, `Ref` → `i64`, `Void` → no value |
-| `Function` | Defined functions and `external: Some(..)` / declared-only imports; `exported` → `Linkage::Export`, other definitions → `Linkage::Local` |
-| `Value::Const` | `Int`, `Int64`, `Float`, `Bool`, `Unit`; `String` unsupported |
-| `Value::Prim` | All 13 `PrimOp`s for `PrimTy::{I32, Pos, I64, U8, U32, U64, F64}`; `PrimTy::String` unsupported |
-| `Value::Call` | `Callee::Direct` (module or imported declaration) without `on_fail` or `suspends` |
-| `Value::Coerce` | Identity when representations agree; representation-changing (`Any`) unsupported |
-| `Stmt` | `Let` (without `on_defect`/`on_suspend`), `If`, `Switch`, `Loop`, `Block` |
-| `Term` | `Return`, `Yield`, `Break`, `Recur`, `Unreachable` |
-
-`Stmt::Switch` supports `SwitchOn::Lit` (i32/i64 keys) and `SwitchOn::Tag` for `i32`-represented
-enums, lowered as a linear chain of equality tests with shared blocks for equal case bodies.
-`Stmt::Protect`, `Stmt::Dup`, `Stmt::Drop`, `Term::Fail`, `Term::Defect`, `Term::Unwind`, builtins,
-runtime operations, heap values (`Make`, `Field`, `Tag` on `Ref`, `Tuple`, `List`), closures,
-evidence tables, handlers, fibers, indirect and effect-operation calls are all rejected with
-`Error::Unsupported`.
-
-Primitive operations follow `crates/emela-lir/src/ir.rs`:
-
-- `I32`, `Pos`, `I64`, `U8`: signed `sdiv`/`srem`/`slt`/…; `U32`, `U64`: unsigned
-  `udiv`/`urem`/`ult`/…; `Pos` is allowed to wrap. `Add`/`Sub`/`Mul` on `U8` mask the low 8 bits,
-  while its division, remainder and comparisons are signed `i32`.
-- `Not` is unary logical not on an `i32` truth value.
-- `Neg`, `Add`, `Sub`, `Mul`, `Div` work on `F64`; `Rem` on `F64` is unsupported (Cranelift has no
-  `frem`).
-- Comparisons yield an `i32` (`0` or `1`) by zero-extending Cranelift's I8 truthy result.
-
-## Design decisions
-
-- `Repr::Ref` is passed as a raw 64-bit integer (`types::I64`) so that pure `ref` passthrough and
-  `Callee::Direct` calls with `ref` arguments work under the native System V / platform default
-  calling convention (`CallConv::triple_default(&triple)`; `CallConv::SystemV` on x86-64 Linux).
-  No heap layout, allocation or reference counting is provided.
-- Every LIR `VarId` becomes one `cranelift_frontend::Variable`. Structured `If`, `Loop`, `Switch`
-  and `Block` statements create a join `Block` that `Term::Yield` (and `Term::Break` for that
-  `Block`'s label) branches to; `def_var` in the arms lets `FunctionBuilder` insert block params
-  for merges. Loop headers receive new loop-variable definitions on `Term::Recur`. Blocks are
-  sealed at the end of the function with `FunctionBuilder::seal_all_blocks`; eager sealing would
-  produce better compile times on large functions.
-- When all paths out of a compound statement diverge, its join block is filled with a user trap
-  (code 1) and the dead tail of the enclosing sequence is skipped.
-- `external` functions use a host symbol from the `native`, `c`, `wasm` or `js` binding
-  (`HostRef::Global` or `HostRef::Import::name`), falling back to the LIR function name.
-- Every generated function is checked with `cranelift_codegen::verifier::verify_function`; a
-  failure is returned as `Error::Internal`.
-
-## Limitations relevant to Cranelift vs LLVM evaluation
-
-- Only scalar arithmetic/control flow and direct calls are benchmarkable. There are no host
-  calls to a real Emela runtime, no heap objects, no strings, no exceptions/defects (division by
-  zero and `MIN / -1` **trap** via Cranelift's `sdiv`/`udiv` rather than raising an Emela defect),
-  no unwinding info, no SIMD, no tail calls and no indirect calls.
-- `f64` comparisons use Cranelift's ordered `FloatCC` conditions; `Rem` on `F64` is absent.
-- `SwitchOn::Lit` uses a linear comparison chain, not a jump table; Cranelift's `br_table` is not
-  used. This skews switch-heavy benchmarks relative to a backend that emits jump tables.
-- No LIR optimisation passes are run here; only Cranelift's own `opt_level` varies. Function and
-  data sections are not split per function, and no debug info or profile data is emitted.
-- Float ABI is the platform default; for `Ref`, passing a pointer as `i64` matches the C ABI on
-  64-bit targets only.
+- **Locals.** Every NIR local gets one 8-byte, 8-byte-aligned explicit stack slot. Incoming
+  parameters (locals `0..sig.params.len()`) are stored into their slots at entry, every local read
+  loads from its slot, every result stores into its destination slot, and `Op::AddrOfLocal` returns
+  the slot address. There is one source of truth for each local, even when a runtime helper takes
+  its address.
+- **Types.** `I32 -> i32`, `I64`/`Ptr -> i64` (64-bit host), `F64 -> f64`, `Void` -> no value,
+  `Pair` -> two `i64` results (the x86-64 System V C ABI for `em_bytes` in rax:rdx).
+- **Externs.** Externs used through `Op::AddrOfExtern` or data relocations are declared as imported
+  data objects; externs used through `Callee::Extern` are declared as imported functions. Unused
+  externs are skipped so a symbol defined in this object is not turned into an import.
+- **Data.** `DataDescription::define` with alignment and `write_function_addr` / `write_data_addr`
+  relocations for all 8-byte pointer slots. Data is writable (constant cells and `em_sched` are
+  written at run time, and absolute relocations link cleanly in PIE).
+- **Control flow.** NIR basic blocks map one-to-one to Cranelift blocks; `Switch` uses a comparison
+  chain (works for i32/i64 and sparse keys), `Unreachable` emits a trap. Every function is checked
+  with `cranelift_codegen::verifier::verify_function` before assembly.
+- **Target.** `cranelift_native::builder()` for the host, `CallConv::triple_default`, and
+  `cranelift_object::{ObjectBuilder, ObjectModule}` for ELF emission. `OptLevel` maps to Cranelift's
+  `opt_level` setting (`none`, `speed`, `speed_and_size`). Linking with the fixed C runtime requires
+  `-lm` (the runtime calls `fmod` and `round`), as in the C backend's test harness.
 
 ## Tests
 
-`cargo test -p emela-codegen-cranelift` builds valid LIR modules with `emela_lir::FnBuilder`,
-verifies them with `emela_lir::verify`, checks emitted ELF symbols with `object`, rejects
-unsupported constructs, and links exported functions with `cc` (`tests/compile.rs`) to run native
-code for arithmetic, `if`/`yield`, loops/`recur`/`break`, `switch`, direct calls and `f64`/`i64`/`ref`
-ABI values.
+`tests/nir_direct.rs` builds valid NIR modules directly, verifies them with `emela_nir::verify`,
+emits objects, links them with the fixed runtime and executes them (covering arithmetic, control
+flow, stack slots, direct/extern/indirect calls, data/function relocations, exported symbols and
+`Pair` returns). `tests/nir_backend.rs` uses `emela_codegen_native::testkit` to run Emela source
+programs and compare stdout/stderr/exit code with `crates/emela-codegen-c/tests/programs/*.expected`.
