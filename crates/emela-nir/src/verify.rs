@@ -440,6 +440,18 @@ impl Check<'_> {
                     None => self.defined(f, dst, &[]),
                 }
             }
+            Op::Select { cond, then_, else_ } => {
+                self.expect(f, *cond, Ty::I32);
+                let ty = self.value_ty(f, *then_);
+                if let Some(ty) = ty
+                    && !ty.is_value()
+                {
+                    self.err("select arm cannot be void or pair");
+                }
+                let ty = ty.unwrap_or(Ty::I32);
+                self.expect(f, *else_, ty);
+                self.defined(f, dst, &[ty]);
+            }
             Op::Convert { value, to } => {
                 match (*to, self.value_ty(f, *value)) {
                     (Scalar::I32 | Scalar::I64, Some(t)) if t.is_value() && t != Ty::F64 => {}
@@ -468,7 +480,11 @@ impl Check<'_> {
                 if !ty.is_int() && *ty != Scalar::Ptr {
                     self.err("integer binary operation on a non-integer type");
                 }
-                if matches!(op, IntBinOp::UDiv | IntBinOp::URem) && *ty == Scalar::Ptr {
+                if matches!(
+                    op,
+                    IntBinOp::SDiv | IntBinOp::SRem | IntBinOp::UDiv | IntBinOp::URem
+                ) && *ty == Scalar::Ptr
+                {
                     self.err("division of pointers");
                 }
                 self.expect_scalar(f, *a, *ty);

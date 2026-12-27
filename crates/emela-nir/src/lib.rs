@@ -28,6 +28,7 @@ mod ir;
 mod layout;
 mod lower;
 mod names;
+mod opt;
 mod ssa;
 mod verify;
 

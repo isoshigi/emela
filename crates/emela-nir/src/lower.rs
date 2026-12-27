@@ -273,6 +273,7 @@ pub fn lower(
 
     if lower.errors.is_empty() {
         let nir = lower.statics.module();
+        crate::opt::optimize(nir);
         if let Err(errors) = crate::verify(nir) {
             if std::env::var_os("DUMP_NIR").is_some() {
                 std::fs::write("/tmp/opencode/dbg.nir.txt", crate::dump(nir)).unwrap();

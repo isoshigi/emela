@@ -158,6 +158,10 @@ pub enum IntBinOp {
     Add,
     Sub,
     Mul,
+    /// Signed division (truncating toward zero).
+    SDiv,
+    /// Signed remainder.
+    SRem,
     /// Unsigned division (the operands' bits are interpreted as unsigned).
     UDiv,
     /// Unsigned remainder.
@@ -256,6 +260,14 @@ pub enum Op {
     /// Copy (including scalar-to-pointer bit casts of the same width only where the verifier
     /// allows; use [`Op::Convert`] for explicit conversions).
     Copy(Value),
+    /// Selects `then_` when `cond` (an `I32`) is nonzero, `else_` otherwise. Both arms have the
+    /// same type. Does not evaluate the unselected arm's side effects (there are none: arms are
+    /// SSA values).
+    Select {
+        cond: Value,
+        then_: Value,
+        else_: Value,
+    },
     /// Zero-extend or truncate an integer to the destination's width.
     Convert {
         value: Value,
@@ -590,6 +602,23 @@ impl FunctionBuilder {
 
     pub fn copy(&mut self, ty: Ty, value: impl Into<Value>) -> LocalId {
         self.ins(ty, Op::Copy(value.into()))
+    }
+
+    pub fn select(
+        &mut self,
+        cond: impl Into<Value>,
+        then_: impl Into<Value>,
+        else_: impl Into<Value>,
+    ) -> LocalId {
+        let cond = cond.into();
+        let then_ = then_.into();
+        let else_ = else_.into();
+        let ty = match then_ {
+            Value::Local(l) => self.func.local_ty(l).expect("select arm has a type"),
+            Value::Const(c) => c.ty(),
+            _ => Ty::Ptr,
+        };
+        self.ins(ty, Op::Select { cond, then_, else_ })
     }
 
     pub fn convert(&mut self, to: Scalar, value: impl Into<Value>) -> LocalId {

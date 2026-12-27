@@ -344,6 +344,7 @@ fn op_values(op: &Op, out: &mut Vec<Value>) {
         | Op::Bitcast { value: v, .. }
         | Op::Load { base: v, .. }
         | Op::Un { a: v, .. } => out.push(*v),
+        Op::Select { cond, then_, else_ } => out.extend([*cond, *then_, *else_]),
         Op::PtrAdd { base, offset } => out.extend([*base, *offset]),
         Op::IntBin { a, b, .. } | Op::F64Bin { a, b, .. } | Op::Cmp { a, b, .. } => {
             out.extend([*a, *b])
@@ -504,6 +505,12 @@ impl<'a> Lowerer<'a> {
             }
             Op::AddrOfExtern(e) => results.push(self.value(b, Value::Extern(*e))?),
             Op::Copy(v) => results.push(self.value(b, *v)?),
+            Op::Select { cond, then_, else_ } => {
+                let c = self.value(b, *cond)?;
+                let t = self.value(b, *then_)?;
+                let f = self.value(b, *else_)?;
+                results.push(b.ins().select(c, t, f));
+            }
             Op::Convert { value, to } => {
                 let v = self.value(b, *value)?;
                 let src_ty = self.value_ty(*value)?;
@@ -552,6 +559,8 @@ impl<'a> Lowerer<'a> {
                     IntBinOp::Add => b.ins().iadd(lhs, r),
                     IntBinOp::Sub => b.ins().isub(lhs, r),
                     IntBinOp::Mul => b.ins().imul(lhs, r),
+                    IntBinOp::SDiv => b.ins().sdiv(lhs, r),
+                    IntBinOp::SRem => b.ins().srem(lhs, r),
                     IntBinOp::UDiv => b.ins().udiv(lhs, r),
                     IntBinOp::URem => b.ins().urem(lhs, r),
                     IntBinOp::BitAnd => b.ins().band(lhs, r),

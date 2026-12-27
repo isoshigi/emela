@@ -50,6 +50,10 @@ pub fn dom_preorder(f: &Function) -> Vec<BlockId> {
             children[idom[b] as usize].push(b as BlockId);
         }
     }
+    // The verifier does not check uses in unreachable blocks, but both backends still emit them.
+    // Visit the reachable dominator tree before the unreachable blocks attached by the fake entry
+    // edges, so a definition in reachable code is always lowered before an unreachable use.
+    children[f.entry as usize].sort_by_key(|&b| !reachable[b as usize]);
     let mut order = Vec::with_capacity(n);
     let mut todo = vec![f.entry];
     while let Some(b) = todo.pop() {
@@ -378,6 +382,11 @@ fn collect_uses(op: &Op, out: &mut [u64]) {
         | Op::Bitcast { value: v, .. }
         | Op::Load { base: v, .. }
         | Op::Un { a: v, .. } => push_use(*v, out),
+        Op::Select { cond, then_, else_ } => {
+            push_use(*cond, out);
+            push_use(*then_, out);
+            push_use(*else_, out);
+        }
         Op::PtrAdd { base, offset } => {
             push_use(*base, out);
             push_use(*offset, out);
@@ -459,6 +468,11 @@ fn rename(
             | Op::Bitcast { value: v, .. }
             | Op::Load { base: v, .. }
             | Op::Un { a: v, .. } => rewrite_value(v, stacks),
+            Op::Select { cond, then_, else_ } => {
+                rewrite_value(cond, stacks);
+                rewrite_value(then_, stacks);
+                rewrite_value(else_, stacks);
+            }
             Op::PtrAdd { base, offset } => {
                 rewrite_value(base, stacks);
                 rewrite_value(offset, stacks);

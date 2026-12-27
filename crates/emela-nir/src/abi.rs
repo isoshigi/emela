@@ -169,7 +169,9 @@ pub fn ext(m: &mut crate::Module, name: &str) -> ExternId {
         // Global variables: only their addresses are taken by NIR (never called).
         "em_defect" | "em_failure" | "em_suspending" | "em_sched" | "em_desc_array_val"
         | "em_desc_array_ref" | "em_desc_cell_val" | "em_desc_cell_ref" | "em_desc_string"
-        | "em_desc_cons_val" | "em_desc_cons_ref" | "em_desc_box_val" => Sig::new([], Void),
+        | "em_desc_cons_val" | "em_desc_cons_ref" | "em_desc_box_val" | "em_bins" | "em_live" => {
+            Sig::new([], Void)
+        }
         _ => panic!("unknown runtime symbol `{name}`"),
     };
     m.declare_extern(name, sig)

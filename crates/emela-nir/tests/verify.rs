@@ -111,3 +111,49 @@ fn accepts_phi_at_merge_and_rejects_incomplete_phi() {
     verify(&build(true)).unwrap();
     assert!(verify(&build(false)).is_err());
 }
+
+#[test]
+fn accepts_select_and_signed_division() {
+    let mut fb = FunctionBuilder::new(
+        "f",
+        Linkage::Internal,
+        Sig::new([Ty::I32, Ty::I64], Ty::I64),
+    );
+    let cond = fb.param(0);
+    let x = fb.param(1);
+    let one = fb.i64(1);
+    let q = fb.int_bin(
+        IntBinOp::SDiv,
+        Scalar::I64,
+        Value::Local(x),
+        Value::Local(one),
+    );
+    let r = fb.int_bin(
+        IntBinOp::SRem,
+        Scalar::I64,
+        Value::Local(x),
+        Value::Local(one),
+    );
+    let s = fb.select(Value::Local(cond), Value::Local(q), Value::Local(r));
+    fb.ret(vec![Value::Local(s)]);
+    let mut m = Module::default();
+    m.add_function(fb.finish());
+    verify(&m).unwrap();
+    let text = dump(&m);
+    assert!(text.contains("select"));
+    assert!(text.contains("sdiv.i64"));
+    assert!(text.contains("srem.i64"));
+}
+
+#[test]
+fn rejects_select_with_mismatched_arms() {
+    let mut fb = FunctionBuilder::new("f", Linkage::Internal, Sig::new([Ty::I32], Ty::I32));
+    let cond = fb.param(0);
+    let a = fb.i32(1);
+    let b = fb.f64(0);
+    let s = fb.select(Value::Local(cond), Value::Local(a), Value::Local(b));
+    fb.ret(vec![Value::Local(s)]);
+    let mut m = Module::default();
+    m.add_function(fb.finish());
+    assert!(verify(&m).is_err());
+}

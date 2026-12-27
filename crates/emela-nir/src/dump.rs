@@ -84,6 +84,8 @@ fn op_int(op: IntBinOp) -> &'static str {
         IntBinOp::Add => "add",
         IntBinOp::Sub => "sub",
         IntBinOp::Mul => "mul",
+        IntBinOp::SDiv => "sdiv",
+        IntBinOp::SRem => "srem",
         IntBinOp::UDiv => "udiv",
         IntBinOp::URem => "urem",
         IntBinOp::BitAnd => "and",
@@ -110,6 +112,9 @@ fn operation(op: &Op) -> String {
             format!("phi [{}]", ins.join(", "))
         }
         Op::Copy(v) => format!("copy {}", val(*v)),
+        Op::Select { cond, then_, else_ } => {
+            format!("select {}, {}, {}", val(*cond), val(*then_), val(*else_))
+        }
         Op::Convert { value, to } => format!("convert {} to {}", val(*value), to.name()),
         Op::PtrAdd { base, offset } => format!("ptradd {}, {}", val(*base), val(*offset)),
         Op::Bitcast { value, to } => format!("bitcast {} to {}", val(*value), to.name()),

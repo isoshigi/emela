@@ -515,6 +515,23 @@ impl<'ctx, 'm, 'a> Lowerer<'ctx, 'm, 'a> {
             Op::AddrOfFunc(f) => one(self.address_of_func(*f)?.into()),
             Op::AddrOfExtern(e) => one(self.externs[*e as usize].pointer().into()),
             Op::Copy(v) => one(self.value(*v)?),
+            Op::Select { cond, then_, else_ } => {
+                let cond = self
+                    .builder
+                    .build_int_compare(
+                        inkwell::IntPredicate::NE,
+                        self.as_int(self.value(*cond)?)?,
+                        self.i32_type().const_zero(),
+                        "sel.cond",
+                    )
+                    .map_err(|e| internal(format!("select condition: {e}")))?;
+                let t = self.value(*then_)?;
+                let f = self.value(*else_)?;
+                one(self
+                    .builder
+                    .build_select(cond, t, f, "select")
+                    .map_err(|e| internal(format!("select: {e}")))?)
+            }
             Op::Convert { value, to } => one(self.emit_convert(*value, *to)?),
             Op::Bitcast { value, to } => one(self.emit_bitcast(*value, *to)?),
             Op::PtrAdd { base, offset } => {
@@ -715,6 +732,14 @@ impl<'ctx, 'm, 'a> Lowerer<'ctx, 'm, 'a> {
                 .builder
                 .build_int_mul(lhs, rhs, "mul")
                 .map_err(|e| internal(format!("mul: {e}")))?,
+            IntBinOp::SDiv => self
+                .builder
+                .build_int_signed_div(lhs, rhs, "sdiv")
+                .map_err(|e| internal(format!("sdiv: {e}")))?,
+            IntBinOp::SRem => self
+                .builder
+                .build_int_signed_rem(lhs, rhs, "srem")
+                .map_err(|e| internal(format!("srem: {e}")))?,
             IntBinOp::UDiv => self
                 .builder
                 .build_int_unsigned_div(lhs, rhs, "udiv")
