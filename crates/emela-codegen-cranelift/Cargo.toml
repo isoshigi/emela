@@ -1,0 +1,21 @@
+[package]
+name = "emela-codegen-cranelift"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+description = "Evaluation prototype: Cranelift backend for the Emela LIR"
+
+[dependencies]
+emela-core.workspace = true
+emela-lir.workspace = true
+la-arena.workspace = true
+
+cranelift-codegen = "=0.136.3"
+cranelift-frontend = "=0.136.3"
+cranelift-module = "=0.136.3"
+cranelift-native = "=0.136.3"
+cranelift-object = "=0.136.3"
+
+[dev-dependencies]
+object = "0.40.0"
+tempfile = "3"
