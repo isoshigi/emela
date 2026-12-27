@@ -1,14 +1,17 @@
-//! Compares the LLVM and Cranelift LIR prototype backends on the same synthetic LIR module,
-//! against an equivalent C translation unit compiled by the host C compiler.
+//! Compares the LLVM and Cranelift NIR backends on the same synthetic LIR module.
 //!
-//! Run with `cargo run -p emela-backend-bench --release` and paste the Markdown output into
+//! Unlike the earlier LIR prototype benchmark, this measures the real shared pipeline:
+//! LIR → NIR (`emela-nir-lower`) → ELF object (each backend) → link with the fixed runtime
+//! (`emela-codegen-native::link`) → execution. Run with
+//! `cargo run -p emela-backend-bench --release` and paste the Markdown output into
 //! `docs/backend-evaluation.md`. All timings are host-dependent; record the machine and versions.
 
+use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
 use emela_core::TypeId;
-use emela_lir::{Const, FnBuilder, Module, PrimOp, PrimTy, Term, Value, verify};
+use emela_lir::{Const, FnBuilder, Module, PrimOp, PrimTy, Stage, Term, Value};
 
 const HELPERS: usize = 64;
 const HOT_N: i32 = 40_000;
@@ -121,56 +124,40 @@ fn build_module(helpers: usize) -> Module {
                                 args: vec![acc.into(), h.into()],
                             },
                         );
+                        let one = Const::Int(1);
                         let next_i = b.assign(
                             "next_i",
                             TypeId::INT,
                             Value::Prim {
                                 op: PrimOp::Add,
                                 ty: PrimTy::I32,
-                                args: vec![i.into(), Const::Int(1).into()],
+                                args: vec![i.into(), one.into()],
                             },
                         );
                         b.term(Term::Recur(vec![next_i.into(), next_acc.into()]));
                     },
                 );
-                b.term(Term::Yield(Some(exit.into())));
+                b.term(Term::Return(Some(exit.into())));
             },
         );
         b.term(Term::Return(Some(res.into())));
         lir.add(b.finish());
     }
-    verify(&lir).expect("synthetic LIR module must verify");
+    lir.stage = Stage::RefCounted;
     lir
 }
 
 fn equivalent_c(helpers: usize) -> String {
-    let mut c = String::from("#include <stdint.h>\n#include <stdio.h>\n");
+    let mut s = String::new();
+    s.push_str("#include <stdint.h>\n#include <stdio.h>\n");
     for k in 0..helpers {
         let limit = k % 13 + 1;
-        c.push_str(&format!(
+        s.push_str(&format!(
             "static int32_t h{k}(int32_t x) {{ return x < {limit} ? x * (x + 1) : x - {limit}; }}\n"
         ));
     }
-    c.push_str(
-        "int32_t hot(int32_t n) {\n  int32_t acc = 0;\n  for (int32_t i = 0; i < n; i++) acc += h0(i);\n  return acc;\n}\n",
-    );
-    c
-}
-
-fn median(mut xs: Vec<Duration>) -> Duration {
-    xs.sort();
-    xs[xs.len() / 2]
-}
-
-fn time<F: FnMut() -> T, T: Clone>(n: usize, mut f: F) -> (Duration, T) {
-    let mut samples = Vec::with_capacity(n);
-    let mut last = None;
-    for _ in 0..n {
-        let start = Instant::now();
-        last = Some(std::hint::black_box(f()));
-        samples.push(start.elapsed());
-    }
-    (median(samples), last.unwrap())
+    s.push_str("int32_t hot(int32_t n) {\n  int32_t acc = 0;\n  for (int32_t i = 0; i < n; i++) acc += h0(i);\n  return acc;\n}\n");
+    s
 }
 
 fn driver_c() -> String {
@@ -182,26 +169,40 @@ fn driver_c() -> String {
     )
 }
 
-fn link_and_run(
-    dir: &std::path::Path,
-    object: Option<&[u8]>,
-    c_source: &str,
-    label: &str,
-) -> (u32, Duration) {
-    let driver_path = dir.join(format!("{label}_driver.c"));
-    std::fs::write(&driver_path, driver_c()).unwrap();
+fn time<T>(n: usize, f: impl Fn() -> T) -> (Duration, T) {
+    let mut best = Duration::MAX;
+    let mut result = None;
+    for _ in 0..n {
+        let start = Instant::now();
+        let r = f();
+        let d = start.elapsed();
+        if d < best {
+            best = d;
+        }
+        result = Some(r);
+    }
+    (best, result.unwrap())
+}
+
+fn ms(d: Duration) -> f64 {
+    d.as_secs_f64() * 1000.0
+}
+
+fn link_and_run(dir: &Path, object: Option<&Path>, label: &str) -> (u32, Duration, Duration) {
+    let driver = dir.join(format!("{label}_driver.c"));
+    std::fs::write(&driver, driver_c()).unwrap();
     let exe = dir.join(format!("{label}.bin"));
-    std::fs::write(&driver_path, driver_c()).unwrap();
+    let link_start = Instant::now();
     let mut cmd = Command::new("cc");
-    cmd.arg("-O2").arg(&driver_path);
-    if let Some(bytes) = object {
-        let obj = dir.join(format!("{label}.o"));
-        std::fs::write(&obj, bytes).unwrap();
-        cmd.arg(&obj);
-    } else {
-        let c_path = dir.join(format!("{label}.c"));
-        std::fs::write(&c_path, c_source).unwrap();
-        cmd.arg(&c_path);
+    cmd.arg("-O2").arg(&driver);
+    if let Some(obj) = object {
+        cmd.arg(obj);
+        // The fixed runtime is compiled once per backend (the object alone has no `main`).
+        cmd.arg(dir.join("emela_runtime.c"))
+            .arg(dir.join("emela_native_rt.c"))
+            .arg("-fno-strict-aliasing")
+            .arg("-I")
+            .arg(dir);
     }
     let out = cmd.arg("-o").arg(&exe).output().unwrap();
     assert!(
@@ -209,6 +210,7 @@ fn link_and_run(
         "cc failed for {label}: {}",
         String::from_utf8_lossy(&out.stderr)
     );
+    let link_time = link_start.elapsed();
 
     let mut samples = Vec::with_capacity(ITERATIONS);
     let mut result = 0;
@@ -219,21 +221,54 @@ fn link_and_run(
         assert!(run.status.success(), "run failed for {label}");
         result = String::from_utf8_lossy(&run.stdout).trim().parse().unwrap();
     }
-    (result, median(samples))
-}
-
-fn ms(d: Duration) -> f64 {
-    d.as_secs_f64() * 1000.0
+    samples.sort();
+    (result, link_time, samples[samples.len() / 2])
 }
 
 fn main() {
     let lir = build_module(HELPERS);
     let c_source = equivalent_c(HELPERS);
     let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("emela_runtime.c"),
+        emela_codegen_native::RUNTIME_C,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("emela_runtime.h"),
+        emela_codegen_native::RUNTIME_H,
+    )
+    .unwrap();
+    std::fs::write(dir.path().join("emela.h"), emela_codegen_native::EMELA_H).unwrap();
+    std::fs::write(
+        dir.path().join("emela_native_rt.c"),
+        emela_codegen_native::SHIM_C,
+    )
+    .unwrap();
+
+    let (lower_time, nir) = time(ITERATIONS, || {
+        let out = emela_nir::lower(&lir, &emela_nir::Run::Main(None, vec![]), &[]).unwrap();
+        emela_nir::verify(&out.nir).unwrap();
+        out.nir
+    });
+
     let c_path = dir.path().join("equiv.c");
     std::fs::write(&c_path, &c_source).unwrap();
+    let (c_compile, c_path) = {
+        let t = Instant::now();
+        let out = Command::new("cc")
+            .arg("-O2")
+            .arg("-c")
+            .arg(&c_path)
+            .arg("-o")
+            .arg(dir.path().join("equiv.o"))
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        (t.elapsed(), dir.path().join("equiv.o"))
+    };
 
-    println!("# Backend prototype comparison (synthetic LIR)\n");
+    println!("# NIR backend comparison (synthetic LIR)\n");
     println!(
         "- LIR functions: {}, statements: {}",
         lir.functions.len(),
@@ -243,19 +278,20 @@ fn main() {
             .sum::<usize>()
     );
     println!(
-        "- Workload: `hot(40000)` = sum of `h0(i)` for `0..40000`, called {HOT_REPEATS} times in the timing driver; median of {ITERATIONS} process runs."
+        "- NIR functions: {}, data objects: {}",
+        nir.functions.len(),
+        nir.data.len()
     );
     println!(
-        "- Lowering/object times: median of {ITERATIONS} compilations of the full {HELPERS}-helper module.\n"
+        "- Workload: `hot({HOT_N})` called {HOT_REPEATS} times; median of {ITERATIONS} process runs. Times are the best of {ITERATIONS} compilations.\n"
     );
     println!(
-        "| Backend | Lowering only (ms) | Full compile + object (ms) | Object size (B) | Workload result | Execution (ms) |"
+        "| Backend | LIR→NIR (ms) | NIR→object (ms) | Link (ms) | Object (B) | Result | Execution (ms) |"
     );
-    println!("|---|---:|---:|---:|---:|---:|");
+    println!("|---|---:|---:|---:|---:|---:|---:|");
 
-    let mut rows: Vec<(String, f64, f64, usize, u32, f64)> = Vec::new();
+    let mut rows: Vec<(String, f64, f64, f64, usize, u32, f64)> = Vec::new();
 
-    let (llvm_ir, _) = time(ITERATIONS, || emela_codegen_llvm::compile_ir(&lir).unwrap());
     for (label, opt, tag) in [
         (
             "LLVM (O0, inkwell 23)",
@@ -268,23 +304,23 @@ fn main() {
             "llvm_o2",
         ),
     ] {
-        let (compile, object) = time(ITERATIONS, || {
-            emela_codegen_llvm::compile_with_opt(&lir, opt).unwrap()
+        let (t, bytes) = time(ITERATIONS, || {
+            emela_codegen_llvm::emit(&nir, &emela_codegen_llvm::EmitOptions { opt }).unwrap()
         });
-        let (res, exec) = link_and_run(dir.path(), Some(&object.object), &c_source, tag);
+        let obj = dir.path().join(format!("{tag}.o"));
+        std::fs::write(&obj, &bytes).unwrap();
+        let (res, link_t, exec) = link_and_run(dir.path(), Some(&obj), tag);
         rows.push((
             label.into(),
-            ms(llvm_ir),
-            ms(compile),
-            object.object.len(),
+            ms(lower_time),
+            ms(t),
+            ms(link_t),
+            bytes.len(),
             res,
             ms(exec),
         ));
     }
 
-    let (cr_ir, _) = time(ITERATIONS, || {
-        emela_codegen_cranelift::compile_ir(&lir).unwrap()
-    });
     for (label, opt, tag) in [
         (
             "Cranelift (none)",
@@ -297,60 +333,44 @@ fn main() {
             "cr_speed",
         ),
     ] {
-        let (compile, object) = time(ITERATIONS, || {
-            emela_codegen_cranelift::compile_with_opt(&lir, opt).unwrap()
+        let (t, bytes) = time(ITERATIONS, || {
+            emela_codegen_cranelift::emit(&nir, &emela_codegen_cranelift::EmitOptions { opt })
+                .unwrap()
         });
-        let (res, exec) = link_and_run(dir.path(), Some(&object.object), &c_source, tag);
+        let obj = dir.path().join(format!("{tag}.o"));
+        std::fs::write(&obj, &bytes).unwrap();
+        let (res, link_t, exec) = link_and_run(dir.path(), Some(&obj), tag);
         rows.push((
             label.into(),
-            ms(cr_ir),
-            ms(compile),
-            object.object.len(),
+            ms(lower_time),
+            ms(t),
+            ms(link_t),
+            bytes.len(),
             res,
             ms(exec),
         ));
     }
 
-    for (label, flag) in [
-        ("C baseline (cc -O0)", "-O0"),
-        ("C baseline (cc -O2)", "-O2"),
-    ] {
-        let (compile_c, ()) = time(ITERATIONS, || {
-            let out = Command::new("cc")
-                .arg(flag)
-                .arg("-c")
-                .arg(&c_path)
-                .arg("-o")
-                .arg(dir.path().join("equiv.o"))
-                .output()
-                .unwrap();
-            assert!(out.status.success());
-        });
-        let (res, exec) = link_and_run(
-            dir.path(),
-            None,
-            &c_source,
-            &format!("c{}", flag.trim_start_matches('-')),
-        );
-        rows.push((label.into(), 0.0, ms(compile_c), 0, res, ms(exec)));
-    }
+    let (c_res, c_link, c_exec) = link_and_run(dir.path(), Some(&c_path), "c_o2");
+    rows.push((
+        "C baseline (cc -O2)".into(),
+        0.0,
+        ms(c_compile),
+        ms(c_link),
+        0,
+        c_res,
+        ms(c_exec),
+    ));
 
-    let first = rows[0].4;
+    for row in &rows {
+        println!(
+            "| {} | {:.2} | {:.2} | {:.2} | {} | {} | {:.2} |",
+            row.0, row.1, row.2, row.3, row.4, row.5, row.6
+        );
+    }
+    let first = rows[0].5;
     assert!(
-        rows.iter().all(|r| r.4 == first),
+        rows.iter().all(|r| r.5 == first),
         "all backends must agree on the result"
     );
-    for (name, ir, full, obj, res, exec) in rows {
-        let lower_cell = if ir == 0.0 {
-            "-".to_string()
-        } else {
-            format!("{ir:.2}")
-        };
-        let obj_cell = if obj == 0 {
-            "-".to_string()
-        } else {
-            obj.to_string()
-        };
-        println!("| {name} | {lower_cell} | {full:.2} | {obj_cell} | {res} | {exec:.2} |");
-    }
 }

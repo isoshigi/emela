@@ -1,8 +1,8 @@
 //! Lowering of LIR `Builtin` operations to NIR calls and arithmetic.
 
+use crate::{Callee, CmpOp, IntBinOp, Op, Scalar, Sig, Ty, UnOp, Value};
 use emela_core::{Builtin, Type};
 use emela_lir::{Const, Operand, Repr};
-use emela_nir::{Callee, CmpOp, IntBinOp, Op, Scalar, Sig, Ty, UnOp, Value};
 
 use super::*;
 

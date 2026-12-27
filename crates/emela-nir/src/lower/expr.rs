@@ -1,10 +1,10 @@
 //! Lowering of LIR `Value` (including `Prim`, `Builtin`, `Fiber` and `Runtime`).
 
-use emela_core::{FiberOp, KernelOp, Type, TypeId};
-use emela_lir::{Callee, Const, PrimOp, PrimTy, RuntimeOp, Value as LirValue, enum_repr};
-use emela_nir::{
+use crate::{
     CmpOp, Const as NirConst, DataId, F64BinOp, IntBinOp, Op, Scalar, Sig, Ty, UnOp, Value,
 };
+use emela_core::{FiberOp, KernelOp, Type, TypeId};
+use emela_lir::{Callee, Const, PrimOp, PrimTy, RuntimeOp, Value as LirValue, enum_repr};
 
 use super::*;
 
@@ -161,8 +161,8 @@ impl<'m> Lowerer<'m> {
             LirValue::MakeClosure { function, captures } => {
                 let fid = self.funcs[ix(*function)];
                 if captures.is_empty() {
-                    let name =
-                        check::display_name(&self.lir().functions[*function].name).to_owned();
+                    let name = crate::names::display_name(&self.lir().functions[*function].name)
+                        .to_owned();
                     let d = self.statics.static_closure(fid, &name);
                     let p = cx.fb.data(d);
                     assign(cx, Value::Local(p));
@@ -171,7 +171,8 @@ impl<'m> Lowerer<'m> {
                 let mut refs = vec![false];
                 let args: Vec<Operand> = captures.iter().map(|&c| Operand::Var(c)).collect();
                 refs.extend(Self::refs_of(f, &args));
-                let name = check::display_name(&self.lir().functions[*function].name).to_owned();
+                let name =
+                    crate::names::display_name(&self.lir().functions[*function].name).to_owned();
                 let desc = self.statics.desc(DescKey {
                     kind: 0,
                     nfields: args.len() + 1,
@@ -648,7 +649,7 @@ impl<'m> Lowerer<'m> {
                 let sig = self.lir_sig(&self.lir().functions[*g]);
                 let rets = sig.ret_count();
                 let d: Vec<LocalId> = (0..rets).map(|_| cx.fb.local(sig.ret)).collect();
-                self.call(cx, d.clone(), emela_nir::Callee::Direct(fid), sig, a);
+                self.call(cx, d.clone(), crate::Callee::Direct(fid), sig, a);
                 if let (Some(dst), Some(&l)) = (dst, d.first()) {
                     cx.fb.op(vec![cx.v(dst)], Op::Copy(Value::Local(l)));
                 }
@@ -676,7 +677,7 @@ impl<'m> Lowerer<'m> {
                 self.call(
                     cx,
                     d.clone(),
-                    emela_nir::Callee::Indirect(Value::Local(fnptr)),
+                    crate::Callee::Indirect(Value::Local(fnptr)),
                     sig,
                     call_args,
                 );
@@ -710,7 +711,7 @@ impl<'m> Lowerer<'m> {
                 self.call(
                     cx,
                     d.clone(),
-                    emela_nir::Callee::Indirect(Value::Local(fnptr)),
+                    crate::Callee::Indirect(Value::Local(fnptr)),
                     sig,
                     call_args,
                 );

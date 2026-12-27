@@ -9,26 +9,24 @@ mod builtin;
 mod entry;
 mod expr;
 
-use emela_codegen_c::check;
+use crate::{
+    BlockId, Callee, Const, DataId, ExternId, FuncId, FunctionBuilder, Linkage, LocalId, Module,
+    Op, Sig, Term as NirTerm, Ty, Value,
+};
 use emela_lir::{
     DropKind, FnId as LirFnId, Function as LirFunction, LabelId, Module as LirModule, OnFail,
     Operand, Repr, SeqId, Stage, Stmt, StmtId, SwitchOn, Term, Unpack, VarId,
-};
-use emela_nir::{
-    BlockId, Callee, Const, DataId, ExternId, FuncId, FunctionBuilder, Linkage, LocalId, Module,
-    Op, Sig, Term as NirTerm, Ty, Value,
 };
 use rustc_hash::FxHashMap;
 
 use crate::abi;
 use crate::layout::{self, DescKey, Statics};
 use crate::{LowerError, LowerErrorKind, abi::nir_ty};
-use emela_codegen_c::names;
 
 /// The output of [`lower`]: the NIR module plus the host C files it needs.
 #[derive(Debug, Clone)]
 pub struct Output {
-    pub nir: emela_nir::Module,
+    pub nir: crate::Module,
     pub bundled: Vec<(String, String)>,
     pub host_files: Vec<String>,
 }
@@ -206,14 +204,14 @@ pub fn lower(
 
     // Declare all LIR functions first, so calls (including recursion) have stable indices.
     for (id, f) in lir.functions.iter() {
-        let name = names::function(ix(id), &f.name);
+        let name = crate::names::function(ix(id), &f.name);
         let sig = lower.lir_sig(f);
         let sig = sig.clone();
         let fid = lower.declare(name, Linkage::Internal, sig.clone());
         lower.funcs.push(fid);
         if f.constant {
             let init = lower.declare(
-                format!("{}_{}", names::function(ix(id), &f.name), "init"),
+                format!("{}_{}", crate::names::function(ix(id), &f.name), "init"),
                 Linkage::Internal,
                 sig.clone(),
             );
@@ -223,13 +221,13 @@ pub fn lower(
             let mut sm_params = vec![Ty::Ptr, Ty::I64];
             sm_params.extend(sig.params.iter().copied());
             let sm = lower.declare(
-                format!("{}_{}", names::function(ix(id), &f.name), "sm"),
+                format!("{}_{}", crate::names::function(ix(id), &f.name), "sm"),
                 Linkage::Internal,
                 Sig::new(sm_params, sig.ret),
             );
             lower.machines.insert(id, sm);
             let resume = lower.declare(
-                format!("{}_{}", names::function(ix(id), &f.name), "resume"),
+                format!("{}_{}", crate::names::function(ix(id), &f.name), "resume"),
                 Linkage::Internal,
                 Sig::new([Ty::Ptr, Ty::I64], Ty::I64),
             );
@@ -266,9 +264,9 @@ pub fn lower(
 
     if lower.errors.is_empty() {
         let nir = lower.statics.module();
-        if let Err(errors) = emela_nir::verify(nir) {
+        if let Err(errors) = crate::verify(nir) {
             if std::env::var_os("DUMP_NIR").is_some() {
-                std::fs::write("/tmp/opencode/dbg.nir.txt", emela_nir::dump(nir)).unwrap();
+                std::fs::write("/tmp/opencode/dbg.nir.txt", crate::dump(nir)).unwrap();
             }
             return Err(vec![LowerError::new(
                 LowerErrorKind::Internal,
@@ -325,13 +323,13 @@ impl<'m> Lowerer<'m> {
     }
 
     fn declare(&mut self, name: String, linkage: Linkage, sig: Sig) -> FuncId {
-        self.statics.module().add_function(emela_nir::Function {
+        self.statics.module().add_function(crate::Function {
             name,
             linkage,
             sig: sig.clone(),
             locals: sig.params.clone(),
             entry: 0,
-            blocks: vec![emela_nir::Block {
+            blocks: vec![crate::Block {
                 insts: Vec::new(),
                 term: NirTerm::Unreachable,
             }],
@@ -432,17 +430,12 @@ impl<'m> Lowerer<'m> {
     /// The 64-bit `em_word` bits of an operand (for slots, arrays and `em_word` arguments).
     /// Coerces an integer local of a different width to `ty`, so NIR arithmetic operands always
     /// agree with their declared scalar type.
-    pub(super) fn scalar_arg(
-        &mut self,
-        cx: &mut Cx<'_>,
-        l: LocalId,
-        ty: emela_nir::Scalar,
-    ) -> LocalId {
+    pub(super) fn scalar_arg(&mut self, cx: &mut Cx<'_>, l: LocalId, ty: crate::Scalar) -> LocalId {
         let actual = match cx.fb.func.local_ty(l) {
-            Some(Ty::I32) => Some(emela_nir::Scalar::I32),
-            Some(Ty::I64) => Some(emela_nir::Scalar::I64),
-            Some(Ty::F64) => Some(emela_nir::Scalar::F64),
-            Some(Ty::Ptr) => Some(emela_nir::Scalar::Ptr),
+            Some(Ty::I32) => Some(crate::Scalar::I32),
+            Some(Ty::I64) => Some(crate::Scalar::I64),
+            Some(Ty::F64) => Some(crate::Scalar::F64),
+            Some(Ty::Ptr) => Some(crate::Scalar::Ptr),
             _ => None,
         };
         match (actual, ty) {
@@ -455,7 +448,7 @@ impl<'m> Lowerer<'m> {
     fn word(&mut self, cx: &mut Cx<'_>, o: &Operand) -> LocalId {
         let v = self.operand(cx, o);
         match Self::operand_repr(cx.f, o) {
-            Repr::F64 => cx.fb.bitcast(emela_nir::Scalar::I64, v),
+            Repr::F64 => cx.fb.bitcast(crate::Scalar::I64, v),
             Repr::Void => cx.fb.i64(0),
             Repr::I32 => {
                 let w = cx.fb.local(Ty::I64);
@@ -463,13 +456,13 @@ impl<'m> Lowerer<'m> {
                     vec![w],
                     Op::Convert {
                         value: v,
-                        to: emela_nir::Scalar::I64,
+                        to: crate::Scalar::I64,
                     },
                 );
                 w
             }
             Repr::I64 => cx.fb.copy(Ty::I64, v),
-            Repr::Ref => cx.fb.bitcast(emela_nir::Scalar::I64, v),
+            Repr::Ref => cx.fb.bitcast(crate::Scalar::I64, v),
         }
     }
 
@@ -488,7 +481,7 @@ impl<'m> Lowerer<'m> {
         let scalar = layout::word_scalar(repr);
         let l = fb.load(scalar, base, offset);
         if repr == Repr::Ref {
-            fb.bitcast(emela_nir::Scalar::Ptr, Value::Local(l))
+            fb.bitcast(crate::Scalar::Ptr, Value::Local(l))
         } else {
             l
         }
@@ -604,7 +597,7 @@ impl<'m> Lowerer<'m> {
             Term::Fail(v) => {
                 let v = self.operand(cx, v);
                 let g = self.global(cx, "em_failure");
-                cx.fb.store(emela_nir::Scalar::Ptr, Value::Local(g), 0, v);
+                cx.fb.store(crate::Scalar::Ptr, Value::Local(g), 0, v);
                 cx.ret_dummy();
             }
             Term::Break { label, value } => {
@@ -700,11 +693,11 @@ impl<'m> Lowerer<'m> {
                     let fail_block = cx.fb.block();
                     let skip = cx.fb.block();
                     let g = self.global(cx, "em_failure");
-                    let f_val = cx.fb.load(emela_nir::Scalar::Ptr, Value::Local(g), 0);
+                    let f_val = cx.fb.load(crate::Scalar::Ptr, Value::Local(g), 0);
                     let null = cx.fb.null();
                     let is_fail = cx.fb.cmp(
-                        emela_nir::CmpOp::Ne,
-                        emela_nir::Scalar::Ptr,
+                        crate::CmpOp::Ne,
+                        crate::Scalar::Ptr,
                         Value::Local(f_val),
                         Value::Local(null),
                     );
@@ -713,15 +706,11 @@ impl<'m> Lowerer<'m> {
                     match on_fail {
                         OnFail::Handle { error, body } => {
                             let g = self.global(cx, "em_failure");
-                            let f_val = cx.fb.load(emela_nir::Scalar::Ptr, Value::Local(g), 0);
+                            let f_val = cx.fb.load(crate::Scalar::Ptr, Value::Local(g), 0);
                             cx.fb.op(vec![cx.v(*error)], Op::Copy(Value::Local(f_val)));
                             let zero = cx.fb.null();
-                            cx.fb.store(
-                                emela_nir::Scalar::Ptr,
-                                Value::Local(g),
-                                0,
-                                Value::Local(zero),
-                            );
+                            cx.fb
+                                .store(crate::Scalar::Ptr, Value::Local(g), 0, Value::Local(zero));
                             self.seq(cx, *body, None);
                         }
                         _ => self.internal(format!("Flow IR failure edge in {}", f.name)),
@@ -735,11 +724,11 @@ impl<'m> Lowerer<'m> {
                     let defect_block = cx.fb.block();
                     let skip = cx.fb.block();
                     let g = self.global(cx, "em_defect");
-                    let d = cx.fb.load(emela_nir::Scalar::Ptr, Value::Local(g), 0);
+                    let d = cx.fb.load(crate::Scalar::Ptr, Value::Local(g), 0);
                     let null = cx.fb.null();
                     let is_defect = cx.fb.cmp(
-                        emela_nir::CmpOp::Ne,
-                        emela_nir::Scalar::Ptr,
+                        crate::CmpOp::Ne,
+                        crate::Scalar::Ptr,
                         Value::Local(d),
                         Value::Local(null),
                     );
@@ -799,9 +788,9 @@ impl<'m> Lowerer<'m> {
                         let base = Value::Local(cx.v(*v));
                         if f.vars[*v].repr == Repr::Ref {
                             let t = self.ext_word(cx, "em_nrt_tag", vec![base]);
-                            (Value::Local(t), emela_nir::Scalar::I32)
+                            (Value::Local(t), crate::Scalar::I32)
                         } else {
-                            (base, emela_nir::Scalar::I32)
+                            (base, crate::Scalar::I32)
                         }
                     }
                     SwitchOn::Lit(v) => {
@@ -922,8 +911,8 @@ impl<'m> Lowerer<'m> {
         let end_b = cx.fb.block();
         let zero = cx.fb.i32(0);
         let is_uniq = cx.fb.cmp(
-            emela_nir::CmpOp::Ne,
-            emela_nir::Scalar::I32,
+            crate::CmpOp::Ne,
+            crate::Scalar::I32,
             Value::Local(uniq),
             Value::Local(zero),
         );
@@ -932,7 +921,7 @@ impl<'m> Lowerer<'m> {
         let mut rest = unpack.rest.clone();
         rest.sort_unstable();
         for slot in rest {
-            let p = cx.fb.load(emela_nir::Scalar::Ptr, v, 16 + slot as i64 * 8);
+            let p = cx.fb.load(crate::Scalar::Ptr, v, 16 + slot as i64 * 8);
             self.ext_void(cx, "em_nrt_drop", vec![Value::Local(p)]);
         }
         match unpack.cell {
@@ -973,15 +962,15 @@ impl<'m> Lowerer<'m> {
             nfields: refs.len(),
             tag: 0,
             enum_id: -1,
-            name: check::display_name(&f.name).to_owned(),
+            name: crate::names::display_name(&f.name).to_owned(),
             show: None,
             refs,
         });
         let flag = self.ext_word(cx, "em_nrt_suspending", vec![]);
         let zero = cx.fb.i32(0);
         let is_susp = cx.fb.cmp(
-            emela_nir::CmpOp::Ne,
-            emela_nir::Scalar::I32,
+            crate::CmpOp::Ne,
+            crate::Scalar::I32,
             Value::Local(flag),
             Value::Local(zero),
         );
@@ -1006,7 +995,7 @@ impl<'m> Lowerer<'m> {
         for (i, &v) in edge.saved.iter().enumerate() {
             let w = self.word(cx, &Operand::Var(v));
             cx.fb.store(
-                emela_nir::Scalar::I64,
+                crate::Scalar::I64,
                 Value::Local(fr),
                 40 + i as i64 * 8,
                 Value::Local(w),

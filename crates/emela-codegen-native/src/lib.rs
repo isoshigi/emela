@@ -20,20 +20,17 @@ pub use emela_codegen_c::RUNTIME_C_FILE;
 pub use emela_codegen_c::RUNTIME_H;
 pub use emela_codegen_c::RUNTIME_H_FILE;
 pub use emela_codegen_c::TEST_EVENT_PREFIX;
-pub use emela_codegen_c::names;
 pub use prepare::{Entry, Options, Prepared, TestEntry};
 
 /// The fixed non-inline shim for the runtime header's `static inline` helpers.
 pub const SHIM_C: &str = include_str!("emela_native_rt.c");
 pub const SHIM_C_FILE: &str = "emela_native_rt.c";
 
-pub use emela_nir_lower::{
-    LowerError as NativeError, LowerErrorKind as NativeErrorKind, Output, Run,
-};
+pub use emela_nir::{LowerError as NativeError, LowerErrorKind as NativeErrorKind, Output, Run};
 
 /// Lowers a prepared LIR module to NIR.
 pub fn lower(prepared: &Prepared) -> Result<Output, Vec<NativeError>> {
-    emela_nir_lower::lower(&prepared.lir, &prepared.entry, &prepared.scheduler)
+    emela_nir::lower(&prepared.lir, &prepared.entry, &prepared.scheduler)
 }
 
 /// Links one or more ELF objects with the fixed runtime and the program's host C files into an

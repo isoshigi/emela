@@ -5,4 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+emela-core = { path = "../emela-core" }
+emela-lir = { path = "../emela-lir" }
 rustc-hash.workspace = true
+la-arena.workspace = true

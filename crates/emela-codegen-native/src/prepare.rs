@@ -36,7 +36,7 @@ impl Default for Options {
     }
 }
 
-pub use emela_nir_lower::Run;
+pub use emela_nir::Run;
 
 /// The result of [`prepare`]: the `RefCounted` LIR and the entry descriptors.
 #[derive(Debug, Clone)]

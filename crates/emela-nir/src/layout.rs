@@ -4,8 +4,8 @@
 //! reference, so descriptors have `value_size = 0` and there are no by-value C structs or
 //! `_agg` array descriptors.
 
+use crate::{DataBuilder, DataId, FuncId, Linkage, Module, Scalar, Symbol};
 use emela_lir::Repr;
-use emela_nir::{DataBuilder, DataId, FuncId, Linkage, Module, Scalar, Symbol};
 use rustc_hash::FxHashMap;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]

@@ -8,7 +8,6 @@ license.workspace = true
 emela-core = { path = "../emela-core" }
 emela-lir = { path = "../emela-lir" }
 emela-nir = { path = "../emela-nir" }
-emela-nir-lower = { path = "../emela-nir-lower" }
 emela-codegen-c = { path = "../emela-codegen-c" }
 la-arena.workspace = true
 tempfile.workspace = true

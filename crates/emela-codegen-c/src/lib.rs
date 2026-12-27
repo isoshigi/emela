@@ -16,7 +16,7 @@
 pub mod check;
 mod emit;
 mod layout;
-pub mod names;
+mod names;
 mod symbols;
 mod writer;
 

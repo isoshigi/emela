@@ -7,11 +7,11 @@
 //! `em_word` is represented as `I64` (the bit pattern of its 8-byte union), and `em_bytes` as
 //! `Pair` (two integer registers on x86-64 SysV).
 
+use crate::{ExternId, Sig, Ty};
 use emela_core::{External, HostModule, HostRef, Type, TypeId};
 use emela_lir::{Repr, repr_of};
-use emela_nir::{ExternId, Sig, Ty};
 
-pub fn ext(m: &mut emela_nir::Module, name: &str) -> ExternId {
+pub fn ext(m: &mut crate::Module, name: &str) -> ExternId {
     use Ty::*;
     let sig = match name {
         // Reference counting and allocation.

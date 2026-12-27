@@ -1,14 +1,13 @@
 //! Entry points, exports, external functions, scheduler adapters and state-machine wrappers.
 
-use emela_core::{HostModule, Scheduler, Type, TypeId};
-use emela_lir::{Function as LirFunction, Repr};
-use emela_nir::{
+use crate::{
     Callee, Const, DataBuilder, FuncId, FunctionBuilder, Linkage, Op, Sig, Symbol, Ty, Value,
 };
+use emela_core::{HostModule, Scheduler, Type, TypeId};
+use emela_lir::{Function as LirFunction, Repr};
 
 use super::*;
 use crate::abi::{self, Bits, CHostTy};
-use emela_codegen_c::check;
 
 impl<'m> Lowerer<'m> {
     /// The `_sm` entry: when `em_fr != NULL`, restore the saved variables of the frame's state
@@ -21,19 +20,14 @@ impl<'m> Lowerer<'m> {
     ) {
         let fb = &mut cx.fb;
         let fr = Value::Local(fb.param(0));
-        let input_p = Value::Local(fb.bitcast(emela_nir::Scalar::Ptr, Value::Local(fb.param(1))));
+        let input_p = Value::Local(fb.bitcast(crate::Scalar::Ptr, Value::Local(fb.param(1))));
         let null = fb.null();
-        let has_fr = fb.cmp(
-            emela_nir::CmpOp::Ne,
-            emela_nir::Scalar::Ptr,
-            fr,
-            Value::Local(null),
-        );
+        let has_fr = fb.cmp(crate::CmpOp::Ne, crate::Scalar::Ptr, fr, Value::Local(null));
         let dispatch_b = fb.block();
         let body_b = fb.block();
         fb.br_if(Value::Local(has_fr), dispatch_b, body_b);
         fb.at(dispatch_b);
-        let state = fb.load(emela_nir::Scalar::I32, fr, 24);
+        let state = fb.load(crate::Scalar::I32, fr, 24);
         let mut cases = Vec::new();
         let mut restore_blocks = Vec::new();
         for (r, &target) in resumes.iter().zip(blocks) {
@@ -43,12 +37,7 @@ impl<'m> Lowerer<'m> {
             let _ = target;
         }
         let default_b = fb.block();
-        fb.switch(
-            Value::Local(state),
-            emela_nir::Scalar::I32,
-            cases,
-            default_b,
-        );
+        fb.switch(Value::Local(state), crate::Scalar::I32, cases, default_b);
         fb.at(default_b);
         let e = self.ext("em_unreachable");
         fb.call(
@@ -129,9 +118,9 @@ impl<'m> Lowerer<'m> {
         fb.call(d.clone(), Callee::Direct(sm), sm_sig.clone(), args);
         let result = match sm_sig.ret {
             Ty::Void => fb.i64(0),
-            Ty::F64 => fb.bitcast(emela_nir::Scalar::I64, d[0]),
-            Ty::I32 => fb.convert(emela_nir::Scalar::I64, Value::Local(d[0])),
-            Ty::Ptr => fb.bitcast(emela_nir::Scalar::I64, Value::Local(d[0])),
+            Ty::F64 => fb.bitcast(crate::Scalar::I64, d[0]),
+            Ty::I32 => fb.convert(crate::Scalar::I64, Value::Local(d[0])),
+            Ty::Ptr => fb.bitcast(crate::Scalar::I64, Value::Local(d[0])),
             _ => d[0],
         };
         fb.ret(vec![Value::Local(result)]);
@@ -164,8 +153,8 @@ impl<'m> Lowerer<'m> {
         let eval_b = fb.block();
         let zero = fb.i32(0);
         let must_eval = fb.cmp(
-            emela_nir::CmpOp::Eq,
-            emela_nir::Scalar::I32,
+            crate::CmpOp::Eq,
+            crate::Scalar::I32,
             Value::Local(eval),
             Value::Local(zero),
         );
@@ -186,26 +175,26 @@ impl<'m> Lowerer<'m> {
         );
         fb.br(end_b);
         fb.at(end_b);
-        let out_val = fb.load(emela_nir::Scalar::I64, Value::Local(cell_p), 8);
+        let out_val = fb.load(crate::Scalar::I64, Value::Local(cell_p), 8);
         match ret {
             Repr::Void => fb.ret(Vec::new()),
             Repr::F64 => {
-                let v = fb.bitcast(emela_nir::Scalar::F64, Value::Local(out_val));
+                let v = fb.bitcast(crate::Scalar::F64, Value::Local(out_val));
                 fb.ret(vec![Value::Local(v)]);
             }
             Repr::I32 | Repr::I64 => {
                 let v = fb.convert(
                     if ret == Repr::I32 {
-                        emela_nir::Scalar::I32
+                        crate::Scalar::I32
                     } else {
-                        emela_nir::Scalar::I64
+                        crate::Scalar::I64
                     },
                     Value::Local(out_val),
                 );
                 fb.ret(vec![Value::Local(v)]);
             }
             Repr::Ref => {
-                let v = fb.bitcast(emela_nir::Scalar::Ptr, Value::Local(out_val));
+                let v = fb.bitcast(crate::Scalar::Ptr, Value::Local(out_val));
                 fb.ret(vec![Value::Local(v)]);
             }
         }
@@ -234,7 +223,7 @@ impl<'m> Lowerer<'m> {
         let Some(binding) = ext.binding("c") else {
             let msg = format!(
                 "external function `{}` is not available on this target",
-                check::display_name(&f.name)
+                crate::names::display_name(&f.name)
             );
             let s = self.statics.cstr(msg.as_bytes());
             let p = fb.data(s);
@@ -268,7 +257,7 @@ impl<'m> Lowerer<'m> {
                 name.clone()
             }
         };
-        if !names::is_c_identifier(&host) {
+        if !crate::names::is_c_identifier(&host) {
             self.errors.push(LowerError::new(
                 LowerErrorKind::Unsupported,
                 format!(
@@ -334,8 +323,8 @@ impl<'m> Lowerer<'m> {
                     let c = self.ext_word_fb(&mut fb, "em_cstr", vec![v]);
                     let null = fb.null();
                     let is_null = fb.cmp(
-                        emela_nir::CmpOp::Eq,
-                        emela_nir::Scalar::Ptr,
+                        crate::CmpOp::Eq,
+                        crate::Scalar::Ptr,
                         Value::Local(c),
                         Value::Local(null),
                     );
@@ -352,12 +341,7 @@ impl<'m> Lowerer<'m> {
                 }
                 Bits::Bool => {
                     let zero = fb.i32(0);
-                    let b = fb.cmp(
-                        emela_nir::CmpOp::Ne,
-                        emela_nir::Scalar::I32,
-                        v,
-                        Value::Local(zero),
-                    );
+                    let b = fb.cmp(crate::CmpOp::Ne, crate::Scalar::I32, v, Value::Local(zero));
                     args.push(Value::Local(b));
                 }
                 Bits::Handle => {
@@ -366,14 +350,16 @@ impl<'m> Lowerer<'m> {
                 }
                 Bits::Direct => match t.params[0] {
                     Ty::I32 if f.vars[*p].repr == Repr::Ref => {
-                        let b = fb.bitcast(emela_nir::Scalar::I32, v);
+                        let b = fb.bitcast(crate::Scalar::I32, v);
                         args.push(Value::Local(b));
                     }
                     _ => args.push(v),
                 },
             }
         }
-        let name_lit = self.statics.cstr(check::display_name(&f.name).as_bytes());
+        let name_lit = self
+            .statics
+            .cstr(crate::names::display_name(&f.name).as_bytes());
         let name_p = Value::Local(fb.data(name_lit));
         if f.suspends {
             let kind = fb.i32(ret_ty.task_kind);
@@ -425,8 +411,8 @@ impl<'m> Lowerer<'m> {
             Bits::Bool => {
                 let zero = fb.i32(0);
                 let b = fb.cmp(
-                    emela_nir::CmpOp::Ne,
-                    emela_nir::Scalar::I32,
+                    crate::CmpOp::Ne,
+                    crate::Scalar::I32,
                     d[0],
                     Value::Local(zero),
                 );
@@ -617,7 +603,7 @@ impl<'m> Lowerer<'m> {
             let f = &self.lir().functions[lid];
             let fid = self.funcs[ix(lid)];
             let fname = self.statics.module().functions[fid as usize].name.clone();
-            let shown = check::display_name(&f.name).to_owned();
+            let shown = crate::names::display_name(&f.name).to_owned();
             let mut params = Vec::new();
             let mut ok = true;
             for &p in &f.params {
@@ -707,8 +693,8 @@ impl<'m> Lowerer<'m> {
                         let s = self.ext_word_fb(&mut tb, fn_name, a);
                         let null = tb.null();
                         let is_null = tb.cmp(
-                            emela_nir::CmpOp::Eq,
-                            emela_nir::Scalar::Ptr,
+                            crate::CmpOp::Eq,
+                            crate::Scalar::Ptr,
                             Value::Local(s),
                             Value::Local(null),
                         );
@@ -724,8 +710,8 @@ impl<'m> Lowerer<'m> {
                     Bits::Bool => {
                         let zero = tb.i32(0);
                         let b = tb.cmp(
-                            emela_nir::CmpOp::Ne,
-                            emela_nir::Scalar::I32,
+                            crate::CmpOp::Ne,
+                            crate::Scalar::I32,
                             slot,
                             Value::Local(zero),
                         );
@@ -737,7 +723,7 @@ impl<'m> Lowerer<'m> {
                     }
                     Bits::Direct => {
                         if t.params[0] == Ty::I32 {
-                            let v = tb.convert(emela_nir::Scalar::I32, slot);
+                            let v = tb.convert(crate::Scalar::I32, slot);
                             call_args.push(Value::Local(v));
                         } else {
                             let v = tb.copy(t.params[0], slot);
@@ -752,11 +738,11 @@ impl<'m> Lowerer<'m> {
             tb.call(r.clone(), Callee::Direct(fid), sig, call_args);
             let after_b = tb.block();
             let g = self.global_fb(&mut tb, "em_defect");
-            let d = tb.load(emela_nir::Scalar::Ptr, Value::Local(g), 0);
+            let d = tb.load(crate::Scalar::Ptr, Value::Local(g), 0);
             let null = tb.null();
             let has_defect = tb.cmp(
-                emela_nir::CmpOp::Ne,
-                emela_nir::Scalar::Ptr,
+                crate::CmpOp::Ne,
+                crate::Scalar::Ptr,
                 Value::Local(d),
                 Value::Local(null),
             );
@@ -770,32 +756,32 @@ impl<'m> Lowerer<'m> {
                     Bits::String => {
                         let s =
                             self.ext_word_fb(&mut tb, "em_to_export_string", vec![Value::Local(w)]);
-                        tb.store(emela_nir::Scalar::Ptr, rs0, 0, Value::Local(s));
+                        tb.store(crate::Scalar::Ptr, rs0, 0, Value::Local(s));
                     }
                     Bits::Bytes => {
                         let p =
                             self.ext_word_fb(&mut tb, "em_to_export_bytes", vec![Value::Local(w)]);
-                        let a = tb.load(emela_nir::Scalar::I64, Value::Local(p), 0);
-                        let b = tb.load(emela_nir::Scalar::I64, Value::Local(p), 8);
-                        tb.store(emela_nir::Scalar::I64, rs0, 0, Value::Local(a));
-                        tb.store(emela_nir::Scalar::I64, rs1.unwrap(), 0, Value::Local(b));
+                        let a = tb.load(crate::Scalar::I64, Value::Local(p), 0);
+                        let b = tb.load(crate::Scalar::I64, Value::Local(p), 8);
+                        tb.store(crate::Scalar::I64, rs0, 0, Value::Local(a));
+                        tb.store(crate::Scalar::I64, rs1.unwrap(), 0, Value::Local(b));
                     }
                     Bits::Bool => {
                         let zero = tb.i32(0);
                         let b = tb.cmp(
-                            emela_nir::CmpOp::Ne,
-                            emela_nir::Scalar::I32,
+                            crate::CmpOp::Ne,
+                            crate::Scalar::I32,
                             Value::Local(w),
                             Value::Local(zero),
                         );
-                        tb.store(emela_nir::Scalar::I32, rs0, 0, Value::Local(b));
+                        tb.store(crate::Scalar::I32, rs0, 0, Value::Local(b));
                     }
                     Bits::Handle => {
                         let h = self.ext_word_fb(&mut tb, "em_nrt_host_get", vec![Value::Local(w)]);
-                        tb.store(emela_nir::Scalar::Ptr, rs0, 0, Value::Local(h));
+                        tb.store(crate::Scalar::Ptr, rs0, 0, Value::Local(h));
                         self.ext_void_fb(&mut tb, "em_nrt_drop", vec![Value::Local(w)]);
                     }
-                    _ => tb.store(emela_nir::Scalar::I64, rs0, 0, Value::Local(w)),
+                    _ => tb.store(crate::Scalar::I64, rs0, 0, Value::Local(w)),
                 }
             }
             tb.br(done_b);
@@ -805,7 +791,7 @@ impl<'m> Lowerer<'m> {
             let thunk = self.statics.module().add_function(tb.finish());
 
             for host_name in names {
-                if !names::is_c_identifier(host_name) {
+                if !crate::names::is_c_identifier(host_name) {
                     self.errors.push(LowerError::new(
                         LowerErrorKind::Unsupported,
                         format!("`{host_name}` in `@export(c, ...)` of `{shown}` is not a C function name"),
@@ -859,8 +845,8 @@ impl<'m> Lowerer<'m> {
                 if ret_ty.ret == Ty::Pair {
                     let p0 = Value::Local(eb.data(result_slots[0]));
                     let p1 = Value::Local(eb.data(result_slots[1]));
-                    let a = eb.load(emela_nir::Scalar::I64, p0, 0);
-                    let b = eb.load(emela_nir::Scalar::I64, p1, 0);
+                    let a = eb.load(crate::Scalar::I64, p0, 0);
+                    let b = eb.load(crate::Scalar::I64, p1, 0);
                     eb.ret(vec![Value::Local(a), Value::Local(b)]);
                 } else if !result_slots.is_empty() {
                     let p0 = Value::Local(eb.data(result_slots[0]));
@@ -977,7 +963,7 @@ impl<'m> Lowerer<'m> {
 
 /// Converts an `em_word` bit pattern (an `i64` local) into the representation of a LIR value.
 /// If `w` is already a local of the target representation, it is used as is.
-pub(super) fn word_to_repr(fb: &mut FunctionBuilder, repr: Repr, w: Value) -> emela_nir::LocalId {
+pub(super) fn word_to_repr(fb: &mut FunctionBuilder, repr: Repr, w: Value) -> crate::LocalId {
     let current = match w {
         Value::Local(l) => fb.func.local_ty(l),
         _ => None,
@@ -997,32 +983,28 @@ pub(super) fn word_to_repr(fb: &mut FunctionBuilder, repr: Repr, w: Value) -> em
     }
     match repr {
         Repr::Void => fb.i64(0),
-        Repr::I64 => fb.bitcast(emela_nir::Scalar::I64, w),
-        Repr::Ref => fb.bitcast(emela_nir::Scalar::Ptr, w),
-        Repr::F64 => fb.bitcast(emela_nir::Scalar::F64, w),
-        Repr::I32 => fb.convert(emela_nir::Scalar::I32, w),
+        Repr::I64 => fb.bitcast(crate::Scalar::I64, w),
+        Repr::Ref => fb.bitcast(crate::Scalar::Ptr, w),
+        Repr::F64 => fb.bitcast(crate::Scalar::F64, w),
+        Repr::I32 => fb.convert(crate::Scalar::I32, w),
     }
 }
 
-fn ty_scalar(t: Ty) -> emela_nir::Scalar {
+fn ty_scalar(t: Ty) -> crate::Scalar {
     match t {
-        Ty::I32 => emela_nir::Scalar::I32,
-        Ty::I64 => emela_nir::Scalar::I64,
-        Ty::F64 => emela_nir::Scalar::F64,
-        _ => emela_nir::Scalar::Ptr,
+        Ty::I32 => crate::Scalar::I32,
+        Ty::I64 => crate::Scalar::I64,
+        Ty::F64 => crate::Scalar::F64,
+        _ => crate::Scalar::Ptr,
     }
 }
 
-fn word_from_ret(
-    fb: &mut FunctionBuilder,
-    repr: Repr,
-    d: &[emela_nir::LocalId],
-) -> emela_nir::LocalId {
+fn word_from_ret(fb: &mut FunctionBuilder, repr: Repr, d: &[crate::LocalId]) -> crate::LocalId {
     match repr {
         Repr::Void => fb.i64(0),
-        Repr::F64 => fb.bitcast(emela_nir::Scalar::I64, Value::Local(d[0])),
-        Repr::I32 => fb.convert(emela_nir::Scalar::I64, Value::Local(d[0])),
+        Repr::F64 => fb.bitcast(crate::Scalar::I64, Value::Local(d[0])),
+        Repr::I32 => fb.convert(crate::Scalar::I64, Value::Local(d[0])),
         Repr::I64 => fb.copy(Ty::I64, Value::Local(d[0])),
-        Repr::Ref => fb.bitcast(emela_nir::Scalar::I64, Value::Local(d[0])),
+        Repr::Ref => fb.bitcast(crate::Scalar::I64, Value::Local(d[0])),
     }
 }
