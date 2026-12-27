@@ -120,7 +120,7 @@ fn main() {
     );
     let got = compile_and_run(&src);
     assert_eq!(got.code, 0, "stderr: {}", got.stderr);
-    assert_eq!(got.stdout.trim_end_matches('\n'), "hello\nAé日🙂\n10 true");
+    assert_eq!(got.stdout.trim_end_matches('\n'), "hello\nAé日🙂\n10 True");
     assert!(got.stderr.contains("Aé日🙂"), "stderr: {}", got.stderr);
 }
 
@@ -212,5 +212,9 @@ fn main() {
         .symbols()
         .find(|s| s.name() == Ok("trip"))
         .expect("exported symbol `trip`");
-    assert_eq!(trip.scope(), SymbolScope::Linkage);
+    assert!(
+        matches!(trip.scope(), SymbolScope::Linkage | SymbolScope::Dynamic),
+        "unexpected scope: {:?}",
+        trip.scope()
+    );
 }

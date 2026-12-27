@@ -240,12 +240,21 @@ pub fn lower(
         .map(|&(e, fid)| (e, lower.funcs[ix(fid)]))
         .collect();
     let funcs = lower.funcs.clone();
+    let inits = lower.inits.clone();
+    let machines = lower.machines.clone();
 
-    for ((_, f), &fid) in lir.functions.iter().zip(&funcs) {
+    for ((lid, f), &fid) in lir.functions.iter().zip(&funcs) {
         if let Some(ext) = &f.external {
             lower.external(fid, f, ext);
+        } else if f.constant {
+            // A constant's body lives in its `_init` function; `fid` is the memoising wrapper.
+            let init = inits[&lid];
+            lower.function(fid, init, f);
+        } else if let Some(&sm) = machines.get(&lid) {
+            // A suspending function's body lives in its `_sm` function; `fid` is the wrapper.
+            lower.function(fid, sm, f);
         } else {
-            lower.function(fid, f);
+            lower.function(fid, fid, f);
         }
     }
 
@@ -497,7 +506,7 @@ impl<'m> Lowerer<'m> {
         fb.ins(Ty::Ptr, Op::AddrOfExtern(e))
     }
 
-    fn function(&mut self, id: FuncId, f: &'m LirFunction) {
+    fn function(&mut self, fid: FuncId, id: FuncId, f: &'m LirFunction) {
         let Some(body) = f.body else {
             self.internal(format!("fn {} has no body", f.name));
             return;
@@ -551,7 +560,7 @@ impl<'m> Lowerer<'m> {
             labels: FxHashMap::default(),
             loops: Vec::new(),
             machine: if machine {
-                self.machines.get(&self.find_lir_id(id)).copied()
+                self.machines.get(&self.find_lir_id(fid)).copied()
             } else {
                 None
             },
@@ -564,16 +573,16 @@ impl<'m> Lowerer<'m> {
         let resume_blocks = std::mem::take(&mut cx.resume_blocks);
         if let Some(d) = dispatch {
             cx.fb.at(d);
-            self.resume_dispatch(&mut cx, &resumes, &resume_blocks);
+            self.resume_dispatch(&mut cx, &resumes, &resume_blocks, body_entry);
         }
         self.define(id, cx.fb);
         if machine {
-            let lid = self.find_lir_id(id);
+            let lid = self.find_lir_id(fid);
             self.machine_wrappers(lid);
             self.resume_wrapper(lid, &resumes);
         }
         if f.constant {
-            self.const_wrapper(id, f);
+            self.const_wrapper(fid, f);
         }
     }
 
@@ -696,9 +705,32 @@ impl<'m> Lowerer<'m> {
                     return;
                 }
                 let cont = cx.fb.block();
-                let mut next = cont;
-                // The checks run in reverse order: build a chain of blocks where each either
-                // jumps to its landing (which returns or branches to `cont`) or to the next check.
+                // Checks run in the C emitter's order: suspend, defect, then failure. Each check
+                // emits its branch in the current block, runs its landing in a separate block
+                // that rejoins `cont`, and continues in a fresh `next` block.
+                if let Some(edge) = on_suspend {
+                    self.suspend_edge(cx, edge, *dst);
+                }
+                if let Some(landing) = on_defect {
+                    let land_b = cx.fb.block();
+                    let next_b = cx.fb.block();
+                    let g = self.global(cx, "em_defect");
+                    let d = cx.fb.load(crate::Scalar::Ptr, Value::Local(g), 0);
+                    let null = cx.fb.null();
+                    let is_defect = cx.fb.cmp(
+                        crate::CmpOp::Ne,
+                        crate::Scalar::Ptr,
+                        Value::Local(d),
+                        Value::Local(null),
+                    );
+                    cx.fb.br_if(Value::Local(is_defect), land_b, next_b);
+                    cx.fb.at(land_b);
+                    self.seq(cx, *landing, None);
+                    if !cx.fb.is_terminated() {
+                        cx.fb.br(cont);
+                    }
+                    cx.fb.at(next_b);
+                }
                 if let emela_lir::Value::Call {
                     on_fail: Some(on_fail),
                     ..
@@ -708,8 +740,8 @@ impl<'m> Lowerer<'m> {
                     ..
                 } = value
                 {
-                    let fail_block = cx.fb.block();
-                    let skip = cx.fb.block();
+                    let land_b = cx.fb.block();
+                    let next_b = cx.fb.block();
                     let g = self.global(cx, "em_failure");
                     let f_val = cx.fb.load(crate::Scalar::Ptr, Value::Local(g), 0);
                     let null = cx.fb.null();
@@ -719,8 +751,8 @@ impl<'m> Lowerer<'m> {
                         Value::Local(f_val),
                         Value::Local(null),
                     );
-                    cx.fb.br_if(Value::Local(is_fail), fail_block, skip);
-                    cx.fb.at(fail_block);
+                    cx.fb.br_if(Value::Local(is_fail), land_b, next_b);
+                    cx.fb.at(land_b);
                     match on_fail {
                         OnFail::Handle { error, body } => {
                             let g = self.global(cx, "em_failure");
@@ -733,34 +765,12 @@ impl<'m> Lowerer<'m> {
                         }
                         _ => self.internal(format!("Flow IR failure edge in {}", f.name)),
                     }
-                    cx.fb.br(cont);
-                    cx.fb.at(skip);
-                    let _ = next;
-                    next = skip;
+                    if !cx.fb.is_terminated() {
+                        cx.fb.br(cont);
+                    }
+                    cx.fb.at(next_b);
                 }
-                if let Some(landing) = on_defect {
-                    let defect_block = cx.fb.block();
-                    let skip = cx.fb.block();
-                    let g = self.global(cx, "em_defect");
-                    let d = cx.fb.load(crate::Scalar::Ptr, Value::Local(g), 0);
-                    let null = cx.fb.null();
-                    let is_defect = cx.fb.cmp(
-                        crate::CmpOp::Ne,
-                        crate::Scalar::Ptr,
-                        Value::Local(d),
-                        Value::Local(null),
-                    );
-                    cx.fb.br_if(Value::Local(is_defect), defect_block, skip);
-                    cx.fb.at(defect_block);
-                    self.seq(cx, *landing, None);
-                    cx.fb.br(cont);
-                    cx.fb.at(skip);
-                    next = skip;
-                }
-                if let Some(edge) = on_suspend {
-                    self.suspend_edge(cx, edge, *dst);
-                }
-                cx.fb.br(next);
+                cx.fb.br(cont);
                 cx.fb.at(cont);
             }
             Stmt::If {

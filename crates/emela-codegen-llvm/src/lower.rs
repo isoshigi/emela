@@ -296,7 +296,7 @@ impl<'ctx, 'm, 'a> Lowerer<'ctx, 'm, 'a> {
 
     fn data_type(&self, d: &emela_nir::DataObject) -> Result<BasicTypeEnum<'ctx>, EmitError> {
         let segments = Self::data_segments(d)?;
-        if segments.len() <= 1 {
+        if d.relocs.is_empty() {
             return Ok(self.i8_type().array_type(d.bytes.len() as u32).into());
         }
         let fields: Vec<BasicTypeEnum<'ctx>> = segments
@@ -314,7 +314,7 @@ impl<'ctx, 'm, 'a> Lowerer<'ctx, 'm, 'a> {
         d: &emela_nir::DataObject,
     ) -> Result<BasicValueEnum<'ctx>, EmitError> {
         let segments = Self::data_segments(d)?;
-        if segments.len() <= 1 {
+        if d.relocs.is_empty() {
             return Ok(self.raw_array(&d.bytes));
         }
         let values: Vec<BasicValueEnum<'ctx>> = segments

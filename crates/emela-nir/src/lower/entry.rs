@@ -17,15 +17,14 @@ impl<'m> Lowerer<'m> {
         cx: &mut Cx<'_>,
         resumes: &[ResumePoint],
         blocks: &[BlockId],
+        body_entry: BlockId,
     ) {
         let fb = &mut cx.fb;
         let fr = Value::Local(fb.param(0));
-        let input_p = Value::Local(fb.bitcast(crate::Scalar::Ptr, Value::Local(fb.param(1))));
         let null = fb.null();
         let has_fr = fb.cmp(crate::CmpOp::Ne, crate::Scalar::Ptr, fr, Value::Local(null));
         let dispatch_b = fb.block();
-        let body_b = fb.block();
-        fb.br_if(Value::Local(has_fr), dispatch_b, body_b);
+        fb.br_if(Value::Local(has_fr), dispatch_b, body_entry);
         fb.at(dispatch_b);
         let state = fb.load(crate::Scalar::I32, fr, 24);
         let mut cases = Vec::new();
@@ -61,12 +60,11 @@ impl<'m> Lowerer<'m> {
                 vec![fr],
             );
             if let Some((dst, repr)) = r.dst {
-                let val = self.load_fb(fb, repr, input_p, 0);
+                let val = word_to_repr(fb, repr, Value::Local(fb.param(1)));
                 fb.op(vec![dst], Op::Copy(Value::Local(val)));
             }
             fb.br(target);
         }
-        fb.at(body_b);
     }
 
     /// The function itself (entering `_sm` without a frame) and its resume wrapper for the driver.
@@ -153,7 +151,7 @@ impl<'m> Lowerer<'m> {
         let eval_b = fb.block();
         let zero = fb.i32(0);
         let must_eval = fb.cmp(
-            crate::CmpOp::Eq,
+            crate::CmpOp::Ne,
             crate::Scalar::I32,
             Value::Local(eval),
             Value::Local(zero),
@@ -206,7 +204,10 @@ impl<'m> Lowerer<'m> {
             return d;
         }
         let index = ix(self.find_lir_id(id));
-        let d = self.statics.const_cell(index, name);
+        let is_ref =
+            emela_lir::repr_of(self.core(), self.lir().functions[self.find_lir_id(id)].ret)
+                == Repr::Ref;
+        let d = self.statics.const_cell(index, name, is_ref);
         self.const_cells.insert(id, d);
         d
     }
@@ -722,13 +723,8 @@ impl<'m> Lowerer<'m> {
                         call_args.push(Value::Local(h));
                     }
                     Bits::Direct => {
-                        if t.params[0] == Ty::I32 {
-                            let v = tb.convert(crate::Scalar::I32, slot);
-                            call_args.push(Value::Local(v));
-                        } else {
-                            let v = tb.copy(t.params[0], slot);
-                            call_args.push(Value::Local(v));
-                        }
+                        let v = tb.load(ty_scalar(t.params[0]), slot, 0);
+                        call_args.push(Value::Local(v));
                     }
                 }
             }

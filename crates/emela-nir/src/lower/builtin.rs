@@ -397,10 +397,13 @@ impl<'m> Lowerer<'m> {
         }
     }
 
-    /// Address of element `index` of an `em_word` array: `arr + 16 + index * 8`.
+    /// Address of 0-based element `index` of an `em_word` array: `arr + slots[1 + index]`,
+    /// i.e. `arr + 16 + (index + 1) * 8` (slot 0 holds the length).
     fn array_elem_ptr(&mut self, cx: &mut Cx<'_>, arr: Value, index: Value) -> LocalId {
+        let one = cx.fb.i64(1);
+        let pos = cx.fb.int_bin(IntBinOp::Add, Scalar::I64, index, one);
         let eight = cx.fb.i64(8);
-        let off = cx.fb.int_bin(IntBinOp::Mul, Scalar::I64, index, eight);
+        let off = cx.fb.int_bin(IntBinOp::Mul, Scalar::I64, pos, eight);
         let sixteen = cx.fb.i64(16);
         let off = cx.fb.int_bin(IntBinOp::Add, Scalar::I64, off, sixteen);
         cx.fb.ptr_add(arr, off)

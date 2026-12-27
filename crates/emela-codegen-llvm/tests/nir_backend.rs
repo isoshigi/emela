@@ -579,7 +579,6 @@ extern int32_t exported_loop(int32_t);
 extern int32_t exported_susp_abi(void);
 
 void host_print(const char *s) { printf("%s\n", s); }
-int32_t em_nrt_suspending(void) { return em_suspending ? 1 : 0; }
 
 int main(void) {
   em_start(0, NULL);
@@ -917,7 +916,6 @@ fn suspending_runtime_abi() {
 #include <stdbool.h>
 #include "emela_runtime.h"
 extern int32_t exported_sm_state(int64_t);
-int32_t em_nrt_suspending(void) { return em_suspending ? 1 : 0; }
 int main(void) {
   em_start(0, NULL);
   printf("state=%d,%d,%d\n", exported_sm_state(0), exported_sm_state(42),

@@ -133,7 +133,7 @@ pub fn ext(m: &mut crate::Module, name: &str) -> ExternId {
         "em_array_get" => Sig::new([Ptr, I32], Ptr),
         "em_array_slice" => Sig::new([Ptr, I32, I32], Ptr),
         "em_array_set" => Sig::new([Ptr, I32, I64], Ptr),
-        "em_array_own" => Sig::new([Ptr], Ptr),
+        "em_nrt_array_own" => Sig::new([Ptr], Ptr),
         "em_nrt_array_size" => Sig::new([Ptr], I32),
         "em_nrt_array_get_or" => Sig::new([Ptr, I32, I32, I64], I64),
         "em_nrt_array_load_unchecked" => Sig::new([Ptr, I32, I32], I64),
@@ -148,8 +148,10 @@ pub fn ext(m: &mut crate::Module, name: &str) -> ExternId {
         "em_cause_raise" | "em_kernel_run_code" | "em_kernel_enter" | "em_kernel_cancel" => {
             Sig::new([Ptr], Void)
         }
-        "em_kernel_stop" | "em_test_start" | "em_test_done" | "em_export_enter"
-        | "em_export_leave" => Sig::new([], Void),
+        "em_kernel_stop" | "em_test_start" | "em_test_done" | "em_export_leave" => {
+            Sig::new([], Void)
+        }
+        "em_export_enter" => Sig::new([Ptr], Void),
         "em_kernel_add_note" | "em_kernel_when_done" => Sig::new([Ptr, Ptr], Void),
         "em_kernel_marks" => Sig::new([Ptr, Ptr], Ptr),
         "em_start" => Sig::new([I32, Ptr], Void),

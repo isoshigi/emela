@@ -15,6 +15,7 @@
 
 int32_t em_nrt_suspending(void) { return em_suspending ? 1 : 0; }
 int64_t em_nrt_i32_to_i64(int32_t x) { return (int64_t)x; }
+em_ref em_nrt_array_own(em_ref a) { return em_array_own(a); }
 
 void em_nrt_dup(em_ref o) { em_dup(o); }
 void em_nrt_drop(em_ref o) { em_drop(o); }
@@ -84,7 +85,6 @@ int32_t em_nrt_array_owned_at(em_ref a, int32_t index) {
   return em_array_owned_at(a, index) ? 1 : 0;
 }
 int64_t em_nrt_range_size(int32_t lo, int32_t hi) { return em_range_size(lo, hi); }
-em_ref em_nrt_array_own(em_ref a) { return em_array_own(a); }
 
 int32_t em_nrt_float_floor(double x) { return em_float_floor(x); }
 int32_t em_nrt_float_ceil(double x) { return em_float_ceil(x); }

@@ -164,13 +164,13 @@ impl<'a> Statics<'a> {
     }
 
     /// A `em_const` cell (40 bytes, `state = 0`).
-    pub fn const_cell(&mut self, index: usize, name: &str) -> DataId {
+    pub fn const_cell(&mut self, index: usize, name: &str, is_ref: bool) -> DataId {
         let name_data = self.cstr(name.as_bytes());
         let mut b = DataBuilder::new(format!("em_c{index}"), Linkage::Internal, 8);
         b.i32(0);
         b.i32(0);
         b.word(0); // em_word value
-        b.u8(0); // bool ref
+        b.u8(u8::from(is_ref)); // bool ref
         b.pad_to(8);
         b.word(0); // em_ref defect
         b.reloc8(Symbol::Data(name_data), 0);

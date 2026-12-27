@@ -461,6 +461,7 @@ impl Module {
 pub struct FunctionBuilder {
     pub func: Function,
     current: BlockId,
+    terminated: bool,
 }
 
 impl FunctionBuilder {
@@ -481,7 +482,11 @@ impl FunctionBuilder {
             insts: Vec::new(),
             term: Term::Unreachable,
         });
-        FunctionBuilder { func, current }
+        FunctionBuilder {
+            func,
+            current,
+            terminated: false,
+        }
     }
 
     pub fn local(&mut self, ty: Ty) -> LocalId {
@@ -513,6 +518,12 @@ impl FunctionBuilder {
     /// Switches the current block (for emitting into a previously created block).
     pub fn at(&mut self, b: BlockId) {
         self.current = b;
+        self.terminated = false;
+    }
+
+    /// Whether the current block already has a terminator.
+    pub fn is_terminated(&self) -> bool {
+        self.terminated
     }
 
     pub fn current(&self) -> BlockId {
@@ -698,6 +709,7 @@ impl FunctionBuilder {
 
     pub fn term(&mut self, term: Term) {
         self.func.blocks[self.current as usize].term = term;
+        self.terminated = true;
     }
 
     pub fn br(&mut self, target: BlockId) {

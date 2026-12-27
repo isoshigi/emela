@@ -305,11 +305,15 @@ impl<'m> Lowerer<'m> {
                                 Value::Local(w),
                             );
                         }
+                        // `em_string_concat` takes a plain `const em_ref *` array (no em_hdr),
+                        // so pass the address of the block's first slot.
+                        let sixteen = cx.fb.i64(16);
+                        let parts_ptr = cx.fb.ptr_add(Value::Local(parts), Value::Local(sixteen));
                         let cnt = cx.fb.i64(n as i64);
                         let r = self.ext_word(
                             cx,
                             "em_string_concat",
-                            vec![Value::Local(parts), Value::Local(cnt)],
+                            vec![Value::Local(parts_ptr), Value::Local(cnt)],
                         );
                         self.ext_void(cx, "em_nrt_drop_block", vec![Value::Local(parts)]);
                         if let Some(d) = dst {
@@ -359,7 +363,7 @@ impl<'m> Lowerer<'m> {
                         self.ext_void(cx, "em_point", a);
                         return;
                     }
-                    RuntimeOp::ArrayOwn => "em_array_own",
+                    RuntimeOp::ArrayOwn => "em_nrt_array_own",
                     RuntimeOp::ArrayNew => {
                         let cnt = self.ext_word(cx, "em_nrt_range_size", a[..2].to_vec());
                         let desc = self.array_desc_for(cx, dst.map(|d| f.vars[d].ty));

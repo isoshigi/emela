@@ -1,72 +1,100 @@
-# LLVM / Cranelift バックエンド試作の評価
+# LLVM / Cranelift NIR バックエンドの実装と評価
 
 対応 Issue: https://github.com/isoshigi/emela/issues/4  
-作業ブランチ: `pre-impl/project-binary-native`（個別作業は `pre-impl/project-binary-native-llvm` と `pre-impl/project-binary-native-cranelift` を別 worktree で並列実施し、統合）
+作業ブランチ: `pre-impl/project-binary-native`（LLVM 側 `pre-impl/project-binary-native-llvm`、Cranelift 側 `pre-impl/project-binary-native-cranelift` を別 worktree で並列実装し、統合）
 
-## 目的と対象
+## アーキテクチャ
 
-`emela-lir::Module` を入力とする LLVM と Cranelift の最小プロトタイプを作成し、コンパイル時間・実行性能・保守性の観点から比較する。比較基準は、現行の C コード生成 + `cc` 経由の native 出力（[`[target.native]`](../spec/targets/native.md)）。
+```text
+Core IR
+  ↓ モノモルフ化・LIR パス群（emela-core / emela-lir）
+emela-lir (Stage::RefCounted)
+  ↓ 共有 Lowering（1 回だけ実装・検証）
+emela-nir  … IR 定義・verifier・dump・lower・ABI カタログ・レイアウト
+  ├─→ emela-codegen-llvm      … NIR → LLVM IR → ELF オブジェクト
+  └─→ emela-codegen-cranelift … NIR → Cranelift IR → ELF オブジェクト
+                                   ↓ cc で固定ランタイムとリンク
+                                実行ファイル
+```
 
-## 実装した範囲
+- `emela-lir` は変更していません。ANF・参照カウント（`Dup` / `Drop`）・defect / failure の制御辺・state machine・`Repr` はすべて既存のままです。
+- `emela-nir` は **IR とその Lowering を一括で所有**します（`emela-lir::from_core` / `to_heap` と同じ形）。`emela-nir::lower` が全構文を一度だけ落とし、`emela_nir::verify` が型・呼び出し規約・データリロケーションを検査します。
+- NIR の ABI 型は `I32` / `I64` / `F64` / `Ptr` / `Void`、および C の `em_bytes` 戻り値用の `Pair`（x86-64 SysV で 2 整数レジスタ）。集約値は常にヒープ参照であり、C バックエンドの by-value 構造体最適化は NIR に持ち込んでいません（C 側の `compile_with_values(..., false)` と同じ表現）。
+- プログラム固有の C グルーは生成しません。記述子・静的オブジェクト・文字列リテラル・定数セル・スケジューラ表・export / テスト / `main` ラッパーはすべて NIR のデータ・関数として各バックエンドが ELF オブジェクトに出力します。C で残しているのは固定ランタイム（`emela_runtime.c` / `emela.h`）と、`static inline` ヘルパーを非 inline 公開する最小シム（`emela_native_rt.c`）だけです。
+- `emela-codegen-native` は `prepare`（Core → RefCounted LIR）、固定シム、`link`、`testkit` のみの薄い層です。
 
-両クレートは共通の API 形 `compile(&emela_lir::Module) -> Result<Output, Error>` を持ち、`compile_with_opt` / `compile_ir` を公開する。未対応の LIR 構築は `Error::Unsupported` として明示的に拒否する。
+## 共有 Lowering の検証
+
+`crates/emela-codegen-native/tests/lower.rs` が `crates/emela-codegen-c/tests/programs/*.emel` の**全プログラム**を `emela_nir::lower` に通し、`emela_nir::verify` で検証します。全件成功（約 250 プログラム）。
+
+この検証とバックエンドの end-to-end テストを通して、共有側で以下の実バグを発見・修正しました:
+
+- `FunctionBuilder::block()` が現在ブロックを切り替えていたため、複数ブロック生成後に分岐を誤ったブロックへ書いていた
+- 状態機械 `_sm` / 定数 `_init` の本体をプレースホルダのまま残していた
+- `_sm` の LIR パラメータを重複ローカルとして確保し、入力引数から初期化していなかった
+- `resume_dispatch` が `em_in` のビット列をポインタとして読みに行っていた／本体エントリへ接続していなかった
+- 定数セルの `ref` フラグと `em_const_enter` の判定が反転していた
+- 配列要素ポインタが `slots[0]`（長さ）を指して 1 要素ずれていた
+- export ラッパーの引数をグローバルスロットからロードせずアドレスを渡していた
+- `em_nrt_suspending` / `em_nrt_i32_to_i64` / `em_nrt_array_own` のシム未定義、extern シグネチャの不整合、`-lm` 未連結
+
+## バックエンド実装
 
 | | `crates/emela-codegen-llvm` | `crates/emela-codegen-cranelift` |
 |---|---|---|
-| 依存 | `inkwell 0.11` (`llvm23-1`) / `llvm-sys 231.0.6` | `cranelift-* 0.136.3`、`object 0.40.0` |
-| 生成物 | LLVM IR テキスト + `TargetMachine` による ELF オブジェクト | Cranelift IR ダンプ + ELF オブジェクト |
-| 変数の表現 | エントリブロックの `alloca` + `load` / `store`（`OptLevel::Less` 以上で `mem2reg`） | LIR `VarId` ごとに `cranelift_frontend::Variable`、`seal_all_blocks` で SSA 構築 |
-| ポインタ (`Repr::Ref`) | `ptr` | `i64`（64 ビット対象を前提） |
-| 制御フロー | `Let` / `If` / `Loop` / `Block`、`Return` / `Yield` / `Break` / `Recur` / `Unreachable` | 同等に加え `Switch`（線形 `icmp` チェーン） |
-| 演算 | `Const`、`Prim`（`I32` / `Pos` / `I64` / `U8` / `U32` / `U64` / `F64`）、直接 `Call`、恒等 `Coerce` | 同等（`F64::Rem` は未対応） |
-| 文字列 | `Const::String` を NUL 終端の private global として出力（Emela の参照カウント文字列ではない） | 未対応 |
-| 検証 | `inkwell` の `module.verify()`、生成 IR の再パース検証 | `cranelift_codegen::verifier::verify_function` |
-| テスト | 8 件（`cargo test -p emela-codegen-llvm`） | 11 件（`cargo test -p emela-codegen-cranelift`） |
+| 依存 | `inkwell 0.11` (`llvm23-1`) / LLVM 23.1.8 | `cranelift-* 0.136.3`、`cranelift-object` |
+| 公開 API | `emit(&emela_nir::Module, &EmitOptions) -> Result<Vec<u8>, EmitError>`、`OptLevel::{None, Less, Default, Aggressive}` | 同じ形、`OptLevel::{None, Speed, Size}` |
+| ローカル | エントリブロックの `alloca`（`mem2reg` で昇格） | 全ローカルに 8 バイト stack slot（`AddrOfLocal` 対応） |
+| `Pair` | `{ i64, i64 }`（`rax:rdx`） | 2 つの `I64` 戻り値 |
+| データ | パック構造体グローバル＋`ptrtoint` 定数式で 1 リロケーションずつ出力 | `DataDescription::write_function_addr` / `write_data_addr` |
+| 検証 | `Module::verify()`（パス前後） | `verifier::verify_function` |
+| テスト | `tests/nir_backend.rs` 6 件（全成功） | `tests/nir_backend.rs` 8 件中 6 件成功、`tests/nir_direct.rs` 全成功、`tests/compile.rs` 11 件成功 |
 
-両クレートとも、ELF オブジェクトを `cc` で C の `main` とリンクして実行する end-to-end テストを含む。統合後の `cargo test -p emela-codegen-llvm -p emela-codegen-cranelift` は 19 件すべて成功。
+### End-to-end パリティの現状
 
-### 共通して未対応の範囲
+- **成功**: 文字列・`dbg`・整数／ループ／レコード／クロージャ・RC／リスト／配列（`array_map_range` 含む）・defect／escape・export／host 外部関数・直接 NIR の全命令テスト（LLVM / Cranelift とも）。
+- **既知の残課題**:
+  - `crates/emela-codegen-c/tests/programs/array.emel`: 出力は C バックエンドと完全一致するが、言語ランタイムのリークチェックで 7〜8 個の割り当てが残り、tcache 有効時に use-after-free に至る。LIR パスを off にしても再現するため、共有 Lowering の参照カウント不均衡（特定の `Value::List` / `Array.sort*` 周辺）が原因。`GLIBC_TUNABLES=glibc.malloc.tcache_count=0` を付けるとクラッシュせず全出力が一致する。
+  - `crates/emela-codegen-c/tests/programs/suspend_resume.emel`: スケジューラ起動までは進むが、state machine 再開時の参照カウント不均衡により `em_free` で不正ポインタを解放する。
 
-参照カウント（`Stmt::Dup` / `Drop`）、ヒープレイアウト、`Function::borrowed`、クロージャ、ハンドラ／エビデンス、ファイバ、`RuntimeOp`、defect／unwind、`on_fail` 端、suspend、`Switch`（LLVM 側）、間接呼び出し、デバッグ情報、プロファイリング、`[ext.c-host]` / `[target.native.export]` の C 境界。整数のゼロ除算・符号付きオーバーフローは Emela の defect ではなく trap に落とす。したがって**現行の C バックエンドと同じプログラムを実行できる段階には至っていない**。
+したがって**「C バックエンドと同じプログラムを、リークチェック込みで全件実行できる」段階にはまだ至っていません**。上記 2 点は共有 Lowering 側の RC 問題であり、両バックエンドで同一に再現します。
 
 ## 計測
 
-`cargo run -p emela-backend-bench --release`（`crates/emela-backend-bench`）で同一の合成 LIR モジュール（65 関数・326 文：64 個の小さなヘルパーと、ループで `h0(i)` を足し上げる `hot(n)`）を各バックエンドに入力し、ELF オブジェクトを `cc -O2` でリンクして実行した。C 基準は同じ処理を C に書き下した翻訳単位を `cc -O0` / `-O2` でコンパイルしたもの。いずれも中央値 5 回。
+`cargo run -p emela-backend-bench --release`（`crates/emela-backend-bench`）で、同一の合成 LIR モジュール（65 関数・326 文）を `emela-nir::lower` → 各バックエンド → 固定ランタイムとのリンク → 実行、という実パイプライン全体で計測しました。固定ランタイムとシムは 1 回だけコンパイルしてアーカイブ化し、Link 列にはリンク時間のみを計測しています。実行ワークロードは `hot(40000)` を 2000 回呼び、結果 `799940001` は全経路で一致。時間はコンパイル 5 回の最良値／実行 5 プロセスの中央値。
 
 - 環境: Linux 7.3.11-300.fc45.x86_64 / AMD Ryzen 7 5700X（8C16T）/ gcc 16.2.1 / LLVM 23.1.8 / rustc 1.99.0
-- 実行ワークロード: `hot(40000)` を 2000 回呼ぶ（結果 `799940001` は全経路で一致）
 
-| Backend | Lowering only (ms) | Full compile + object (ms) | Object size (B) | Execution (ms) |
-|---|---:|---:|---:|---:|
-| LLVM (O0, inkwell 23) | 1.63 | 4.52 | 11632 | 250.99 |
-| LLVM (O2, inkwell 23) | 1.63 | 5.77 | 1264 | 6.50 |
-| Cranelift (none) | 0.69 | 3.58 | 5136 | 159.26 |
-| Cranelift (speed) | 0.69 | 4.91 | 5128 | 135.74 |
-| C baseline (`cc -O0`) | - | 36.54 | - | 23.69 |
-| C baseline (`cc -O2`) | - | 22.94 | - | 23.45 |
+| Backend | LIR→NIR (ms) | NIR→object (ms) | Link (ms) | Object (B) | Execution (ms) |
+|---|---:|---:|---:|---:|---:|
+| LLVM (O0, inkwell 23) | 0.15 | 5.28 | 49.98 | 17368 | 549.91 |
+| LLVM (O2, inkwell 23) | 0.15 | 9.46 | 51.71 | 2328 | 7.69 |
+| Cranelift (none) | 0.15 | 8.11 | 51.56 | 15336 | 559.77 |
+| Cranelift (speed) | 0.15 | 10.44 | 51.47 | 12608 | 476.04 |
+| C baseline (`cc -O2`) | - | 26.28 | 50.14 | - | 26.63 |
 
 ### コンパイル時間
 
-- LIR → IR の Lowering だけなら Cranelift が約 2.4 倍速い（0.69 ms vs 1.63 ms）。Cranelift は low-level IR へ直接構築し、LLVM は `alloca` 生成と `Context` / `Module` の初期化がある。
-- オブジェクト生成まで含めると両者とも 3.6〜5.8 ms で差は小さく、プロセス起動を含む `cc` 呼び出し（23〜37 ms）より速い。ただし `cc` 側は C の解析・最適化・アセンブル・外部プロセス起動をすべて含むため、同一処理の単純比較ではない。
-- LLVM は `OptLevel::Default` で new pass manager（`default<O2>`）が走るぶん O0 より 1.25 ms 遅いが、生成コードの質が大きく向上する。
+- 共有の LIR→NIR Lowering は 0.15 ms で、どちらのバックエンドを選んでも共通にかかるコストです。
+- NIR→オブジェクトは LLVM O0 が 5.28 ms と最速で、O2 では最適化パスの分 9.46 ms。Cranelift は none 8.11 ms / speed 10.44 ms で、LLVM O2 と同程度です。
+- C 基準の `cc -O2` は 26.28 ms（C の解析・最適化・アセンブルを含む）で、NIR 経由より遅い。
 
 ### 実行性能
 
-- LLVM O2 が突出して速い（6.50 ms）。`mem2reg` とループ／ベクトル最適化が効き、ヘルパー呼び出しをインライン化・消失させている。オブジェクトサイズも 1264 B と最小。
-- LLVM O0（250.99 ms）と Cranelift（135〜159 ms）は、`alloca` ベースの変数受け渡しまたは関数境界を跨ぐ最適化が無いぶん遅い。特に Cranelift は単一関数内の `opt_level=speed` では関数間インライン化を行わないため、ループ内で毎回 `h0` を呼ぶコストが残る。
-- C 基準（`cc -O0` / `-O2`）は 23.5〜23.7 ms でほぼ変わらず、LLVM O2 より遅い。これは合成ワークロードにおいて LLVM の pass pipeline が C コンパイラより aggressive にループを最適化した結果であり、一般的な優位性を示すものではない。
+- LLVM O2 が 7.69 ms と突出して速く、C 基準（26.63 ms）を上回ります。関数間インライン化と `mem2reg` が効いています。オブジェクトサイズも 2328 B と最小。
+- Cranelift speed は 476.04 ms、none は 559.77 ms。単一関数内の最適化のみで関数境界を跨がないため、ループ内で毎回 `h0` を呼ぶこのワークロードでは LLVM O2 との差が大きく開きました。
+- LLVM O0（549.91 ms）も Cranelift と同水準で、Alloc / 呼び出しのコストが残ります。
 
 ### 保守性・運用
 
-- **Lowering の素直さ**: Cranelift は LIR の `VarId` / 基本ブロックをそのまま `Variable` / `Block` に対応させやすく、コード量は同程度（lower.rs で LLVM 956 行、Cranelift 889 行）ながら筋が良い。LLVM は `alloca` + `load`/`store` に逃がすことで SSA 構築を避けており、構造化制御フローの取り扱いは単純だが、本来の LLVM IR らしさは `mem2reg` に委ねている。
-- **依存と環境**: LLVM は `llvm-config` と C ヘッダを要し、バージョンが上がると `inkwell` / `llvm-sys` の追従が必要（今回は LLVM 23.1.8 で確認）。Cranelift は純 Rust クレートでクロスコンパイル対象も `TargetTriple` で選べるため、導入とバージョン固定が容易（キャッシュ済み 0.136.3 でビルド確認）。
-- **実機接続の見通し**: どちらも現行の `emela_runtime.c` / `emela.h` とリンクするには、参照カウント、ヒープオブジェクトのレイアウト、defect の unwind、ランタイム呼び出し規約、`[ext.c-host]` / `[target.native.export]` の C 境界を実装する必要がある。この部分はバックエンド固有の optimiser の差よりはるかに大きい共通作業であり、まず C バックエンドの LIR 出力と同じランタイムを共有する経路を設計するのが妥当。
-- **デバッグ／プロファイリング**: 両者とも未実装。LLVM は DWARF 生成のエコシステムが整っているが、Cranelift でも `cranelift-codegen` の debug info API で対応可能。プロファイラとの親和性は C 経由が今のところ最も実績がある。
+- **共有契約**: `emela-nir` が IR 定義・verifier・Lowering を一括で持つため、バックエンド間の意味論の乖離は構造的に防げます。Lowering の重複は無く、両バックエンドは「NIR を対象 IR へ落とす」ことだけに集中します。
+- **Lowering の素直さ**: Cranelift は全ローカルを stack slot に置くため `AddrOfLocal` を含む NIR を単純に扱え、データリロケーションも `DataDescription` の API にそのまま対応します（実装は `src/nir.rs` 1 ファイル、約 850 行）。LLVM は `alloca` + `mem2reg` に任せる形で、パイプライン設定と `DataObject` のパック構造体定数式がやや複雑です（`src/lower.rs` 約 1750 行）。
+- **依存と環境**: LLVM は `llvm-config` と C ヘッダを要し、バージョンが上がると `inkwell` / `llvm-sys` の追従が必要（今回は LLVM 23.1.8）。Cranelift は純 Rust クレートで導入とバージョン固定が容易（0.136.3 で確認）。
+- **デバッグ情報**: 両バックエンドとも未実装。LLVM は DWARF 生成のエコシステムが整っています。
 
 ## 判断と次のステップ
 
-1. 実行性能を重視するなら LLVM（`default<O2>` で既に C 基準を上回る合成結果）。ただし LLVM ツールチェーンの導入・バージョン追従が運用コストになる。
-2. ビルドの自己完結性・クロスコンパイル・依存の軽さを重視するなら Cranelift。ただし関数間の最適化が弱く、実プログラムでは LLVM との差がさらに開く可能性がある。
-3. どちらを採用するにせよ、次に必要なのは **LIR のheap 層（RC / Drop / Dup、ヒープレイアウト、defect、ランタイム接続）の実装** である。両プロトタイプはその前提作業を比較可能な形で切り出したものであり、単独で既存 `native` ターゲットの代替にはならない。
-4. 比較の精度を上げるなら、実 Emela プログラムを `emela-codegen-c` のパイプライン（monomorphize → `from_core` → `to_heap_with_options`）から両バックエンドへ流し、同一ベンチマーク群で計測する拡張が必要。
+1. 実行性能とコードサイズを重視するなら LLVM（`default<O2>` で C 基準を 3 倍以上上回る）。運用コストとして LLVM ツールチェーンの導入・追従が必要。
+2. ビルドの自己完結性・依存の軽さを重視するなら Cranelift。ただし関数間最適化が弱く、実プログラムでは LLVM との差がさらに開く可能性があります。
+3. 次の最優先課題は、**共有 Lowering の残り 2 件の参照カウント不均衡**（`array.emel` と `suspend_resume.emel`）の修正と、C コーパス全件のリークチェック込みパリティ達成です。
+4. その後にデバッグ情報、最適化レベル別の実プログラム計測、CLI / `--target` 統合（仕様上の観測動作になるため proposal が必要）を判断します。

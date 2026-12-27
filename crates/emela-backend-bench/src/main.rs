@@ -149,7 +149,7 @@ fn build_module(helpers: usize) -> Module {
 
 fn equivalent_c(helpers: usize) -> String {
     let mut s = String::new();
-    s.push_str("#include <stdint.h>\n#include <stdio.h>\n");
+    s.push_str("#include <stdint.h>\n#include <stdio.h>\nconst void *const em_sched = 0;\n");
     for k in 0..helpers {
         let limit = k % 13 + 1;
         s.push_str(&format!(
@@ -188,21 +188,20 @@ fn ms(d: Duration) -> f64 {
     d.as_secs_f64() * 1000.0
 }
 
-fn link_and_run(dir: &Path, object: Option<&Path>, label: &str) -> (u32, Duration, Duration) {
+fn link_and_run(
+    dir: &Path,
+    object: Option<&Path>,
+    runtime_obj: &Path,
+    label: &str,
+) -> (u32, Duration, Duration) {
     let driver = dir.join(format!("{label}_driver.c"));
     std::fs::write(&driver, driver_c()).unwrap();
     let exe = dir.join(format!("{label}.bin"));
     let link_start = Instant::now();
     let mut cmd = Command::new("cc");
-    cmd.arg("-O2").arg(&driver);
+    cmd.arg("-O2").arg("-lm").arg(&driver);
     if let Some(obj) = object {
-        cmd.arg(obj);
-        // The fixed runtime is compiled once per backend (the object alone has no `main`).
-        cmd.arg(dir.join("emela_runtime.c"))
-            .arg(dir.join("emela_native_rt.c"))
-            .arg("-fno-strict-aliasing")
-            .arg("-I")
-            .arg(dir);
+        cmd.arg(obj).arg(runtime_obj);
     }
     let out = cmd.arg("-o").arg(&exe).output().unwrap();
     assert!(
@@ -219,7 +218,16 @@ fn link_and_run(dir: &Path, object: Option<&Path>, label: &str) -> (u32, Duratio
         let run = Command::new(&exe).output().unwrap();
         samples.push(start.elapsed());
         assert!(run.status.success(), "run failed for {label}");
-        result = String::from_utf8_lossy(&run.stdout).trim().parse().unwrap();
+        result = String::from_utf8_lossy(&run.stdout)
+            .trim()
+            .parse()
+            .unwrap_or_else(|e| {
+                panic!(
+                    "bad output for {label}: {:?} stderr={:?} ({e})",
+                    String::from_utf8_lossy(&run.stdout),
+                    String::from_utf8_lossy(&run.stderr)
+                )
+            });
     }
     samples.sort();
     (result, link_time, samples[samples.len() / 2])
@@ -245,11 +253,55 @@ fn main() {
         emela_codegen_native::SHIM_C,
     )
     .unwrap();
+    // Compile the fixed runtime and shim once, so the Link column measures linking only.
+    let runtime_obj = dir.path().join("libemela_rt.a");
+    let compile_obj = |src: &str, out: &Path| {
+        let r = Command::new("cc")
+            .arg("-std=c11")
+            .arg("-fno-strict-aliasing")
+            .arg("-pthread")
+            .arg("-O2")
+            .arg("-I")
+            .arg(dir.path())
+            .arg("-c")
+            .arg(dir.path().join(src))
+            .arg("-o")
+            .arg(out)
+            .output()
+            .unwrap();
+        assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+    };
+    let rt_obj = dir.path().join("runtime.o");
+    compile_obj("emela_runtime.c", &rt_obj);
+    let shim_obj = dir.path().join("shim.o");
+    compile_obj("emela_native_rt.c", &shim_obj);
+    let ar = Command::new("ar")
+        .arg("crs")
+        .arg(&runtime_obj)
+        .arg(&rt_obj)
+        .arg(&shim_obj)
+        .output()
+        .unwrap();
+    assert!(ar.status.success());
 
+    let hot_id = lir
+        .functions
+        .iter()
+        .find(|(_, f)| f.name == "hot")
+        .unwrap()
+        .0;
     let (lower_time, nir) = time(ITERATIONS, || {
-        let out = emela_nir::lower(&lir, &emela_nir::Run::Main(None, vec![]), &[]).unwrap();
-        emela_nir::verify(&out.nir).unwrap();
-        out.nir
+        let out = emela_nir::lower(
+            &lir,
+            &emela_nir::Run::Main(None, vec![(hot_id, vec!["hot".into()])]),
+            &[],
+        )
+        .unwrap();
+        let mut nir = out.nir;
+        // The benchmark supplies its own timing `main`.
+        nir.functions.retain(|f| f.name != "main");
+        emela_nir::verify(&nir).unwrap();
+        nir
     });
 
     let c_path = dir.path().join("equiv.c");
@@ -309,7 +361,7 @@ fn main() {
         });
         let obj = dir.path().join(format!("{tag}.o"));
         std::fs::write(&obj, &bytes).unwrap();
-        let (res, link_t, exec) = link_and_run(dir.path(), Some(&obj), tag);
+        let (res, link_t, exec) = link_and_run(dir.path(), Some(&obj), &runtime_obj, tag);
         rows.push((
             label.into(),
             ms(lower_time),
@@ -339,7 +391,7 @@ fn main() {
         });
         let obj = dir.path().join(format!("{tag}.o"));
         std::fs::write(&obj, &bytes).unwrap();
-        let (res, link_t, exec) = link_and_run(dir.path(), Some(&obj), tag);
+        let (res, link_t, exec) = link_and_run(dir.path(), Some(&obj), &runtime_obj, tag);
         rows.push((
             label.into(),
             ms(lower_time),
@@ -351,7 +403,7 @@ fn main() {
         ));
     }
 
-    let (c_res, c_link, c_exec) = link_and_run(dir.path(), Some(&c_path), "c_o2");
+    let (c_res, c_link, c_exec) = link_and_run(dir.path(), Some(&c_path), &runtime_obj, "c_o2");
     rows.push((
         "C baseline (cc -O2)".into(),
         0.0,
