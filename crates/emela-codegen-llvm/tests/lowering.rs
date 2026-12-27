@@ -3,9 +3,7 @@
 
 use emela_codegen_llvm::{Error, OptLevel, compile, compile_ir, compile_with_opt};
 use emela_core::{External, TypeId};
-use emela_lir::{
-    Const, FnBuilder, Module, Operand, PrimOp, PrimTy, Term, Value, verify,
-};
+use emela_lir::{Const, FnBuilder, Module, Operand, PrimOp, PrimTy, Term, Value, verify};
 use inkwell::context::Context;
 use inkwell::memory_buffer::MemoryBuffer;
 

@@ -141,7 +141,11 @@ pub fn compile_with_opt(module: &emela_lir::Module, opt: OptLevel) -> Result<Out
             OptLevel::Aggressive => "default<O3>",
         };
         llvm_module
-            .run_passes(passes, &machine, inkwell::passes::PassBuilderOptions::create())
+            .run_passes(
+                passes,
+                &machine,
+                inkwell::passes::PassBuilderOptions::create(),
+            )
             .map_err(|e| Error::Internal(format!("LLVM pass pipeline `{passes}` failed: {e}")))?;
     }
 

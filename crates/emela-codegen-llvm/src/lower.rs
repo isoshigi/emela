@@ -130,7 +130,9 @@ impl<'ctx, 'm, 'a> Lowerer<'ctx, 'm, 'a> {
         let ret_repr = repr_of(&self.lir.core, f.ret);
         Ok(match ret_repr {
             Repr::Void => self.context.void_type().fn_type(&params, false),
-            repr => self.basic_type(repr, "function return")?.fn_type(&params, false),
+            repr => self
+                .basic_type(repr, "function return")?
+                .fn_type(&params, false),
         })
     }
 
@@ -211,9 +213,9 @@ impl<'ctx, 'm, 'a> Lowerer<'ctx, 'm, 'a> {
                 .map_err(|e| internal(format!("storing parameter: {e}")))?;
         }
 
-        let body = f.body.ok_or_else(|| {
-            unsupported("external function", format!("`{}` has no body", f.name))
-        })?;
+        let body = f
+            .body
+            .ok_or_else(|| unsupported("external function", format!("`{}` has no body", f.name)))?;
         self.emit_seq(f, body)?;
 
         // A well-formed LIR body always ends with a terminator; if the insertion block is still
@@ -293,7 +295,9 @@ impl<'ctx, 'm, 'a> Lowerer<'ctx, 'm, 'a> {
         let bytes = self.context.const_string(s.as_bytes(), true);
         let ty = bytes.get_type();
         let name = format!(".str.{}", self.strings.len());
-        let g = self.module.add_global(ty, Some(inkwell::AddressSpace::default()), &name);
+        let g = self
+            .module
+            .add_global(ty, Some(inkwell::AddressSpace::default()), &name);
         g.set_initializer(&bytes);
         g.set_constant(true);
         g.set_linkage(Linkage::Private);
@@ -485,7 +489,10 @@ impl<'ctx, 'm, 'a> Lowerer<'ctx, 'm, 'a> {
                 on_fail,
             } => {
                 if *suspends {
-                    return Err(unsupported("suspends", "suspending calls are not implemented"));
+                    return Err(unsupported(
+                        "suspends",
+                        "suspending calls are not implemented",
+                    ));
                 }
                 if on_fail.is_some() {
                     return Err(unsupported(
@@ -815,10 +822,9 @@ impl<'ctx, 'm, 'a> Lowerer<'ctx, 'm, 'a> {
                 Ok(())
             }
             Term::Yield(op) => {
-                let (merge, dst) = self
-                    .controls
-                    .yield_to
-                    .ok_or_else(|| unsupported("Term::Yield", "yield outside a yielding sequence"))?;
+                let (merge, dst) = self.controls.yield_to.ok_or_else(|| {
+                    unsupported("Term::Yield", "yield outside a yielding sequence")
+                })?;
                 if let (Some(op), Some(dst)) = (op, dst) {
                     let repr = f.vars[dst].repr;
                     let v = self.lower_operand(f, op, repr)?;
@@ -878,9 +884,15 @@ impl<'ctx, 'm, 'a> Lowerer<'ctx, 'm, 'a> {
                     .map_err(|e| internal(format!("unreachable: {e}")))?;
                 Ok(())
             }
-            Term::Fail(_) => Err(unsupported("Term::Fail", "error propagation is not implemented")),
+            Term::Fail(_) => Err(unsupported(
+                "Term::Fail",
+                "error propagation is not implemented",
+            )),
             Term::Defect(_, _) => Err(unsupported("Term::Defect", "defects are not implemented")),
-            Term::Unwind => Err(unsupported("Term::Unwind", "defect unwinding is not implemented")),
+            Term::Unwind => Err(unsupported(
+                "Term::Unwind",
+                "defect unwinding is not implemented",
+            )),
         }
     }
 }
