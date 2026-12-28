@@ -352,6 +352,8 @@ struct Lowerer<'ctx, 'm, 'v> {
     fn_names: Vec<String>,
     /// The symbols of the functions, in a profiling build.
     symbols: Option<Symbols>,
+    /// Attach `!prof`, `!tbaa` and `!invariant.load` metadata to generated instructions.
+    metadata: bool,
 }
 
 pub(crate) fn lower_module<'ctx, 'm>(
@@ -361,6 +363,7 @@ pub(crate) fn lower_module<'ctx, 'm>(
     entry: &Run,
     scheduler: &'m [LirFnId],
     profiling: bool,
+    metadata: bool,
 ) -> Result<Output, Vec<LowerError>> {
     assert_eq!(
         lir.stage,
@@ -421,6 +424,7 @@ pub(crate) fn lower_module<'ctx, 'm>(
         owned_appends: OwnedAppends::analyze(lir),
         fn_names,
         symbols,
+        metadata,
     };
 
     // Declare all LIR functions first, so calls (including recursion) and static data references
@@ -888,7 +892,7 @@ impl<'ctx, 'm, 'v> Lowerer<'ctx, 'm, 'v> {
         } else {
             base_sig
         };
-        let mut fb = FnBuilder::new(self.context, self.values, id, sig);
+        let mut fb = FnBuilder::new(self.context, self.values, id, sig, self.metadata);
         let body_entry = fb.current_id();
         let dispatch = if machine { Some(fb.block()) } else { None };
         if let Some(d) = dispatch {

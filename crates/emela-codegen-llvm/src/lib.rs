@@ -75,6 +75,19 @@ pub enum AllocGuard {
     Runtime,
 }
 
+/// Whether the emitted pre-optimisation LLVM module carries semantic metadata.
+///
+/// [`MetadataMode::On`] attaches `!prof` branch weights, `!tbaa` memory-region tags and
+/// `!invariant.load` markers to both the direct lowering and the runtime shims.
+/// [`MetadataMode::Off`] omits every attachment and metadata node so the same program can be
+/// measured with and without them; the generated code and runtime behaviour are unchanged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MetadataMode {
+    #[default]
+    On,
+    Off,
+}
+
 /// Options for [`emit`].
 #[derive(Debug, Clone, Copy, Default)]
 pub struct EmitOptions {
@@ -84,6 +97,8 @@ pub struct EmitOptions {
     /// their paths as ELF symbols, definitions keep frame pointers, and [`LlvmOutput::symbols`]
     /// lists the symbols.
     pub profiling: bool,
+    /// Attach or omit LLVM metadata (`!prof`, `!tbaa`, `!invariant.load`).
+    pub metadata: MetadataMode,
 }
 
 /// Why a module could not be emitted as a native object or bitcode file.
@@ -218,7 +233,12 @@ fn prepare_module<'ctx>(
     let llvm_module = context.create_module("emela");
     llvm_module.set_triple(&TargetMachine::get_default_triple());
     llvm_module.set_data_layout(&machine.get_target_data().get_data_layout());
-    rt_shims::link_shims(context, &llvm_module, options.alloc_guard)?;
+    rt_shims::link_shims(
+        context,
+        &llvm_module,
+        options.alloc_guard,
+        options.metadata == MetadataMode::On,
+    )?;
     let output = emit::lower_module(
         context,
         &llvm_module,
@@ -226,6 +246,7 @@ fn prepare_module<'ctx>(
         &run,
         scheduler,
         options.profiling,
+        options.metadata == MetadataMode::On,
     )
     .map_err(|errors| {
         EmitError::Unsupported(

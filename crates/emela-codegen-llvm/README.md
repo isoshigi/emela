@@ -13,10 +13,12 @@ ThinLTO link, fall back to `main.o`. `CoreC` remains for the C backend regressio
 pub use emela_lir::prepare::{Entry, TestEntry, Run, Error, ErrorKind};
 pub enum OptLevel { None, Less, Default, Aggressive }  // Default = Default
 pub enum AllocGuard { Normal, Runtime }                // Default = Normal
+pub enum MetadataMode { On, Off }                      // Default = On
 pub struct EmitOptions {
     pub opt: OptLevel,
     pub alloc_guard: AllocGuard,
     pub profiling: bool,
+    pub metadata: MetadataMode,
 }                                                      // Default
 #[derive(Debug)] pub enum EmitError { Unsupported(String), Internal(String) }
 #[derive(Debug, Clone)] pub struct LlvmOutput {
@@ -107,8 +109,11 @@ pass pipeline.
   share `HeapSlot`, so union/type-punned/runtime views stay sound, and closure, string and bytes
   data are left untagged. `!invariant.load` is attached only to immutable descriptor field loads
   in `rt_shims.ll`; heap headers/slots, `em_const` cells, mutable globals, `em_sched` and
-  `em_bins` never carry it. Tests check the pre-optimisation metadata, that loops keep no invented
-  weights, and that an invariant descriptor load is folded or hoisted out of a loop.
+  `em_bins` never carry it. `MetadataMode::Off` omits every `!prof`, `!tbaa` and
+  `!invariant.load` attachment and metadata node from both the direct lowering and the linked
+  shims (while keeping alloc-guard preprocessing). Tests check the pre-optimisation metadata in
+  both modes, that loops keep no invented weights, and that an invariant descriptor load is
+  folded or hoisted out of a loop.
 - Array elements use the shared `emela_lir::ArrayElementForm`: all-scalar records and tuples are
   stored inline as one 8-byte slot per scalar leaf (`value_size = 8 * slots`, `refs[0] = false`),
   with the descriptor contract from `emela_runtime_c::abi` and the runtime's `em_array_*_agg`

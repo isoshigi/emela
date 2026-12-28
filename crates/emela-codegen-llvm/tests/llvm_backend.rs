@@ -14,8 +14,8 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use emela_codegen_llvm::{
-    AllocGuard, EmitOptions, Entry, LlvmOutput, OptLevel, compile_with, compile_with_options, emit,
-    emit_bitcode, emit_output,
+    AllocGuard, EmitOptions, Entry, LlvmOutput, MetadataMode, OptLevel, compile_with,
+    compile_with_options, emit, emit_bitcode, emit_output,
 };
 use emela_core::Roots;
 
@@ -1396,6 +1396,7 @@ fn measurement_build_reports_fast_path_and_concat_allocations() {
             opt: OptLevel::Default,
             alloc_guard: AllocGuard::Runtime,
             profiling: false,
+            ..Default::default()
         },
     )
     .unwrap();
@@ -2019,6 +2020,7 @@ fn alloc_guard_ir_child() {
             opt: OptLevel::Default,
             alloc_guard: guard,
             profiling: false,
+            ..Default::default()
         },
     )
     .expect("emit");
@@ -2202,6 +2204,242 @@ fn loop_metadata_pre_ir_child() {
     )
     .expect("emit");
     assert!(std::env::var_os("EMELA_LLVM_DUMP_PRE").is_some());
+}
+
+#[test]
+#[ignore = "invoked as a subprocess by metadata_off_omits_all_metadata"]
+fn metadata_off_pre_ir_child() {
+    let core = to_core(METADATA_SAMPLE);
+    let prepared = prepare(&core);
+    for opt in [OptLevel::None, OptLevel::Default] {
+        let out = emit_output(
+            &prepared.lir,
+            &prepared.entry,
+            &prepared.scheduler,
+            &EmitOptions {
+                opt,
+                metadata: MetadataMode::Off,
+                ..Default::default()
+            },
+        )
+        .unwrap_or_else(|e| panic!("emit_output metadata off ({opt:?}) failed: {e}"));
+        assert!(out.object.starts_with(b"\x7fELF"));
+        assert!(out.bitcode.starts_with(b"BC\xc0\xde"));
+        let bitcode_ir = parse_bitcode_ir(&out.bitcode);
+        assert!(!bitcode_ir.is_empty());
+    }
+
+    // Test-runner entry with metadata off: verifies pre and post passes and emits both files.
+    let core = support::lower_all(TESTS_SAMPLE, "c");
+    let find = |name: &str| {
+        core.functions
+            .iter()
+            .find(|(_, f)| f.name == name)
+            .map(|(id, _)| id)
+            .unwrap_or_else(|| panic!("missing test fn {name}"))
+    };
+    let entry = Entry::Tests(vec![
+        emela_codegen_llvm::TestEntry {
+            name: "one".into(),
+            function: find("one"),
+        },
+        emela_codegen_llvm::TestEntry {
+            name: "two".into(),
+            function: find("two"),
+        },
+    ]);
+    let out = compile_with_options(
+        &core,
+        &entry,
+        true,
+        emela_lir::opt::Options::default(),
+        EmitOptions {
+            opt: OptLevel::Default,
+            metadata: MetadataMode::Off,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(out.object.starts_with(b"\x7fELF"));
+    assert!(out.bitcode.starts_with(b"BC\xc0\xde"));
+    assert!(!parse_bitcode_ir(&out.bitcode).is_empty());
+    assert!(std::env::var_os("EMELA_LLVM_DUMP_PRE").is_some());
+}
+
+#[test]
+#[ignore = "invoked as a subprocess by metadata_on_keeps_expected_metadata"]
+fn metadata_on_pre_ir_child() {
+    let core = to_core(METADATA_SAMPLE);
+    let prepared = prepare(&core);
+    let out = emit_output(
+        &prepared.lir,
+        &prepared.entry,
+        &prepared.scheduler,
+        &EmitOptions::default(),
+    )
+    .unwrap();
+    assert!(out.object.starts_with(b"\x7fELF"));
+    assert!(out.bitcode.starts_with(b"BC\xc0\xde"));
+    assert!(std::env::var_os("EMELA_LLVM_DUMP_PRE").is_some());
+}
+
+const METADATA_NAMES: [&str; 5] = [
+    "!prof",
+    "!tbaa",
+    "!invariant.load",
+    "branch_weights",
+    "emela-tbaa",
+];
+
+fn assert_no_semantic_metadata(ir: &str, context: &str) {
+    for needle in METADATA_NAMES {
+        assert!(
+            !ir.contains(needle),
+            "{context}: metadata-off IR contains `{needle}`:\n{ir}"
+        );
+    }
+}
+
+fn assert_no_metadata(ir: &str, context: &str) {
+    assert_no_semantic_metadata(ir, context);
+    assert!(
+        !ir.lines().any(|l| l.trim_start().starts_with('!')),
+        "{context}: metadata-off IR contains metadata node definitions:\n{ir}"
+    );
+}
+
+/// With `MetadataMode::Off`, the pre-optimisation module has no `!prof`, `!tbaa` or
+/// `!invariant.load` attachments or nodes, including in the linked runtime shims, arrays,
+/// exports and test-runner entry; LLVM still verifies before and after every pass pipeline and
+/// produces valid ELF and bitcode.
+#[test]
+fn metadata_off_omits_all_metadata() {
+    let dump = Command::new(std::env::current_exe().unwrap())
+        .arg("--exact")
+        .arg("metadata_off_pre_ir_child")
+        .arg("--ignored")
+        .arg("--nocapture")
+        .env("EMELA_LLVM_DUMP_PRE", "1")
+        .env_remove("EMELA_LLVM_DUMP")
+        .output()
+        .unwrap();
+    assert!(
+        dump.status.success(),
+        "{}",
+        String::from_utf8_lossy(&dump.stderr)
+    );
+    let ir = String::from_utf8_lossy(&dump.stderr);
+    assert_no_metadata(&ir, "metadata off");
+    // The dump covers the direct lowering (including arrays and exports) and the test entry.
+    assert!(ir.contains("md_echo"), "missing export lowering in dump");
+    assert!(ir.contains("one"), "missing test lowering in dump");
+    assert!(
+        ir.contains("emela_rt_alloc"),
+        "missing runtime shims in dump"
+    );
+}
+
+#[test]
+fn metadata_on_keeps_expected_metadata() {
+    let dump = Command::new(std::env::current_exe().unwrap())
+        .arg("--exact")
+        .arg("metadata_on_pre_ir_child")
+        .arg("--ignored")
+        .arg("--nocapture")
+        .env("EMELA_LLVM_DUMP_PRE", "1")
+        .env_remove("EMELA_LLVM_DUMP")
+        .output()
+        .unwrap();
+    assert!(
+        dump.status.success(),
+        "{}",
+        String::from_utf8_lossy(&dump.stderr)
+    );
+    let ir = String::from_utf8_lossy(&dump.stderr);
+    for needle in ["!prof", "!tbaa", "!invariant.load"] {
+        assert!(
+            ir.contains(needle),
+            "metadata-on IR is missing `{needle}`:\n{ir}"
+        );
+    }
+}
+
+/// The alloc-guard modes (Normal folds the guards, Runtime keeps the guard loads) and the
+/// measurement runtime keep working when metadata is off, for both the object and bitcode outputs.
+#[test]
+fn metadata_off_keeps_alloc_guard_modes_working() {
+    let core = to_core(ALLOC_STATS_SAMPLE);
+    let prepared = prepare(&core);
+    for guard in [AllocGuard::Normal, AllocGuard::Runtime] {
+        let out = emit_output(
+            &prepared.lir,
+            &prepared.entry,
+            &prepared.scheduler,
+            &EmitOptions {
+                opt: OptLevel::None,
+                alloc_guard: guard,
+                metadata: MetadataMode::Off,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(out.object.starts_with(b"\x7fELF"));
+        assert!(out.bitcode.starts_with(b"BC\xc0\xde"));
+        let ir = parse_bitcode_ir(&out.bitcode);
+        // The bitcode writer adds ThinLTO `!guid` metadata to globals after the pass pipeline;
+        // none of the semantic metadata may appear.
+        assert_no_semantic_metadata(&ir, &format!("metadata off / {guard:?}"));
+        match guard {
+            AllocGuard::Normal => assert!(
+                !ir.contains("emela_rt_alloc_guarded") && !ir.contains("emela_rt_cell_guarded"),
+                "normal metadata-off build must not load the runtime guards:\n{ir}"
+            ),
+            AllocGuard::Runtime => assert!(
+                ir.contains("load i8, ptr @emela_rt_alloc_guarded")
+                    && ir.contains("load i8, ptr @emela_rt_cell_guarded"),
+                "runtime metadata-off build lost the runtime guard loads:\n{ir}"
+            ),
+        }
+    }
+
+    let normal = emit_output(
+        &prepared.lir,
+        &prepared.entry,
+        &prepared.scheduler,
+        &EmitOptions {
+            metadata: MetadataMode::Off,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let got = link_and_run("llvm-metadata-off-normal", &normal);
+    assert_eq!(got.code, 0, "stdout: {} stderr: {}", got.stdout, got.stderr);
+    assert_eq!(got.stdout, "40\n36\n");
+
+    let runtime = emit_output(
+        &prepared.lir,
+        &prepared.entry,
+        &prepared.scheduler,
+        &EmitOptions {
+            alloc_guard: AllocGuard::Runtime,
+            metadata: MetadataMode::Off,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let got = link_and_run_with_runtime(
+        "llvm-metadata-off-stats",
+        &runtime,
+        &[],
+        shared_stats_object(),
+    );
+    assert_eq!(got.code, 0, "stdout: {} stderr: {}", got.stdout, got.stderr);
+    assert_eq!(got.stdout, "40\n36\n");
+    assert!(
+        got.stderr.contains("emela-alloc-total "),
+        "missing measurement output: {}",
+        got.stderr
+    );
 }
 
 #[test]
@@ -2871,52 +3109,62 @@ fn main() {
 "#;
     let core = to_core(main);
     let prepared = prepare(&core);
-    let bitcode = emit_bitcode(
-        &prepared.lir,
-        &prepared.entry,
-        &prepared.scheduler,
-        &EmitOptions::default(),
-    )
-    .unwrap();
     let dir = test_dir().join(format!("bitcode-thinlto-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     write_runtime_sources(&dir);
     std::fs::write(dir.join("helper.c"), HELPER).unwrap();
-    std::fs::write(dir.join("main.bc"), &bitcode).unwrap();
-    let built = Command::new("clang")
-        .args([
-            "-std=c11",
-            "-O2",
-            "-ffp-contract=off",
-            "-fno-strict-aliasing",
-            "-pthread",
-            "-I.",
-            "-flto=thin",
-            "-o",
-            "main",
-            "main.bc",
-            emela_runtime_c::RUNTIME_C_FILE,
-            "helper.c",
-            "-lm",
-        ])
-        .current_dir(&dir)
-        .output()
-        .expect("start clang");
-    assert!(
-        built.status.success(),
-        "clang -flto=thin failed: {}",
-        String::from_utf8_lossy(&built.stderr)
-    );
-    let ran = Command::new(dir.join("main"))
-        .env("EMELA_LEAK_CHECK", "1")
-        .output()
-        .expect("run linked program");
-    let stdout = String::from_utf8_lossy(&ran.stdout);
-    let stderr = String::from_utf8_lossy(&ran.stderr);
+    for (tag, metadata) in [("on", MetadataMode::On), ("off", MetadataMode::Off)] {
+        let bitcode = emit_bitcode(
+            &prepared.lir,
+            &prepared.entry,
+            &prepared.scheduler,
+            &EmitOptions {
+                metadata,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let bc = format!("main_{tag}.bc");
+        let exe = format!("main_{tag}");
+        std::fs::write(dir.join(&bc), &bitcode).unwrap();
+        let built = Command::new("clang")
+            .args([
+                "-std=c11",
+                "-O2",
+                "-ffp-contract=off",
+                "-fno-strict-aliasing",
+                "-pthread",
+                "-I.",
+                "-flto=thin",
+                "-o",
+                &exe,
+                &bc,
+                emela_runtime_c::RUNTIME_C_FILE,
+                "helper.c",
+                "-lm",
+            ])
+            .current_dir(&dir)
+            .output()
+            .expect("start clang");
+        assert!(
+            built.status.success(),
+            "clang -flto=thin ({tag}) failed: {}",
+            String::from_utf8_lossy(&built.stderr)
+        );
+        let ran = Command::new(dir.join(&exe))
+            .env("EMELA_LEAK_CHECK", "1")
+            .output()
+            .expect("run linked program");
+        let stdout = String::from_utf8_lossy(&ran.stdout);
+        let stderr = String::from_utf8_lossy(&ran.stderr);
+        assert!(
+            ran.status.success(),
+            "{tag}: stdout: {stdout}\nstderr: {stderr}"
+        );
+        assert_eq!(stdout, "thinlto\n", "{tag}");
+    }
     let _ = std::fs::remove_dir_all(&dir);
-    assert!(ran.status.success(), "stdout: {stdout}\nstderr: {stderr}");
-    assert_eq!(stdout, "thinlto\n");
 }
 
 /// The bitcode path keeps the runtime allocation guard loads for measurement/ASan builds and
@@ -2934,6 +3182,7 @@ fn bitcode_respects_alloc_guard_modes() {
                 opt,
                 alloc_guard: AllocGuard::Normal,
                 profiling: false,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -2945,6 +3194,7 @@ fn bitcode_respects_alloc_guard_modes() {
                 opt,
                 alloc_guard: AllocGuard::Runtime,
                 profiling: false,
+                ..Default::default()
             },
         )
         .unwrap();

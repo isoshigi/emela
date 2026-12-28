@@ -13,6 +13,9 @@
 //!   by a timing `main` and linked with the fixed runtime).
 //! - `cargo run -p emela-backend-bench --release -- real`: real Emela programs at C (`cc -O2`) vs
 //!   all 4 LLVM optimisation levels; `BENCH_PROGRAMS` selects corpus names or `.emel` paths.
+//! - `cargo run -p emela-backend-bench --release -- variants`: the metadata-on/off x
+//!   object/ThinLTO matrix on the compute-intensive workloads at LLVM O2, linked with the same
+//!   Clang-compatible compiler (`EMELA_CC` or `clang`); `BENCH_PROGRAMS` selects programs.
 //!
 //! Paste the Markdown output into `docs/backend-evaluation.md`. All timings are host-dependent;
 //! record the machine, compiler versions and load. Process startup dominates short programs: the
@@ -639,18 +642,20 @@ fn extra_objects(
 /// Names are resolved against `programs/` first and then the C backend's corpus; paths containing
 /// `/` are taken verbatim. Programs without a checked-in `.expected` must match the C baseline's
 /// output at every LLVM opt level.
+/// The compute-intensive workloads measured by default by `real` and `variants`.
+const BENCH_STEMS: &[&str] = &[
+    "matmul",
+    "records3",
+    "string_append",
+    "array_pipeline",
+    "tree",
+    "bench_loops",
+    "bench_arrays",
+    "bench_records",
+    "body_array",
+];
+
 fn real_programs() {
-    const BENCH_STEMS: &[&str] = &[
-        "matmul",
-        "records3",
-        "string_append",
-        "array_pipeline",
-        "tree",
-        "bench_loops",
-        "bench_arrays",
-        "bench_records",
-        "body_array",
-    ];
     const CORPUS_STEMS: &[&str] = &[
         "array",
         "array_compose",
@@ -878,10 +883,439 @@ fn real_programs() {
     print_summary(&rows);
 }
 
-fn main() {
-    if std::env::args().nth(1).as_deref() == Some("real") {
-        real_programs();
+fn resolve_program_path(name: &str, bench_dir: &Path, corpus: &Path) -> PathBuf {
+    if name.contains('/') {
+        PathBuf::from(name)
     } else {
-        synthetic();
+        let candidate = bench_dir.join(format!("{name}.emel"));
+        if candidate.exists() {
+            candidate
+        } else {
+            corpus.join(format!("{name}.emel"))
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Clang {
+    cc: String,
+    extra_args: Vec<String>,
+    version: String,
+}
+
+/// Selects the Clang-compatible compiler used for both link paths so the object and ThinLTO
+/// comparison uses identical C compilation and linking. `EMELA_CC` overrides `clang`;
+/// `EMELA_CC_ARGS` adds whitespace-separated flags.
+fn clang_for_variants() -> Clang {
+    let cc = std::env::var("EMELA_CC")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "clang".to_owned());
+    let probe = Command::new(&cc).arg("--version").output();
+    let out = match probe {
+        Ok(out) => out,
+        Err(e) => panic!(
+            "variants requires a Clang-compatible C compiler: could not start `{cc}` ({e}); \
+             set EMELA_CC to a clang binary or put clang on PATH"
+        ),
+    };
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    if !out.status.success() || !combined.to_ascii_lowercase().contains("clang") {
+        panic!(
+            "variants requires a Clang-compatible C compiler: `{cc} --version` failed or did \
+             not report clang (status {:?}); set EMELA_CC to a clang binary",
+            out.status.code()
+        );
+    }
+    let version = combined
+        .lines()
+        .next()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .unwrap_or("clang")
+        .to_owned();
+    let extra_args = std::env::var("EMELA_CC_ARGS")
+        .map(|args| {
+            args.split_whitespace()
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    Clang {
+        cc,
+        extra_args,
+        version,
+    }
+}
+
+/// Bundled/host C sources linked with the program on both link paths.
+struct ProgramSources {
+    /// Paths relative to the program directory (under [`BUNDLED_DIR`]).
+    bundled: Vec<String>,
+    /// Absolute host C file paths from the program's external declarations.
+    host: Vec<String>,
+}
+
+fn write_bundled(dir: &Path, bundled: &[(String, String)]) -> Vec<String> {
+    let mut paths = Vec::new();
+    for (path, contents) in bundled {
+        let target = dir.join(BUNDLED_DIR).join(path);
+        std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+        std::fs::write(&target, contents).unwrap();
+        let rel = Path::new(BUNDLED_DIR)
+            .join(path)
+            .to_string_lossy()
+            .into_owned();
+        if !paths.contains(&rel) {
+            paths.push(rel);
+        }
+    }
+    paths
+}
+
+/// Runs one Clang invocation that compiles and links `main_input` (an object file for the
+/// object path, ThinLTO bitcode for the ThinLTO path, or the C baseline source) together with
+/// the fixed runtime, test helper, bundled and host C sources.
+fn clang_build(
+    clang: &Clang,
+    dir: &Path,
+    main_input: &str,
+    sources: &ProgramSources,
+    exe: &str,
+    thinlto: bool,
+) {
+    let mut cmd = Command::new(&clang.cc);
+    cmd.args(CC_FLAGS).arg("-I.");
+    for arg in &clang.extra_args {
+        cmd.arg(arg);
+    }
+    if thinlto {
+        cmd.arg("-flto=thin");
+    }
+    cmd.arg("-o")
+        .arg(exe)
+        .arg(main_input)
+        .arg(RUNTIME_C_FILE)
+        .arg("helper.c");
+    for source in &sources.bundled {
+        cmd.arg(source);
+    }
+    for source in &sources.host {
+        cmd.arg(source);
+    }
+    cmd.arg("-lm").current_dir(dir);
+    let out = cmd
+        .output()
+        .unwrap_or_else(|e| panic!("could not start `{}`: {e}", clang.cc));
+    assert!(
+        out.status.success(),
+        "{} build (thinlto={thinlto}) for {main_input} failed:\n{}",
+        clang.cc,
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+fn run_once(exe: &Path) -> (f64, RunOut) {
+    let start = Instant::now();
+    let out = Command::new(exe)
+        .env("EMELA_LEAK_CHECK", "1")
+        .output()
+        .unwrap();
+    (ms(start.elapsed()), RunOut::of(&out))
+}
+
+struct VariantRow {
+    program: String,
+    metadata: &'static str,
+    link: &'static str,
+    codegen_ms: f64,
+    link_ms: f64,
+    object_bytes: usize,
+    bitcode_bytes: usize,
+    exe_bytes: usize,
+    exec_ms: f64,
+    result: String,
+}
+
+fn print_variant_table(rows: &[VariantRow], header: &str) {
+    println!("{header}");
+    println!(
+        "| Program | Metadata | Link | Codegen (ms) | Link (ms) | Object (B) | Bitcode (B) | Exe (B) | Exec (ms) | Result |"
+    );
+    println!("|---|---|---|---:|---:|---:|---:|---:|---:|---|");
+    for row in rows {
+        println!(
+            "| {} | {} | {} | {:.2} | {:.2} | {} | {} | {} | {:.2} | {} |",
+            row.program,
+            row.metadata,
+            row.link,
+            row.codegen_ms,
+            row.link_ms,
+            row.object_bytes,
+            row.bitcode_bytes,
+            row.exe_bytes,
+            row.exec_ms,
+            row.result
+        );
+    }
+    println!(
+        "\nCodegen: best of {ITERATIONS} `emit_output` calls from prepared LIR (emits both the \
+         object and ThinLTO bitcode for every variant). Link: best of {ITERATIONS} whole Clang \
+         compile-and-link invocations (runtime, helper, bundled/host C compiled each time, \
+         `-lm`); object rows link the object, ThinLTO rows link the bitcode with `-flto=thin`. \
+         Execution: median of {ITERATIONS} runs with `EMELA_LEAK_CHECK=1`. Object/Bitcode are \
+         the emitted main files for the row's metadata mode; Exe is the resulting executable."
+    );
+}
+
+fn print_variant_summary(rows: &[VariantRow]) {
+    let geomean = |xs: &[f64]| {
+        if xs.is_empty() {
+            f64::NAN
+        } else {
+            xs.iter()
+                .copied()
+                .product::<f64>()
+                .powf(1.0 / xs.len() as f64)
+        }
+    };
+    let find = |program: &str, metadata: &str, link: &str| {
+        rows.iter()
+            .find(|r| r.program == program && r.metadata == metadata && r.link == link)
+    };
+    let mut programs: Vec<&str> = Vec::new();
+    for row in rows {
+        if !programs.contains(&row.program.as_str()) {
+            programs.push(&row.program);
+        }
+    }
+    let mut metadata_ratios: Vec<[f64; 4]> = Vec::new();
+    let mut thinlto_ratios: Vec<[f64; 4]> = Vec::new();
+    for program in &programs {
+        for link in ["object", "ThinLTO"] {
+            if let (Some(on), Some(off)) = (find(program, "on", link), find(program, "off", link)) {
+                let ratios = [
+                    off.codegen_ms / on.codegen_ms,
+                    off.link_ms / on.link_ms,
+                    off.exe_bytes as f64 / on.exe_bytes as f64,
+                    off.exec_ms / on.exec_ms,
+                ];
+                if ratios.iter().all(|v| v.is_finite() && *v > 0.0) {
+                    metadata_ratios.push(ratios);
+                }
+            }
+        }
+        for metadata in ["on", "off"] {
+            if let (Some(obj), Some(lto)) = (
+                find(program, metadata, "object"),
+                find(program, metadata, "ThinLTO"),
+            ) {
+                let ratios = [
+                    lto.codegen_ms / obj.codegen_ms,
+                    lto.link_ms / obj.link_ms,
+                    lto.exe_bytes as f64 / obj.exe_bytes as f64,
+                    lto.exec_ms / obj.exec_ms,
+                ];
+                if ratios.iter().all(|v| v.is_finite() && *v > 0.0) {
+                    thinlto_ratios.push(ratios);
+                }
+            }
+        }
+    }
+    if metadata_ratios.is_empty() && thinlto_ratios.is_empty() {
+        return;
+    }
+    println!("\n## Variant ratios (geometric mean over programs)\n");
+    println!("| Comparison | Codegen | Link | Exe size | Exec |");
+    println!("|---|---:|---:|---:|---:|");
+    for (label, ratios) in [
+        ("metadata off / on", &metadata_ratios),
+        ("ThinLTO / object", &thinlto_ratios),
+    ] {
+        if ratios.is_empty() {
+            continue;
+        }
+        let columns: Vec<f64> = (0..4)
+            .map(|i| geomean(&ratios.iter().map(|r| r[i]).collect::<Vec<_>>()))
+            .collect();
+        println!(
+            "| {label} | {:.2}x | {:.2}x | {:.2}x | {:.2}x |",
+            columns[0], columns[1], columns[2], columns[3]
+        );
+    }
+}
+
+/// Evaluates selected real programs across the metadata on/off x object/ThinLTO matrix at LLVM
+/// O2, using one Clang-compatible compiler for both link paths.
+fn variants() {
+    let clang = clang_for_variants();
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let bench_dir = manifest.join("programs");
+    let corpus = manifest.join("../emela-codegen-c/tests/programs");
+    let default_names = BENCH_STEMS.join(",");
+    let names: Vec<String> = std::env::var("BENCH_PROGRAMS")
+        .unwrap_or(default_names)
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect();
+    let dir = tempfile::tempdir().unwrap();
+    let lir_options = emela_lir::opt::Options::default();
+    let mut rows = Vec::new();
+
+    for (idx, name) in names.iter().enumerate() {
+        let path = resolve_program_path(name, &bench_dir, &corpus);
+        let stem = format!("p{idx}_{}", safe_stem(name));
+        let program_dir = dir.path().join(&stem);
+        std::fs::create_dir_all(&program_dir).unwrap();
+        std::fs::write(program_dir.join(RUNTIME_C_FILE), emela_runtime_c::RUNTIME_C).unwrap();
+        std::fs::write(program_dir.join(RUNTIME_H_FILE), emela_runtime_c::RUNTIME_H).unwrap();
+        std::fs::write(program_dir.join(EMELA_H_FILE), emela_runtime_c::EMELA_H).unwrap();
+        std::fs::write(program_dir.join("helper.c"), HELPER).unwrap();
+
+        let src = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+            .replace(
+                "@external(c, \"./print.c\", \"emela_test_print\")",
+                "@external(c, \"emela_test_print\")",
+            );
+        let expected = expected_of(&path);
+        let core = support::try_lower_for(&[("main.emel", &src)], Roots::Exported, "c", true)
+            .unwrap_or_else(|e| panic!("{}: lowering failed: {e:#?}", path.display()));
+        let prepared = emela_lir::prepare::prepare_with_check(
+            &core,
+            &emela_codegen_c::Entry::Main,
+            emela_lir::prepare::Options {
+                optimize: true,
+                lir_options,
+            },
+            emela_runtime_c::check::unsupported,
+        )
+        .unwrap_or_else(|e| panic!("{}: prepare: {e:#?}", path.display()));
+
+        // Emit both metadata modes once per timing iteration; object and bitcode of a mode come
+        // from the same `emit_output` call and are both included in the Codegen column.
+        let mut emitted = Vec::new();
+        for (label, tag, metadata) in [
+            ("on", "on", emela_codegen_llvm::MetadataMode::On),
+            ("off", "off", emela_codegen_llvm::MetadataMode::Off),
+        ] {
+            let (compile, out) = time(ITERATIONS, || {
+                emela_codegen_llvm::emit_output(
+                    &prepared.lir,
+                    &prepared.entry,
+                    &prepared.scheduler,
+                    &emela_codegen_llvm::EmitOptions {
+                        opt: emela_codegen_llvm::OptLevel::Default,
+                        metadata,
+                        ..Default::default()
+                    },
+                )
+                .unwrap_or_else(|e| panic!("{name}/metadata {label}: emit: {e:?}"))
+            });
+            assert!(out.object.starts_with(b"\x7fELF"));
+            assert!(out.bitcode.starts_with(b"BC\xc0\xde"));
+            std::fs::write(program_dir.join(format!("main_{tag}.o")), &out.object).unwrap();
+            std::fs::write(program_dir.join(format!("main_{tag}.bc")), &out.bitcode).unwrap();
+            emitted.push((label, tag, ms(compile), out));
+        }
+
+        let first = &emitted[0].3;
+        let mut sources = ProgramSources {
+            bundled: write_bundled(&program_dir, &first.bundled),
+            host: first.host_files.clone(),
+        };
+
+        // The C baseline supplies the expected result when no `.expected` file is checked in.
+        let reference = if let Some(expected) = expected {
+            expected
+        } else {
+            let c_out = emela_codegen_c::compile_with_lir(
+                &core,
+                &emela_codegen_c::Entry::Main,
+                true,
+                lir_options,
+            )
+            .unwrap_or_else(|e| panic!("{name}: C baseline compile: {e:?}"));
+            let c_src = "c_baseline.c";
+            std::fs::write(program_dir.join(c_src), &c_out.main).unwrap();
+            for bundled in write_bundled(&program_dir, &c_out.bundled) {
+                if !sources.bundled.contains(&bundled) {
+                    sources.bundled.push(bundled);
+                }
+            }
+            clang_build(
+                &clang,
+                &program_dir,
+                c_src,
+                &sources,
+                "c_baseline.bin",
+                false,
+            );
+            let (_, got) = run_once(&program_dir.join("c_baseline.bin"));
+            got
+        };
+
+        for (link_label, thinlto) in [("object", false), ("ThinLTO", true)] {
+            for (label, tag, codegen_ms, out) in &emitted {
+                let input = if thinlto {
+                    format!("main_{tag}.bc")
+                } else {
+                    format!("main_{tag}.o")
+                };
+                let exe_name = format!("{stem}_{tag}_{link_label}.bin");
+                let (link_time, ()) = time(ITERATIONS, || {
+                    clang_build(&clang, &program_dir, &input, &sources, &exe_name, thinlto);
+                });
+                let exe = program_dir.join(&exe_name);
+                let exe_bytes = std::fs::metadata(&exe).unwrap().len() as usize;
+                let (exec_ms, got) = run_five(&exe, Some(&reference));
+                assert_eq!(
+                    got, reference,
+                    "{name}/metadata {label}/{link_label}: output mismatch"
+                );
+                rows.push(VariantRow {
+                    program: name.clone(),
+                    metadata: label,
+                    link: link_label,
+                    codegen_ms: *codegen_ms,
+                    link_ms: ms(link_time),
+                    object_bytes: out.object.len(),
+                    bitcode_bytes: out.bitcode.len(),
+                    exe_bytes,
+                    exec_ms,
+                    result: "ok".into(),
+                });
+            }
+        }
+    }
+
+    let header = format!(
+        "# Metadata and ThinLTO variant comparison (LLVM O2)\n\n\
+         - Programs: {}; compiler: `{}` ({}); `EMELA_LEAK_CHECK=1`.\n\
+         - Matrix: metadata on/off x link path object (`main.o` + runtime/bundled/host C) / \
+         ThinLTO (`main.bc` + runtime/bundled/host C with `-flto=thin`), both linked with the \
+         same Clang-compatible compiler and driver flags `-std=c11 -O2 -ffp-contract=off \
+         -fno-strict-aliasing -pthread -I.` plus `-lm`.\n\
+         - Expected results come from the checked-in `.expected` or the C baseline (same C \
+         backend and compiler) and every variant is checked against them.",
+        names.len(),
+        clang.cc,
+        clang.version
+    );
+    print_variant_table(&rows, &header);
+    print_variant_summary(&rows);
+}
+
+fn main() {
+    match std::env::args().nth(1).as_deref() {
+        Some("real") => real_programs(),
+        Some("variants") => variants(),
+        _ => synthetic(),
     }
 }

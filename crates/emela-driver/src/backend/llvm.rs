@@ -172,6 +172,7 @@ impl CoreNative {
             opt: OptLevel::Default,
             alloc_guard: self.alloc_guard(),
             profiling: self.profiling,
+            ..Default::default()
         };
         compile_with_options(module, entry, self.optimize, self.lir_options, options)
             .map_err(diagnostics)

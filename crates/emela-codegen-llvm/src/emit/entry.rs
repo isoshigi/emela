@@ -95,7 +95,7 @@ impl<'ctx, 'm, 'v> Lowerer<'ctx, 'm, 'v> {
             params.extend(sig.params.iter().copied());
             Sig::new(params, sig.ret)
         };
-        let mut fb = FnBuilder::new(self.context, self.values, fid, sig.clone());
+        let mut fb = FnBuilder::new(self.context, self.values, fid, sig.clone(), self.metadata);
         let mut args = vec![Value::Null, Value::Const(Const::I64(0))];
         for i in 0..sig.params.len() {
             args.push(Value::Local(fb.param(i)));
@@ -122,6 +122,7 @@ impl<'ctx, 'm, 'v> Lowerer<'ctx, 'm, 'v> {
             self.values,
             resume_id,
             Sig::new([Ty::Ptr, Ty::I64], Ty::I64),
+            self.metadata,
         );
         let mut args = vec![Value::Local(fb.param(0)), Value::Local(fb.param(1))];
         for p in sm_sig.params.iter().skip(2) {
@@ -158,7 +159,7 @@ impl<'ctx, 'm, 'v> Lowerer<'ctx, 'm, 'v> {
         let cell = self.const_cell(id, &f.name, lid);
         let init = self.inits[&lid];
         let sig = self.lir_sig(f);
-        let mut fb = FnBuilder::new(self.context, self.values, id, sig.clone());
+        let mut fb = FnBuilder::new(self.context, self.values, id, sig.clone(), self.metadata);
         let cell_p = fb.data(cell);
         let enter = self.runtime_fn(Rt::ConstEnterPair);
         let enter_sig = Rt::ConstEnterPair.sig();
@@ -249,7 +250,7 @@ impl<'ctx, 'm, 'v> Lowerer<'ctx, 'm, 'v> {
         ext: &emela_core::External,
     ) {
         let sig = self.lir_sig(f);
-        let mut fb = FnBuilder::new(self.context, self.values, id, sig.clone());
+        let mut fb = FnBuilder::new(self.context, self.values, id, sig.clone(), self.metadata);
         let Some(binding) = ext.binding("c") else {
             let msg = format!(
                 "external function `{}` is not available on this target",
@@ -547,7 +548,7 @@ impl<'ctx, 'm, 'v> Lowerer<'ctx, 'm, 'v> {
             let ret = self.nir_ty(f.ret);
             let ad_sig = Sig::new(params, ret);
             let adapter = self.declare(&format!("em_sched_{name}"), Linkage::Internal, &ad_sig);
-            let mut fb = FnBuilder::new(self.context, self.values, adapter, ad_sig);
+            let mut fb = FnBuilder::new(self.context, self.values, adapter, ad_sig, self.metadata);
             let mut call_args = Vec::new();
             let mut pi = 0;
             for k in kinds {
@@ -584,7 +585,13 @@ impl<'ctx, 'm, 'v> Lowerer<'ctx, 'm, 'v> {
     pub(super) fn cleanup(&mut self) {
         let cells: Vec<GlobalValue<'ctx>> = self.const_cells.values().copied().collect();
         let func = self.declare("em_cleanup", Linkage::Internal, &Sig::new([], Ty::Void));
-        let mut fb = FnBuilder::new(self.context, self.values, func, Sig::new([], Ty::Void));
+        let mut fb = FnBuilder::new(
+            self.context,
+            self.values,
+            func,
+            Sig::new([], Ty::Void),
+            self.metadata,
+        );
         let e = self.runtime_fn(Rt::ConstRelease);
         let sig = Rt::ConstRelease.sig();
         for cell in cells {
@@ -619,7 +626,7 @@ impl<'ctx, 'm, 'v> Lowerer<'ctx, 'm, 'v> {
         let thunk_sig = Sig::new([], Ty::I64);
         let thunk = self.declare(&name, Linkage::Internal, &thunk_sig);
         self.keep_symbol(f, thunk);
-        let mut fb = FnBuilder::new(self.context, self.values, thunk, thunk_sig);
+        let mut fb = FnBuilder::new(self.context, self.values, thunk, thunk_sig, self.metadata);
         let rets = sig.ret_count();
         let d: Vec<_> = (0..rets).map(|_| fb.local(sig.ret)).collect();
         fb.call(d.clone(), Callee::Direct(fid), sig, Vec::new());
@@ -704,7 +711,7 @@ impl<'ctx, 'm, 'v> Lowerer<'ctx, 'm, 'v> {
             let thunk_sig = Sig::new([], Ty::I64);
             let thunk = self.declare(&thunk_name, Linkage::Internal, &thunk_sig);
             self.keep_symbol(f, thunk);
-            let mut tb = FnBuilder::new(self.context, self.values, thunk, thunk_sig);
+            let mut tb = FnBuilder::new(self.context, self.values, thunk, thunk_sig, self.metadata);
             let mut call_args = Vec::new();
             let mut owned_args: Vec<LocalId> = Vec::new();
             let done_b = tb.block();
@@ -931,7 +938,13 @@ impl<'ctx, 'm, 'v> Lowerer<'ctx, 'm, 'v> {
                     ret_ty.ret,
                 );
                 let export_func = self.declare(host_name, Linkage::External, &eb_sig);
-                let mut eb = FnBuilder::new(self.context, self.values, export_func, eb_sig);
+                let mut eb = FnBuilder::new(
+                    self.context,
+                    self.values,
+                    export_func,
+                    eb_sig,
+                    self.metadata,
+                );
                 let name_p = Value::Local(eb.data(name_lit));
                 self.ext_void_fb(&mut eb, Rt::ExportEnter, vec![name_p]);
                 for (i, slot_group) in arg_slots.iter().enumerate() {
@@ -1016,7 +1029,7 @@ impl<'ctx, 'm, 'v> Lowerer<'ctx, 'm, 'v> {
     pub(super) fn main_func(&mut self, main: Option<LirFnId>) {
         let main_sig = Sig::new([Ty::I32, Ty::Ptr], Ty::I32);
         let func = self.declare("main", Linkage::External, &main_sig);
-        let mut fb = FnBuilder::new(self.context, self.values, func, main_sig);
+        let mut fb = FnBuilder::new(self.context, self.values, func, main_sig, self.metadata);
         let start = self.runtime_fn(Rt::Start);
         if main.is_some() {
             fb.call(
@@ -1049,7 +1062,7 @@ impl<'ctx, 'm, 'v> Lowerer<'ctx, 'm, 'v> {
     pub(super) fn test_main(&mut self, tests: &[(String, LirFnId)]) {
         let main_sig = Sig::new([Ty::I32, Ty::Ptr], Ty::I32);
         let func = self.declare("main", Linkage::External, &main_sig);
-        let mut fb = FnBuilder::new(self.context, self.values, func, main_sig);
+        let mut fb = FnBuilder::new(self.context, self.values, func, main_sig, self.metadata);
         let start = self.runtime_fn(Rt::Start);
         let z = fb.i32(0);
         let null = fb.null();

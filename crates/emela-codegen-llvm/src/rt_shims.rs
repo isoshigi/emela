@@ -17,6 +17,7 @@ pub(super) fn link_shims<'ctx>(
     context: &'ctx Context,
     module: &Module<'ctx>,
     alloc_guard: AllocGuard,
+    metadata: bool,
 ) -> Result<(), EmitError> {
     let source: std::borrow::Cow<'static, [u8]> = match alloc_guard {
         AllocGuard::Runtime => std::borrow::Cow::Borrowed(SHIMS_IR),
@@ -49,6 +50,12 @@ pub(super) fn link_shims<'ctx>(
             std::borrow::Cow::Owned(text.into_bytes())
         }
     };
+    let source = if metadata {
+        source
+    } else {
+        let text = std::str::from_utf8(&source).expect("runtime shims are UTF-8");
+        std::borrow::Cow::Owned(strip_metadata(text).into_bytes())
+    };
     let buffer = MemoryBuffer::create_from_memory_range_copy(&source, "emela-rt-shims");
     let shim = context
         .create_module_from_ir(buffer)
@@ -66,6 +73,25 @@ pub(super) fn link_shims<'ctx>(
         }
     }
     Ok(())
+}
+
+/// Removes every metadata attachment (`!prof`, `!tbaa`, `!invariant.load`) and every metadata
+/// node definition from the textual shim IR, so a metadata-off module has no metadata at all.
+fn strip_metadata(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for line in text.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with('!') && trimmed.contains(" = ") {
+            continue;
+        }
+        let mut kept = line;
+        while let Some(pos) = kept.find(", !") {
+            kept = &kept[..pos];
+        }
+        out.push_str(kept);
+        out.push('\n');
+    }
+    out
 }
 
 #[cfg(test)]
@@ -173,5 +199,35 @@ mod tests {
                 "rt_shims.ll is missing the {what} fragment `{fragment}`"
             );
         }
+    }
+    #[test]
+    fn stripped_shim_ir_has_no_metadata() {
+        let text = std::str::from_utf8(SHIMS_IR).unwrap();
+        let stripped = super::strip_metadata(text);
+        let code: Vec<&str> = stripped
+            .lines()
+            .filter(|l| !l.trim_start().starts_with(';'))
+            .collect();
+        for needle in [
+            "!prof",
+            "!tbaa",
+            "!invariant.load",
+            "branch_weights",
+            "emela-tbaa",
+        ] {
+            assert!(
+                !code.iter().any(|l| l.contains(needle)),
+                "metadata-off shim IR still contains `{needle}`"
+            );
+        }
+        assert!(!code.iter().any(|l| l.trim_start().starts_with('!')));
+        // The stripped IR still has the original function definitions and no trailing metadata
+        // attachments.
+        assert!(stripped.contains("define noalias ptr @emela_rt_alloc("));
+        assert_eq!(
+            code.iter().filter(|l| l.contains(", !")).count(),
+            0,
+            "metadata attachment remains"
+        );
     }
 }

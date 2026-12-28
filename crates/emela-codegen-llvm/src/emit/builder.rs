@@ -249,11 +249,13 @@ pub(super) struct FnBuilder<'ctx, 'v, 'm> {
     /// Pointer locals holding the creation reference of an `Agg -> Any` box created at one
     /// conversion site, released by the lowering on every return path.
     view_slots: Vec<LocalId>,
+    /// Whether semantic metadata (`!prof`, `!tbaa`, `!invariant.load`) is attached.
+    metadata: bool,
     prof_kind: u32,
     tbaa_kind: u32,
     invariant_load_kind: u32,
-    invariant_load_md: MetadataValue<'ctx>,
-    tbaa: TbaaMetadata<'ctx>,
+    invariant_load_md: Option<MetadataValue<'ctx>>,
+    tbaa: Option<TbaaMetadata<'ctx>>,
 }
 
 impl<'ctx, 'v, 'm> FnBuilder<'ctx, 'v, 'm> {
@@ -262,7 +264,19 @@ impl<'ctx, 'v, 'm> FnBuilder<'ctx, 'v, 'm> {
         values: &'v Values<'m>,
         func: FunctionValue<'ctx>,
         sig: Sig,
+        metadata: bool,
     ) -> Self {
+        let (prof_kind, tbaa_kind, invariant_load_kind, invariant_load_md, tbaa) = if metadata {
+            (
+                context.get_kind_id("prof"),
+                context.get_kind_id("tbaa"),
+                context.get_kind_id("invariant.load"),
+                Some(context.metadata_node(&[])),
+                Some(TbaaMetadata::new(context)),
+            )
+        } else {
+            (0, 0, 0, None, None)
+        };
         let alloca_block = context.append_basic_block(func, "allocas");
         let body_entry = context.append_basic_block(func, "entry");
         let alloca_builder = context.create_builder();
@@ -282,11 +296,12 @@ impl<'ctx, 'v, 'm> FnBuilder<'ctx, 'v, 'm> {
             entry_block: BlockId(1),
             locals: Vec::new(),
             view_slots: Vec::new(),
-            prof_kind: context.get_kind_id("prof"),
-            tbaa_kind: context.get_kind_id("tbaa"),
-            invariant_load_kind: context.get_kind_id("invariant.load"),
-            invariant_load_md: context.metadata_node(&[]),
-            tbaa: TbaaMetadata::new(context),
+            metadata,
+            prof_kind,
+            tbaa_kind,
+            invariant_load_kind,
+            invariant_load_md,
+            tbaa,
         };
         // Parameters are locals `0..sig.params.len()`. Aggregate parameters arrive as one LLVM
         // argument per scalar leaf.
@@ -436,21 +451,32 @@ impl<'ctx, 'v, 'm> FnBuilder<'ctx, 'v, 'm> {
     }
 
     fn apply_load_meta(&self, inst: InstructionValue<'ctx>, meta: LoadMeta) {
+        if !self.metadata {
+            return;
+        }
+        let tbaa = self.tbaa.as_ref().expect("metadata enabled");
         if let Some(tag) = meta.tbaa {
-            let _ = inst.set_metadata(self.tbaa.get(tag), self.tbaa_kind);
+            let _ = inst.set_metadata(tbaa.get(tag), self.tbaa_kind);
         }
         if meta.invariant {
             debug_assert!(
                 matches!(meta.tbaa, Some(TbaaTag::Static)),
                 "invariant loads are limited to immutable static data"
             );
-            let _ = inst.set_metadata(self.invariant_load_md, self.invariant_load_kind);
+            let md = self
+                .invariant_load_md
+                .expect("metadata enabled has an invariant.load marker");
+            let _ = inst.set_metadata(md, self.invariant_load_kind);
         }
     }
 
     fn apply_store_meta(&self, inst: InstructionValue<'ctx>, meta: StoreMeta) {
+        if !self.metadata {
+            return;
+        }
         if let Some(tag) = meta.tbaa {
-            let _ = inst.set_metadata(self.tbaa.get(tag), self.tbaa_kind);
+            let tbaa = self.tbaa.as_ref().expect("metadata enabled");
+            let _ = inst.set_metadata(tbaa.get(tag), self.tbaa_kind);
         }
     }
 
@@ -1249,7 +1275,7 @@ impl<'ctx, 'v, 'm> FnBuilder<'ctx, 'v, 'm> {
                 self.blocks[else_.0 as usize],
             )
             .expect("br_if");
-        if let Some(weights) = weights {
+        if let Some(weights) = weights.filter(|_| self.metadata) {
             let md = self.branch_weights_md(weights);
             let _ = inst.set_metadata(md, self.prof_kind);
         }
