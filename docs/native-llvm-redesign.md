@@ -59,17 +59,19 @@ emela-runtime-c（`emela-codegen-c` から独立させた共有ランタイム�
 
 emela-driver
   ・バックエンド選択・リンク処理（`cc` 呼び出し）・パリティテスト
+  ・`CoreNative`（`Target::Native` / CLI 配線、`main.o` / `main.bc`、ThinLTO とオブジェクトフォールバック）
+  ・共有プロファイルシンボルと `emela compiler` / `emela doctor` の出力
 ```
 
 ### クレート構成の変更
 
 | クレート | 扱い | 責務 |
 |---|---|---|
-| `emela-runtime-c` | **新設** | 固定 C ランタイム資産 (`RUNTIME_C`, `RUNTIME_H`, `EMELA_H`, `BUNDLED_DIR`)、ネイティブ境界チェック、ランタイム ABI 定数 |
-| `emela-lir` | **拡張** | Core → `RefCounted` LIR 共通準備、Layer 6 共有 `Values` 解析、Heap IR 共通最適化・解析 |
-| `emela-codegen-c` | **整理** | `emela-runtime-c` と `emela-lir` の共通処理へ切替（C11 出力に専念） |
+| `emela-runtime-c` | **新設** | 固定 C ランタイム資産 (`RUNTIME_C`, `RUNTIME_H`, `EMELA_H`, `BUNDLED_DIR`)、ネイティブ境界チェック、ランタイム ABI 定数、`Agg -> Any` view ボックス |
+| `emela-lir` | **拡張** | Core → `RefCounted` LIR 共通準備、Layer 6 共有 `Values` 解析、Heap IR 共通最適化・解析、共有プロファイルシンボル |
+| `emela-codegen-c` | **整理** | `emela-runtime-c` と `emela-lir` の共通処理へ切替（C11 出力。ネイティブ配線後は C 回帰テスト用に保持） |
 | `emela-codegen-wasm` | **整理** | `emela-lir` の共有 `Values` 解析・準備パイプラインへ切替 |
-| `emela-codegen-llvm` | **再実装** | `Stage::RefCounted` LIR → LLVM IR 直接 lowering、ホットパス LLVM IR 直出力、ELF オブジェクト生成 |
+| `emela-codegen-llvm` | **再実装** | `Stage::RefCounted` LIR → LLVM IR 直接 lowering、ホットパス LLVM IR 直出力、メタデータ、ELF オブジェクト・ThinLTO bitcode 生成 |
 | `emela-nir` | **削除** | 責務は `emela-lir`（共通解析）と `emela-codegen-llvm`（直接 lowering）へ吸収 |
 | `emela-codegen-cranelift` | **削除** | LLVM 一本化に伴い撤去（派生ブランチに履歴保持） |
 | `emela-codegen-native` | **削除** | 準備は `emela-lir`、ランタイム資産は `emela-runtime-c`、リンクは `emela-driver`、テスト補助は `dev-dependencies` / テストコードへ分離 |
@@ -111,7 +113,7 @@ emela-driver
 
 2. **`emela-codegen-llvm` の LIR 直接 lowering**
    - `emela-lir::Module`（`Stage::RefCounted`）と共有 `Values` 解析を受け取り、直接 LLVM IR を構築して ELF オブジェクトを出力する。
-   - 公開 API は `emela-codegen-c` と揃える（`compile` / `compile_with` / `compile_with_lir`、および `OptLevel::{None, Less, Default, Aggressive}`）。
+   - 公開 API は `emela-codegen-c` と揃える（`compile` / `compile_with` / `compile_with_lir` / `compile_with_options`、`emit` / `emit_bitcode` / `emit_output`、`EmitOptions`、`LlvmOutput`、および `OptLevel::{None, Less, Default, Aggressive}`）。
    - LIR の構造化制御フロー（`If`, `Switch`, `Loop`/`Recur`, `Block`/`Break`, 失敗・defect エッジ）を直接 LLVM の基本ブロックへ展開する。
    - by-value 集約の 2 リーフ上限を撤廃し、任意リーフ数のスカラレコード／タプルを値渡し・値返し（および必要に応じた配列要素インライン化）できるようにする。
    - 記述子 (`em_desc`)・静的オブジェクト・文字列リテラル・定数セル (`em_const`)・スケジューラ表 (`em_sched`)・状態機械 (`_sm`/`_resume`)・`main`/export/テストランナー・`@external(c, ...)` ラッパーをすべて LLVM モジュール内に直接生成する。
@@ -145,16 +147,18 @@ emela-driver
      - 赤黒木・式木・`Std.Map` 等の Perceus reuse ワークロード
      - ループ内文字列追記（`em_string_append_owned`）
      - 大規模モジュールでの `OptLevel::None` コンパイル時間・実行時間
+     - `Array[Body]` の更新・fold による E2 配列要素インライン集約（`body_array`）
 
 2. **生成 IR / アセンブリの分析とチューニング**
    - C バックエンドに劣るケースがあれば、生成 LLVM IR (`EMELA_LLVM_DUMP`) と機械語を確認し、TBAA / `!invariant.load` / ループメタデータ / インライン判定 / 配列要素インライン集約 (E2) 等を段階的に改善する。
-   - 計測結果と最終設計を [`docs/backend-evaluation.md`](backend-evaluation.md) および [`docs/optimization.md`](optimization.md) に反映する。
+   - 実装済み: 型付きビルダーメタデータ（構造的に低温な経路の `!prof`、粗い 5 区画 TBAA、`rt_shims.ll` の不変 descriptor ロードへの `!invariant.load`）、`EmitOptions::alloc_guard` による通常ビルドのガード畳み込み、`emit_bitcode` の ThinLTO モジュールサマリ、Clang 互換コンパイラでの `-flto=thin` リンクとオブジェクトフォールバック、共有プロファイルシンボル。
+   - 最終的な計測結果と設計は [`docs/backend-evaluation.md`](backend-evaluation.md) および [`docs/optimization.md`](optimization.md) に反映する（§3 の数値表は後続の最終計測更新を待つ）。
 
 ---
 
 ## 4. 本作業の対象外（将来課題）
 
-- **仕様変更および CLI `--target` 統合**: 観測可能な CLI・ターゲット挙動の追加には `emela-lang/spec` の proposal が必要なため、本再設計の評価完了後に別タスクで扱う。
-- **`emela_runtime.c` の Rust 化または Clang bitcode (ThinLTO) 化**: 将来検討できるよう `emela-runtime-c` の境界だけ明確に保つ。
+- **追加の CLI・仕様変更**: `CoreNative` の `Target::Native` と CLI への配線は本再設計で完了した。それを超える観測可能な CLI・言語仕様の変更は `emela-lang/spec` の proposal が必要なため、別タスクで扱う。
+- **`emela_runtime.c` の Rust 化**: 固定 C ランタイムは C 資産のまま共有し、Clang 互換コンパイラではプログラムの ThinLTO bitcode と一緒に `-flto=thin` でリンクする。非 Clang または ThinLTO リンク失敗時は `main.o` のオブジェクトリンクへフォールバックする。ランタイム自体の Rust 化は将来課題。
 - **LIR インタプリタ**: dev 実行の選択肢として将来 `emela-lir` 上に独立追加できる構成を維持するが、本作業では実装しない。
-- **DWARF デバッグ情報出力**: パリティと性能の確立後に別ステップで検討する。
+- **DWARF デバッグ情報出力**: プロファイリングビルドは ELF シンボルとフレームポインタで解決する。LLVM 生成関数の DWARF は別ステップで検討する。

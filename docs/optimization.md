@@ -87,14 +87,21 @@ scheduler)` selects flat scalar leaves with no aggregate leaf cap. `Values` deci
 types are held by value (all-scalar, non-recursive records and tuples, excluding the boundaries
 above plus the fixed C ABI of scheduler callbacks, roots, externals, constants and error shows;
 LLVM also excludes destinations that cannot produce a value and propagates exclusions through
-call parameters). The LLVM backend lowers each eligible aggregate as one scalar SSA value per
-leaf in its private SSA intermediate representation (`emela-codegen-llvm`'s `src/nir/`, an
-internal builder rather than a shared crate, with typed newtype IDs and a typed runtime ABI
-catalogue). String interpolation parts use an entry-block stack slot instead of a temporary heap
-array. Where a reference is needed, it allocates a box
+call parameters). The LLVM backend lowers each eligible aggregate as one stack slot per scalar
+leaf through the thin `inkwell` builder wrapper in `emela-codegen-llvm`'s `src/emit/`: LIR locals
+are LLVM `alloca`s in a dedicated entry block and LLVM's `mem2reg`/SROA recover SSA values during
+optimisation, while `OptLevel::None` keeps valid stack-resident IR. There is no private SSA or CFG
+intermediate representation and no second SSA construction pass. Runtime calls use the typed ABI
+catalogue in `src/abi.rs`. String interpolation parts use an entry-block stack slot instead of a
+temporary heap array. Where a reference is needed, it allocates a box
 with `value_size = 8 * leaves.len()` and `refs` all false, writing one 8-byte word per leaf
 (zero-extending a 32-bit scalar, bitcasting a float or pointer), which matches the C backend's
-`em_box_value`; reading a box back unboxes it.
+`em_box_value`; reading a box back unboxes it. An `Agg -> Any` conversion boxes the value and
+wraps it in an owning `Any` box (`refs = {true}`): LLVM records the creation reference in a
+per-conversion view slot released on returns and when a later iteration overwrites it, and C
+records it in an `em_views` list per by-value source variable released when the source is dropped
+or overwritten and at return; `Any -> Agg` reads slot 0 and `Any -> Void` leaves the release to
+reference counting.
 
 Array elements have one shared representation in `emela-lir` (`array.rs`,
 `ArrayElementForm`): a word (`refs` says whether it is a reference), or `Inline(ArrayElementLayout)`
@@ -110,12 +117,37 @@ unconditionally for all-scalar elements, reads and writes scalar leaves directly
 (an element type excluded elsewhere, or a nested element whose type is boxed). `Array.from_list`,
 `concat`, `slice` and `new` use the shared array descriptor; `fill`, `get`, `get_or`,
 `load_unchecked`, `set` and `map_range` copy inline slots, with `map_range` preserving the
-defect shortening and array drop. The C backend's `inline_functions` heuristic stays a C-specific
-hint; LLVM relies on its own inliner.
+defect shortening and array drop. `Values` keeps aggregate operands of `ArrayFill`, `ArraySet`,
+`ArrayStoreUnchecked`, `ArrayGetOr`, `ArrayLoadUnchecked` and `ArrayMapRange` out of boxing, and
+`ArraySet` drops the array it returns when the destination is omitted. The C backend's
+`inline_functions` heuristic stays a C-specific hint; LLVM relies on its own inliner.
 
 In the WASM and C backends, the result of a function passed to an operation with type parameters of
 its own (`start[A]` of `Tasks`) stays boxed as well: the operation has one implementation, which
 takes every `A` as a reference.
+
+### LLVM metadata, allocator guards and ThinLTO
+
+The LLVM backend attaches metadata through the typed builder API. `!prof` branch weights are
+attached only to structurally cold paths (defect and failure edges, bounds and null checks,
+allocation and copy-on-write slow paths) and not to loops or general branches. TBAA is a coarse,
+disjoint partition of storage into `Static`, `HeapHeader`, `HeapSlot`, `Stack` and
+`MutableGlobal`; every `em_word` slot, float, `Int64`, record, array and boxed view shares
+`HeapSlot`, and closure, string and bytes data stay untagged. `!invariant.load` is attached only to
+immutable descriptor field loads in `rt_shims.ll`, never to heap headers or slots, `em_const`
+cells, scheduler tables or bins. The runtime shims fold the allocation and cell guards to constant
+zero in a normal build (`AllocGuard::Normal`) and read the runtime's guard constants in
+measurement and ASan builds (`AllocGuard::Runtime`); the driver selects the mode from the C
+compiler flags.
+
+The backend emits ThinLTO-ready bitcode with a module summary through LLVM's own pass pipeline
+(`assign-guid`, `embed-bitcode<thinlto;emit-summary>`), without an external LLVM CLI. The driver's
+`CoreNative` writes `main.o` and `main.bc` and links `main.bc` with the runtime and host C sources
+using `-flto=thin` when the selected C compiler is Clang-compatible; any other compiler, or a
+failed ThinLTO link, uses `main.o` with the same fixed flags. In a profiling build LLVM gives each
+function made from an Emela function its path symbol with `noinline` and the module
+`frame-pointer="all"` attribute; the symbol list, order and wrapper flags match the C backend, and
+both feed the driver's shared `symbols.tsv` and profiler.
 
 ### Default change: closure devirtualisation and closure SRA
 
@@ -431,8 +463,10 @@ changing behaviour is not.
 | [`crates/emela-lir/src/analysis/values.rs`](../crates/emela-lir/src/analysis/values.rs) | Layer 6 by-value representation analysis (`Values`), shared by the C, WASM and LLVM backends; parameterised by `Options` for the backend differences and `all_scalar` for the flat leaf layout of all-scalar aggregates, including inline array elements. |
 | [`crates/emela-lir/src/array.rs`](../crates/emela-lir/src/array.rs) | Shared array element representation (`ArrayElementForm`, `ArrayElementLayout`): word vs inline all-scalar layout, consumed by the C, WASM and LLVM emitters; the runtime descriptor contract is in `emela-runtime-c::abi`. |
 | [`crates/emela-lir/src/analysis/owned_append.rs`](../crates/emela-lir/src/analysis/owned_append.rs) | The shared analysis of `String.append(a, b)` immediately followed by `Drop(a)`, consumed by the C and LLVM backends to emit `em_string_append_owned`. |
-| [`crates/emela-codegen-c/`](../crates/emela-codegen-c/) | The C backend: representation and layout; a canonical switch is one C `switch` with a label per key. |
-| [`crates/emela-codegen-llvm/`](../crates/emela-codegen-llvm/) | The direct LIR → LLVM IR backend: shared `Values` and `OwnedAppends` analyses, inline runtime hot paths, ELF object emission at `OptLevel::{None, Less, Default, Aggressive}`. |
+| [`crates/emela-lir/src/symbols.rs`](../crates/emela-lir/src/symbols.rs) | The shared profiling `Symbol` / `Symbols` naming and roles, used by the C and LLVM backends and the driver's `symbols.tsv` and profiler. |
+| [`crates/emela-codegen-c/`](../crates/emela-codegen-c/) | The C backend: representation and layout; a canonical switch is one C `switch` with a label per key. Retained for the C regression tests while the native target and CLI use `CoreNative`. |
+| [`crates/emela-codegen-llvm/`](../crates/emela-codegen-llvm/) | The direct LIR → LLVM IR backend: a thin `inkwell` builder wrapper (LIR locals as entry-block allocas, `mem2reg`/SROA recovering SSA, no private SSA/CFG IR), shared `Values` and `OwnedAppends` analyses, inline runtime hot paths, typed conservative metadata and allocator guard modes, ELF object and ThinLTO bitcode emission at `OptLevel::{None, Less, Default, Aggressive}`. |
+| [`crates/emela-driver/src/backend/llvm.rs`](../crates/emela-driver/src/backend/llvm.rs) | `CoreNative`: the native target output stage wired into `Target::Native` and the CLI; writes `main.o` and `main.bc`, links through the selected Clang-compatible compiler with `-flto=thin` and falls back to the object link, and carries profiling symbols and flags. |
 | [`crates/emela-codegen-wasm/`](../crates/emela-codegen-wasm/) | The WASM backend: representation (records and tuples by value by default, array elements inline with the opt-in `aggregate_arrays` using the shared `ArrayElementForm`), dead code elimination, and the switch encoding (`br_table` or the chain of `if`s, chosen from the canonical keys). `WasmOptions::boxed()` restores the pre-E1-step-6 representation. |
 
 A pass's rustdoc states the contract; the module rustdoc states the pipeline and the fixed
