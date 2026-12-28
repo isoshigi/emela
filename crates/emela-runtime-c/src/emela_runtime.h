@@ -304,6 +304,7 @@ extern const em_desc em_desc_string;
 extern const em_desc em_desc_cons_val;
 extern const em_desc em_desc_cons_ref;
 extern const em_desc em_desc_box_val;
+extern const em_desc em_desc_box_ref;
 extern const em_desc em_desc_cell_val;
 extern const em_desc em_desc_cell_ref;
 
@@ -328,9 +329,28 @@ static inline void em_ev_set(em_ref ev, int64_t n, int64_t i, int32_t effect, em
 }
 em_ref em_ev_lookup(em_ref ev, int32_t effect);
 
-/* Boxes for `Any` and for host values. */
+/* Boxes for `Any` and for host values. `em_box` owns no reference in its slot; `em_box_ref` owns
+ * the reference in slot 0, as an `Any` box of a value held by value does. */
 em_ref em_box(em_word w);
+em_ref em_box_ref(em_word w);
 em_ref em_host_box(void *h);
+
+/* Boxes made by the C backend's `Agg -> Any` conversion for one by-value source variable. The
+ * LIR reference counting treats the conversion as a view of the by-value source and counts the
+ * source as owning the box's one reference; the C backend holds the source by value and has no
+ * drop for it, so each function keeps one `em_views` per source variable, passes its address to
+ * `em_box_view`, and releases its creation references with `em_views_release` when that variable
+ * is dropped or overwritten (and at the function's return for a borrowed source). Boxes with
+ * other owned references (a returned or stored value that the LIR duplicated) stay alive when
+ * their creation reference is released. An `em_views` belongs to one C call and is not shared. */
+typedef struct em_views {
+  em_ref *items;
+  size_t len;
+  size_t cap;
+} em_views;
+
+void em_views_release(em_views *v);
+em_ref em_box_view(em_views *v, em_word w);
 static inline void *em_host_get(em_ref o) { return o->slots[0].h; }
 
 /* The value in the box `o` of a value the emitter holds by value (a record or tuple in an

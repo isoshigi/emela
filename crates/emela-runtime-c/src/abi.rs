@@ -189,6 +189,26 @@ mod tests {
         assert!(array_element_descriptor(&word).is_none());
     }
 
+    /// An `Any` box of a value held by value holds the box of the value in slot 0 and owns it;
+    /// a box of a scalar holds no reference.
+    #[test]
+    fn the_any_box_descriptor_contract_matches_the_runtime() {
+        assert!(RUNTIME_H.contains("extern const em_desc em_desc_box_val;"));
+        assert!(RUNTIME_H.contains("extern const em_desc em_desc_box_ref;"));
+        assert!(RUNTIME_H.contains("em_ref em_box(em_word w);"));
+        assert!(RUNTIME_H.contains("em_ref em_box_ref(em_word w);"));
+        assert!(RUNTIME_H.contains("typedef struct em_views {"));
+        assert!(RUNTIME_H.contains("} em_views;"));
+        assert!(RUNTIME_H.contains("void em_views_release(em_views *v);"));
+        assert!(RUNTIME_H.contains("em_ref em_box_view(em_views *v, em_word w);"));
+        assert!(crate::RUNTIME_C.contains(
+            "const em_desc em_desc_box_val = {EM_KIND_FIELDS, 1, 0, -1, \"box\", NULL, em_refs_none};"
+        ));
+        assert!(crate::RUNTIME_C.contains(
+            "const em_desc em_desc_box_ref = {EM_KIND_FIELDS, 1, 0, -1, \"box\", NULL, em_refs_one};"
+        ));
+    }
+
     /// The LLVM allocator shims read the guard constants exported by the runtime; the header
     /// and the runtime source must agree on their definitions.
     #[test]

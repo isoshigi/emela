@@ -285,6 +285,11 @@ struct Cx<'a> {
     cell: Option<VarId>,
     /// The resume points met so far.
     resumes: Vec<ResumePoint>,
+    /// The by-value source variables of `Agg -> Any` conversions (`em_box_view`), each with an
+    /// `em_views` local; its creation references are released when the source ends or at return.
+    view_sources: FxHashSet<VarId>,
+    /// The same variables, sorted, for declarations and the fallback release at return.
+    view_locals: Vec<VarId>,
 }
 
 /// A resume point of a state machine: what the frame of `state` restores, and where the input
@@ -399,8 +404,29 @@ impl Cx<'_> {
         }
     }
 
+    /// Releases the creation references of the `Agg -> Any` boxes made from `v`, if `v` is a
+    /// by-value source variable.
+    fn release_var_views(&mut self, v: VarId) {
+        if self.view_sources.contains(&v) {
+            let local = view_local(v);
+            self.w
+                .stmt(&call("em_views_release", [format!("&{local}")]));
+        }
+    }
+
+    /// Releases every `Agg -> Any` creation reference this call still holds.
+    fn release_views(&mut self) {
+        let vars = self.view_locals.clone();
+        for v in vars {
+            let local = view_local(v);
+            self.w
+                .stmt(&call("em_views_release", [format!("&{local}")]));
+        }
+    }
+
     /// What `unwind` and `fail` return.
     fn dummy_return(&mut self) {
+        self.release_views();
         self.w.ret(self.dummy.as_deref());
     }
 }
@@ -463,6 +489,11 @@ fn var(v: VarId) -> String {
     format!("v{}", ix(v))
 }
 
+/// The local `em_views` of a by-value source variable of `Agg -> Any` conversions.
+fn view_local(v: VarId) -> String {
+    format!("em_vw{}", ix(v))
+}
+
 pub(crate) fn cty(r: Repr) -> &'static str {
     match r {
         Repr::I32 => "int32_t",
@@ -504,6 +535,25 @@ impl<'m> Emitter<'m> {
             Some(i) => CTy::Agg(i),
             None => CTy::Scalar(repr_of(self.core(), ty)),
         }
+    }
+
+    /// The by-value source variables of the `Agg -> Any` conversions in `f`.
+    fn view_sources(&self, f: &Function) -> FxHashSet<VarId> {
+        f.stmts
+            .iter()
+            .filter_map(|(_, stmt)| match stmt {
+                Stmt::Let {
+                    dst: Some(d),
+                    value: Value::Coerce(x),
+                    ..
+                } if self.values.index(f.vars[*x].ty).is_some()
+                    && self.values.index(f.vars[*d].ty).is_none() =>
+                {
+                    Some(*x)
+                }
+                _ => None,
+            })
+            .collect()
     }
 
     /// The C type of `ct`.
@@ -775,6 +825,9 @@ impl<'m> Emitter<'m> {
         };
         let ret = self.ct(f.ret);
         let machine = is_machine(f).then(|| self.fn_names[ix(id)].clone());
+        let view_sources = self.view_sources(f);
+        let mut view_locals: Vec<VarId> = view_sources.iter().copied().collect();
+        view_locals.sort_by_key(|v| ix(*v));
         let mut cx = Cx {
             fid: id,
             f,
@@ -786,6 +839,8 @@ impl<'m> Emitter<'m> {
             machine: machine.clone(),
             cell: None,
             resumes: Vec::new(),
+            view_sources,
+            view_locals: view_locals.clone(),
         };
         self.seq(&mut cx, body, None);
         let sig = match &machine {
@@ -808,6 +863,9 @@ impl<'m> Emitter<'m> {
         let write = |w: &mut Writer| {
             for (ct, v, init) in &locals {
                 w.decl(ct, v, Some(init));
+            }
+            for &v in &view_locals {
+                w.decl("em_views", &view_local(v), Some("{0}"));
             }
             if machine.is_some() {
                 resume_dispatch(w, f, &cx.resumes);
@@ -968,6 +1026,7 @@ impl<'m> Emitter<'m> {
                     return;
                 };
                 if let (Some(dst), Some(v)) = (y.dst, v) {
+                    cx.release_var_views(dst);
                     let v = self.operand(v);
                     cx.w.assign(&var(dst), &v);
                 }
@@ -978,6 +1037,7 @@ impl<'m> Emitter<'m> {
             Term::Return(v) => match v {
                 Some(v) => {
                     let v = self.operand(v);
+                    cx.release_views();
                     cx.w.ret(Some(&v));
                 }
                 None => cx.dummy_return(),
@@ -993,6 +1053,7 @@ impl<'m> Emitter<'m> {
                     return;
                 };
                 if let (Some(dst), Some(v)) = (target.dst, value) {
+                    cx.release_var_views(dst);
                     let v = self.operand(v);
                     cx.w.assign(&var(dst), &v);
                 }
@@ -1009,6 +1070,9 @@ impl<'m> Emitter<'m> {
                 for (i, &v) in vars.iter().enumerate() {
                     let ty = self.ty_cty(cx.f.vars[v].ty).to_owned();
                     cx.w.decl(&ty, &format!("t{i}"), Some(&values[i]));
+                }
+                for &v in &vars {
+                    cx.release_var_views(v);
                 }
                 for (i, &v) in vars.iter().enumerate() {
                     cx.w.assign(&var(v), &format!("t{i}"));
@@ -1068,6 +1132,9 @@ impl<'m> Emitter<'m> {
                 // Lowering runs the calls that may wait in place where a function does not suspend.
                 if !f.suspends && emela_lir::may_suspend(value) {
                     self.internal(format!("a call that may wait in {}", f.name));
+                }
+                if let Some(d) = dst {
+                    cx.release_var_views(*d);
                 }
                 cx.cell = f.reuse.get(&id).copied();
                 self.value(cx, *dst, value);
@@ -1157,6 +1224,9 @@ impl<'m> Emitter<'m> {
                 inits,
                 body,
             } => {
+                for &v in vars {
+                    cx.release_var_views(v);
+                }
                 for (&v, init) in vars.iter().zip(inits) {
                     let init = self.operand(init);
                     cx.w.assign(&var(v), &init);
@@ -1173,6 +1243,9 @@ impl<'m> Emitter<'m> {
                 cx.label(&head);
                 cx.w.append(text);
                 cx.label(&y.end);
+                for &v in vars {
+                    cx.release_var_views(v);
+                }
             }
             Stmt::Block { dst, label, body } => {
                 let y = Yield::new(*dst, stmt_label(id, "end"));
@@ -1185,6 +1258,7 @@ impl<'m> Emitter<'m> {
             Stmt::Protect { .. } => self.internal(format!("protect left in {}", f.name)),
             Stmt::Dup(v) => self.count(cx, "em_dup", *v),
             Stmt::Drop(v) => {
+                cx.release_var_views(*v);
                 if let Some(unpack) = f.unpacks.get(&id) {
                     self.unpack(cx, *v, unpack);
                     return;

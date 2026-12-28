@@ -111,6 +111,25 @@ int main(void) {
   }
   em_drop(list);
 
+  /* View boxes belong to the call's em_views list; two lists release independently and in any
+   * order. */
+  int64_t live_before = em_live;
+  em_views va = {0};
+  em_views vb = {0};
+  em_ref inner_a = em_box((em_word){.l = 1});
+  em_ref view_a = em_box_view(&va, (em_word){.p = inner_a});
+  em_ref inner_b = em_box((em_word){.l = 2});
+  em_ref view_b = em_box_view(&vb, (em_word){.p = inner_b});
+  check(view_a != NULL && view_b != NULL, "each box has a view");
+  check(va.len == 1 && vb.len == 1, "each list has its own view");
+  em_views_release(&vb);
+  check(view_a->slots[0].p == inner_a, "releasing one list leaves the other's box");
+  check(va.items != NULL && va.len == 1, "the other list is untouched");
+  em_views_release(&va);
+  check(va.items == NULL && va.len == 0 && va.cap == 0, "release resets the list");
+  check(vb.items == NULL && vb.len == 0 && vb.cap == 0, "release resets the other list");
+  check(em_live == live_before, "view box release frees the view and the inner box");
+
   if (failures != 0) return 1;
   /* The leak check runs here: 99 if any allocation is still live. */
   return em_exit(NULL);

@@ -29,8 +29,9 @@ use emela_core::Roots;
 /// `suspend fn`), and of the functions of `tests/programs/unsigned.c`.
 pub const HELPER: &str = r#"#include <stdio.h>
 #include <stdint.h>
-#include "emela.h"
+#include "emela_runtime.h"
 void emela_test_print(const char *s) { puts(s); }
+int64_t emela_test_live(void) { return em_live; }
 uint8_t emela_test_half8(uint8_t n) { return n >> 1; }
 uint32_t emela_test_half32(uint32_t n) { return n >> 1; }
 uint64_t emela_test_half64(uint64_t n) { return n >> 1; }

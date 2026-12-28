@@ -275,10 +275,15 @@ impl Emitter<'_> {
                 }
                 match (from, to) {
                     // A value held by value, boxed for `Any`: the box of the value inside the
-                    // box of `Any`.
+                    // box of `Any`, whose descriptor owns slot 0 so dropping the `Any` releases
+                    // it. The LIR reference counting treats this conversion as a view of the
+                    // by-value source, whose drop the C backend does not emit; `em_box_view`
+                    // records the box in the source variable's `em_views`, released when the
+                    // source ends or at the function's return.
                     (CTy::Agg(i), CTy::Scalar(Repr::Ref)) => {
                         let boxed = self.box_of(&var(*v), i);
-                        let e = call("em_box", [word_of(Repr::Ref, &boxed)]);
+                        let views = format!("&{}", view_local(*v));
+                        let e = call("em_box_view", [views, word_of(Repr::Ref, &boxed)]);
                         cx.w.assign(&var(d), &e);
                     }
                     (CTy::Scalar(Repr::Ref), CTy::Agg(i)) => {

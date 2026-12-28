@@ -828,6 +828,7 @@ fn excluded_llvm_operands(m: &Module, f: &Function, value: &Value, out: &mut FxH
             op:
                 Builtin::ArrayFill
                 | Builtin::ArraySet
+                | Builtin::ArrayStoreUnchecked
                 | Builtin::ArrayGetOr
                 | Builtin::ArrayLoadUnchecked
                 | Builtin::ArrayMapRange,
