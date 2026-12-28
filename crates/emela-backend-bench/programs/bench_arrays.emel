@@ -1,0 +1,20 @@
+## Array.from_list / map / map / sort / fold pipeline.
+import Std.Array.{Array}
+
+@external(c, "emela_test_print")
+pure fn print(s: String) -> ()
+
+@external(c, "emela_test_half32")
+pure fn half32(n: UInt) -> UInt
+
+fn step(x: Int) -> Int { x * 3 - 7 }
+
+fn main() {
+  n = Int64.to_int(UInt.to_int64(half32(12000)))
+  a = Array.from_list(List.range(0, n))
+  b = Array.map(a, step)
+  c = Array.map(b, |x| x % 97)
+  d = Array.sort(c)
+  s = Array.fold(d, 0, |acc, x| acc + x)
+  print("#{s} #{Array.size(d)}")
+}

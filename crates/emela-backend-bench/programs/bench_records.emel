@@ -1,0 +1,22 @@
+## Two-leaf by-value record (Pair) in a tight scalar loop.
+@external(c, "emela_test_print")
+pure fn print(s: String) -> ()
+
+@external(c, "emela_test_half32")
+pure fn half32(n: UInt) -> UInt
+
+type Pair(a: Float, b: Float)
+
+fn step(p: Pair, k: Float) -> Pair {
+  Pair(p.a * k + p.b * 0.01, p.a * 0.01 - p.b * k)
+}
+
+fn main() {
+  n = Int64.to_int(UInt.to_int64(half32(60000)))
+  loop go(i: 0, p: Pair(1.0, 0.5), acc: 0.0) {
+    if i >= n { print("#{acc} #{p.a}") } else {
+      q = step(p, 0.999)
+      go(i + 1, q, acc + q.a + q.b)
+    }
+  }
+}

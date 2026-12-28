@@ -1,0 +1,22 @@
+## Three-leaf by-value record (Vec3) in a tight scalar loop.
+@external(c, "emela_test_print")
+pure fn print(s: String) -> ()
+
+@external(c, "emela_test_half32")
+pure fn half32(n: UInt) -> UInt
+
+type Vec3(x: Float, y: Float, z: Float)
+
+fn step(p: Vec3, k: Float) -> Vec3 {
+  Vec3(p.x * k + p.y * 0.01, p.y * k - p.z * 0.02, p.z * k + p.x * 0.03)
+}
+
+fn main() {
+  n = Int64.to_int(UInt.to_int64(half32(120000)))
+  loop go(i: 0, p: Vec3(1.0, 0.5, -0.25), acc: 0.0) {
+    if i >= n { print("#{acc} #{p.x} #{p.y} #{p.z}") } else {
+      q = step(p, 0.999)
+      go(i + 1, q, acc + q.x + q.y + q.z)
+    }
+  }
+}

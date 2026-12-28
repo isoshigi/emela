@@ -17,6 +17,7 @@ use crate::nir::{
 use emela_lir::{
     DropKind, FnId as LirFnId, Function as LirFunction, LabelId, Module as LirModule, OnFail,
     Operand, Repr, SeqId, Stage, Stmt, StmtId, SwitchOn, Term, Unpack, VarId,
+    analysis::owned_append::OwnedAppends,
 };
 use rustc_hash::FxHashMap;
 
@@ -92,6 +93,7 @@ struct ResumePoint {
 
 /// The function being lowered.
 struct Cx<'a> {
+    lir_fid: LirFnId,
     f: &'a LirFunction,
     fb: FunctionBuilder,
     vars: Vec<LocalId>,
@@ -104,6 +106,8 @@ struct Cx<'a> {
     /// The basic block of each resume point (where `_sm` jumps when restoring a frame).
     resume_blocks: Vec<BlockId>,
     cell: Option<VarId>,
+    /// Set while lowering the `String.append` half of an [`OwnedAppends`] pair.
+    owned_append: bool,
 }
 
 impl Cx<'_> {
@@ -176,6 +180,8 @@ struct Lowerer<'m> {
     error_shows: FxHashMap<emela_core::EnumId, FuncId>,
     /// The Layer 6 by-value layouts shared by both native backends.
     values: Values<'m>,
+    /// Owned `String.append` + `Drop` pairs shared by the C and LLVM backends.
+    owned_appends: OwnedAppends,
 }
 
 pub(crate) fn ix<T>(id: la_arena::Idx<T>) -> usize {
@@ -214,6 +220,7 @@ pub fn lower(
         cleanup: None,
         error_shows: FxHashMap::default(),
         values,
+        owned_appends: OwnedAppends::analyze(lir),
     };
 
     // Declare all LIR functions first, so calls (including recursion) have stable indices.
@@ -574,6 +581,7 @@ impl<'m> Lowerer<'m> {
             })
             .collect();
         let mut cx = Cx {
+            lir_fid: self.find_lir_id(fid),
             f,
             fb,
             vars,
@@ -587,6 +595,7 @@ impl<'m> Lowerer<'m> {
             resumes: Vec::new(),
             resume_blocks: Vec::new(),
             cell: None,
+            owned_append: false,
         };
         self.seq(&mut cx, body, None);
         let resumes = std::mem::take(&mut cx.resumes);
@@ -618,8 +627,18 @@ impl<'m> Lowerer<'m> {
         let seq = &cx.f.seqs[id];
         let mut i = 0;
         while i < seq.stmts.len() {
-            self.stmt(cx, seq.stmts[i]);
-            i += 1;
+            let first = seq.stmts[i];
+            if let Some(drop) = self.owned_appends.paired_drop(cx.lir_fid, first)
+                && seq.stmts.get(i + 1) == Some(&drop)
+            {
+                cx.owned_append = true;
+                self.stmt(cx, first);
+                cx.owned_append = false;
+                i += 2;
+            } else {
+                self.stmt(cx, first);
+                i += 1;
+            }
         }
         self.term(cx, &seq.term, y);
     }

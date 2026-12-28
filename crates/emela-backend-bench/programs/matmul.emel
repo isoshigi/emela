@@ -1,0 +1,36 @@
+## Dense Float matrix multiply with Array.get/set in the innermost loop.
+import Std.Array.{Array}
+
+@external(c, "emela_test_print")
+pure fn print(s: String) -> ()
+
+@external(c, "emela_test_half32")
+pure fn half32(n: UInt) -> UInt
+
+fn at(a: Array[Float], i: Int) -> Float {
+  Array.get(a, i) match {
+    Some(x) -> x
+    None    -> panic("out of range")
+  }
+}
+
+fn product(a: Array[Float], b: Array[Float], n: Int) -> Array[Float] {
+  loop go(i: 0, k: 0, j: 0, c: Array.repeat(0.0, n * n)) {
+    if i == n { c }
+    else if k == n { go(i + 1, 0, 0, c) }
+    else if j == n { go(i, k + 1, 0, c) }
+    else {
+      p = i * n + j
+      go(i, k, j + 1, Array.set(c, p, at(c, p) + at(a, i * n + k) * at(b, k * n + j)))
+    }
+  }
+}
+
+fn main() {
+  n = Int64.to_int(UInt.to_int64(half32(180)))
+  a = Array.map(Array.from_list(List.range(0, n * n)), |i| Float.from_int(i % 17) + 0.5)
+  b = Array.map(Array.from_list(List.range(0, n * n)), |i| Float.from_int(i % 13) + 0.25)
+  c = product(a, b, n)
+  s = Array.fold(c, 0.0, |acc, x| acc + x)
+  print("#{n} #{s}")
+}

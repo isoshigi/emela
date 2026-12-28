@@ -1,0 +1,19 @@
+## Array.map / map / sort / fold pipeline over a large Array[Int].
+import Std.Array.{Array}
+
+@external(c, "emela_test_print")
+pure fn print(s: String) -> ()
+
+@external(c, "emela_test_half32")
+pure fn half32(n: UInt) -> UInt
+
+fn step(x: Int) -> Int { (x * 37 + 11) % 1009 - 500 }
+
+fn main() {
+  n = Int64.to_int(UInt.to_int64(half32(80000)))
+  a = Array.map(Array.from_list(List.range(0, n)), step)
+  b = Array.map(a, |x| x * x)
+  c = Array.sort(b)
+  s = Array.fold(c, 0, |acc, x| acc + x)
+  print("#{s} #{Array.size(c)}")
+}

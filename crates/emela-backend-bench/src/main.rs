@@ -592,15 +592,43 @@ fn extra_objects(
 /// Measures real Emela programs at C (`cc -O2`) vs all 4 LLVM optimisation levels.
 ///
 /// `cargo run -p emela-backend-bench --release -- real` (optionally `BENCH_PROGRAMS=a,b,c`).
+/// Names are resolved against `programs/` first and then the C backend's corpus; paths containing
+/// `/` are taken verbatim. Programs without a checked-in `.expected` must match the C baseline's
+/// output at every LLVM opt level.
 fn real_programs() {
+    const BENCH_STEMS: &[&str] = &[
+        "matmul",
+        "records3",
+        "string_append",
+        "array_pipeline",
+        "tree",
+        "bench_loops",
+        "bench_arrays",
+        "bench_records",
+    ];
+    const CORPUS_STEMS: &[&str] = &[
+        "array",
+        "array_compose",
+        "suspend_resume",
+        "core_numeric",
+        "unsigned",
+    ];
+    let default_names = BENCH_STEMS
+        .iter()
+        .chain(CORPUS_STEMS.iter())
+        .map(|s| (*s).to_owned())
+        .collect::<Vec<_>>()
+        .join(",");
     let names: Vec<String> = std::env::var("BENCH_PROGRAMS")
-        .unwrap_or_else(|_| "array,array_compose,suspend_resume,core_numeric,unsigned".to_owned())
+        .unwrap_or(default_names)
         .split(',')
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
         .collect();
-    let corpus = Path::new(env!("CARGO_MANIFEST_DIR")).join("../emela-codegen-c/tests/programs");
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let bench_dir = manifest.join("programs");
+    let corpus = manifest.join("../emela-codegen-c/tests/programs");
     let dir = tempfile::tempdir().unwrap();
     let archive = runtime_archive(dir.path());
 
@@ -612,7 +640,12 @@ fn real_programs() {
         let path = if name.contains('/') {
             PathBuf::from(name)
         } else {
-            corpus.join(format!("{name}.emel"))
+            let candidate = bench_dir.join(format!("{name}.emel"));
+            if candidate.exists() {
+                candidate
+            } else {
+                corpus.join(format!("{name}.emel"))
+            }
         };
         let stem = format!("p{idx}_{}", safe_stem(name));
         let src = std::fs::read_to_string(&path)

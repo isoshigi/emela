@@ -1,0 +1,27 @@
+## Nested Int arithmetic loops calling a small helper.
+@external(c, "emela_test_print")
+pure fn print(s: String) -> ()
+
+@external(c, "emela_test_half32")
+pure fn half32(n: UInt) -> UInt
+
+fn h(x: Int) -> Int {
+  y = x % 13 + 1
+  loop go(i: 0, acc: x) {
+    if i >= y { acc } else { go(i + 1, acc + x + i) }
+  }
+}
+
+fn hot(n: Int) -> Int {
+  loop go(i: 0, acc: 0) {
+    if i >= n { acc } else { go(i + 1, acc + h(i)) }
+  }
+}
+
+fn main() {
+  n = Int64.to_int(UInt.to_int64(half32(40000)))
+  loop go(r: 0, acc: 0) {
+    if r >= 10 { acc } else { go(r + 1, acc + hot(n)) }
+  }
+  print("#{hot(n)}")
+}

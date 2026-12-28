@@ -76,6 +76,7 @@ pub(crate) fn emit(
         nullary: FxHashMap::default(),
         closures: FxHashMap::default(),
         inline: inline_functions(m),
+        owned_appends: emela_lir::analysis::owned_append::OwnedAppends::analyze(m),
         statics: Writer::new(),
         types: Writer::new(),
         host_protos: Writer::new(),
@@ -215,6 +216,8 @@ struct Emitter<'m> {
     closures: FxHashMap<FnId, usize>,
     /// The functions to mark `inline` ([`inline_functions`]).
     inline: FxHashSet<FnId>,
+    /// The `String.append` statements that consume their first argument ([`OwnedAppends`]).
+    owned_appends: emela_lir::analysis::owned_append::OwnedAppends,
     /// Descriptors, literals and other static data, in order of first use.
     statics: Writer,
     /// The declarations of the struct types, before every use.
@@ -262,6 +265,7 @@ impl Yield {
 
 /// The function being emitted.
 struct Cx<'a> {
+    fid: FnId,
     f: &'a Function,
     /// What `unwind` and `fail` return in this function.
     dummy: Option<String>,
@@ -742,6 +746,7 @@ impl<'m> Emitter<'m> {
         let ret = self.ct(f.ret);
         let machine = is_machine(f).then(|| self.fn_names[ix(id)].clone());
         let mut cx = Cx {
+            fid: id,
             f,
             dummy: dummy(ret, &self.values),
             w: Writer::indented(1),
@@ -915,9 +920,7 @@ impl<'m> Emitter<'m> {
         let seq = &f.seqs[id];
         let mut i = 0;
         while i < seq.stmts.len() {
-            if let Some(next) = seq.stmts.get(i + 1)
-                && self.owned_append(cx, seq.stmts[i], *next)
-            {
+            if self.owned_append(cx, seq.stmts[i]) {
                 i += 2;
                 continue;
             }
@@ -998,36 +1001,26 @@ impl<'m> Emitter<'m> {
         std::mem::replace(&mut cx.w, saved)
     }
 
-    /// `dst = String.append(a, b)` directly followed by the drop of `a`: the append consumes `a`
-    /// instead, so a uniquely owned `a` grows in place (`em_string_append_owned`) and a loop that
-    /// appends to an accumulator is linear instead of quadratic. The pair is emitted as one call;
-    /// the drop of `a` happens inside it, at the same point, and nothing between the two
-    /// statements observes `a`. Returns false, emitting nothing, for any other pair.
-    fn owned_append(&mut self, cx: &mut Cx<'_>, first: StmtId, second: StmtId) -> bool {
-        let f = cx.f;
+    /// Emits an owned `String.append(a, b)` pair found by the shared
+    /// [`emela_lir::analysis::owned_append::OwnedAppends`] analysis:
+    /// the append consumes `a` instead, so a uniquely owned `a` grows in place
+    /// (`em_string_append_owned`) and a loop that appends to an accumulator is linear instead of
+    /// quadratic. The drop of `a` happens inside the call, at the same point.
+    fn owned_append(&mut self, cx: &mut Cx<'_>, first: StmtId) -> bool {
+        if self.owned_appends.paired_drop(cx.fid, first).is_none() {
+            return false;
+        }
         let Stmt::Let {
             dst: Some(dst),
-            value:
-                Value::Builtin {
-                    op: Builtin::StringAppend,
-                    args,
-                },
-            on_defect: None,
-            on_suspend: None,
-        } = &f.stmts[first]
+            value: Value::Builtin { args, .. },
+            ..
+        } = &cx.f.stmts[first]
         else {
             return false;
         };
         let [Operand::Var(a), b] = args.as_slice() else {
             return false;
         };
-        if !matches!(f.stmts[second], Stmt::Drop(d) if d == *a)
-            || matches!(b, Operand::Var(v) if v == a)
-            || *dst == *a
-            || f.reuse.contains_key(&first)
-        {
-            return false;
-        }
         let b = self.operand(b);
         cx.w.assign(&var(*dst), &call("em_string_append_owned", [var(*a), b]));
         true

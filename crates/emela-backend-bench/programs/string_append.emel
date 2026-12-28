@@ -1,0 +1,14 @@
+## Loop appending one byte to an accumulator String (owned-append fast path).
+@external(c, "emela_test_print")
+pure fn print(s: String) -> ()
+
+@external(c, "emela_test_half32")
+pure fn half32(n: UInt) -> UInt
+
+fn main() {
+  n = Int64.to_int(UInt.to_int64(half32(40000)))
+  loop go(i: 0, s: "") {
+    if i >= n { print("#{String.byte_size(s)}") }
+    else { go(i + 1, String.append(s, "x")) }
+  }
+}

@@ -1,0 +1,34 @@
+## Immutable BST insert and sum, exercising Perceus reference reuse.
+@external(c, "emela_test_print")
+pure fn print(s: String) -> ()
+
+@external(c, "emela_test_half32")
+pure fn half32(n: UInt) -> UInt
+
+enum Tree {
+  Leaf
+  Node(Tree, Int, Tree)
+}
+
+fn insert(t: Tree, v: Int) -> Tree {
+  t match {
+    Leaf -> Node(Leaf, v, Leaf)
+    Node(l, x, r) where v < x -> Node(insert(l, v), x, r)
+    Node(l, x, r) -> Node(l, x, insert(r, v))
+  }
+}
+
+fn sum(t: Tree, acc: Int) -> Int {
+  t match {
+    Leaf -> acc
+    Node(l, x, r) -> sum(r, sum(l, acc + x))
+  }
+}
+
+fn main() {
+  n = Int64.to_int(UInt.to_int64(half32(6000)))
+  loop go(i: 0, t: Leaf) {
+    if i >= n { print("#{sum(t, 0)}") }
+    else { go(i + 1, insert(t, (i * 37 + 11) % (n * 3))) }
+  }
+}

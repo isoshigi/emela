@@ -38,7 +38,15 @@ impl<'m> Lowerer<'m> {
         let out: LocalId = match op {
             Builtin::StringLength => named(self, cx, "em_string_length"),
             Builtin::StringByteSize | Builtin::BytesSize => named(self, cx, "em_string_byte_size"),
-            Builtin::StringAppend => named(self, cx, "em_string_append"),
+            Builtin::StringAppend => {
+                let name = if cx.owned_append {
+                    cx.owned_append = false;
+                    "em_string_append_owned"
+                } else {
+                    "em_string_append"
+                };
+                named(self, cx, name)
+            }
             Builtin::StringContains => named(self, cx, "em_string_contains"),
             Builtin::StringStartsWith => named(self, cx, "em_string_starts_with"),
             Builtin::StringEndsWith => named(self, cx, "em_string_ends_with"),
