@@ -1,21 +1,22 @@
 //! Entry points, exports, external functions, scheduler adapters and state-machine wrappers.
 
-use crate::nir::{
-    Callee, Const, DataBuilder, FuncId, FunctionBuilder, Linkage, Op, Sig, Symbol, Ty, Value,
-};
 use emela_core::{HostModule, Scheduler, Type, TypeId};
 use emela_lir::{Function as LirFunction, Repr};
+use emela_runtime_c::abi::EM_HOST_UNIT;
+use inkwell::module::Linkage as LlvmLinkage;
+use inkwell::values::{FunctionValue, GlobalValue};
+
+use crate::abi::{self, Bits, CHostTy, RuntimeFn as Rt, RuntimeGlobal as Rg};
+use crate::types::{Const, Linkage, Scalar, Sig, Ty};
 
 use super::*;
-use crate::nir::abi::{self, Bits, CHostTy, RuntimeFn as Rt, RuntimeGlobal as Rg};
-use emela_runtime_c::abi::EM_HOST_UNIT;
 
-impl<'m> Lowerer<'m> {
+impl<'ctx, 'm, 'v> Lowerer<'ctx, 'm, 'v> {
     /// The `_sm` entry: when `em_fr != NULL`, restore the saved variables of the frame's state
     /// and jump to that state's resume block; otherwise fall through to the body entry.
     pub(super) fn resume_dispatch(
         &mut self,
-        cx: &mut Cx<'_>,
+        cx: &mut Cx<'_, 'ctx, 'v, 'm>,
         resumes: &[ResumePoint],
         blocks: &[BlockId],
         body_entry: BlockId,
@@ -23,19 +24,15 @@ impl<'m> Lowerer<'m> {
         let fb = &mut cx.fb;
         let fr = Value::Local(fb.param(0));
         let null = fb.null();
-        let has_fr = fb.cmp(
-            crate::nir::CmpOp::Ne,
-            crate::nir::Scalar::Ptr,
-            fr,
-            Value::Local(null),
-        );
+        let has_fr = fb.cmp(crate::types::CmpOp::Ne, Scalar::Ptr, fr, Value::Local(null));
         let dispatch_b = fb.block();
         fb.br_if(Value::Local(has_fr), dispatch_b, body_entry);
         fb.at(dispatch_b);
-        let state = fb.load(
-            crate::nir::Scalar::I32,
+        let state = fb.load_with(
+            Scalar::I32,
             fr,
-            crate::nir::layout::slot_offset(1),
+            crate::layout::slot_offset(1),
+            LoadMeta::tagged(TbaaTag::HeapSlot),
         );
         let mut cases = Vec::new();
         let mut restore_blocks = Vec::new();
@@ -46,17 +43,12 @@ impl<'m> Lowerer<'m> {
             let _ = target;
         }
         let default_b = fb.block();
-        fb.switch(
-            Value::Local(state),
-            crate::nir::Scalar::I32,
-            cases,
-            default_b,
-        );
+        fb.switch(Value::Local(state), Scalar::I32, cases, default_b);
         fb.at(default_b);
-        let e = self.ext(Rt::Unreachable);
+        let e = self.runtime_fn(Rt::Unreachable);
         fb.call(
             Vec::new(),
-            Callee::Extern(e),
+            Callee::Direct(e),
             Sig::new([], Ty::Void),
             Vec::new(),
         );
@@ -64,19 +56,18 @@ impl<'m> Lowerer<'m> {
         for ((r, &b), &target) in resumes.iter().zip(&restore_blocks).zip(blocks) {
             fb.at(b);
             for (i, &(v, repr, agg)) in r.saved.iter().enumerate() {
-                let loaded =
-                    self.load_fb(fb, repr, fr, crate::nir::layout::slot_offset(3 + i as i64));
+                let loaded = self.load_fb(fb, repr, fr, crate::layout::slot_offset(3 + i as i64));
                 let restored = if let Some(id) = agg {
                     self.unbox_agg_fb(fb, id, Value::Local(loaded))
                 } else {
                     loaded
                 };
-                fb.op(vec![v], Op::Copy(Value::Local(restored)));
+                fb.assign(v, Value::Local(restored));
             }
-            let e = self.ext(Rt::FrameFree);
+            let e = self.runtime_fn(Rt::FrameFree);
             fb.call(
                 Vec::new(),
-                Callee::Extern(e),
+                Callee::Direct(e),
                 Sig::new([Ty::Ptr], Ty::Void),
                 vec![fr],
             );
@@ -87,7 +78,7 @@ impl<'m> Lowerer<'m> {
                 } else {
                     val
                 };
-                fb.op(vec![dst], Op::Copy(Value::Local(val)));
+                fb.assign(dst, Value::Local(val));
             }
             fb.br(target);
         }
@@ -99,32 +90,37 @@ impl<'m> Lowerer<'m> {
         let f = &self.lir().functions[lid];
         let sig = self.lir_sig(f);
         let sm = self.machines[&lid];
-        let mut fb = FunctionBuilder::new(
-            self.statics.module().functions[fid.index()].name.clone(),
-            Linkage::Internal,
-            sig.clone(),
-        );
+        let sm_sig = {
+            let mut params = vec![Ty::Ptr, Ty::I64];
+            params.extend(sig.params.iter().copied());
+            Sig::new(params, sig.ret)
+        };
+        let mut fb = FnBuilder::new(self.context, self.values, fid, sig.clone());
         let mut args = vec![Value::Null, Value::Const(Const::I64(0))];
         for i in 0..sig.params.len() {
             args.push(Value::Local(fb.param(i)));
         }
-        let sm_sig = self.statics.module().functions[sm.index()].sig.clone();
         let rets = sm_sig.ret_count();
         let d: Vec<_> = (0..rets).map(|_| fb.local(sm_sig.ret)).collect();
         fb.call(d.clone(), Callee::Direct(sm), sm_sig, args);
         fb.ret(d.into_iter().map(Value::Local).collect());
-        self.define(fid, fb);
+        fb.finish();
     }
 
-    pub(super) fn resume_wrapper(&mut self, lid: LirFnId, resumes: &[ResumePoint]) {
+    pub(super) fn resume_wrapper(&mut self, lid: LirFnId) {
         let resume_id = self.resumes[&lid];
         let sm = self.machines[&lid];
-        let sm_sig = self.statics.module().functions[sm.index()].sig.clone();
-        let mut fb = FunctionBuilder::new(
-            self.statics.module().functions[resume_id.index()]
-                .name
-                .clone(),
-            Linkage::Internal,
+        let f = &self.lir().functions[lid];
+        let base_sig = self.lir_sig(f);
+        let sm_sig = {
+            let mut params = vec![Ty::Ptr, Ty::I64];
+            params.extend(base_sig.params.iter().copied());
+            Sig::new(params, base_sig.ret)
+        };
+        let mut fb = FnBuilder::new(
+            self.context,
+            self.values,
+            resume_id,
             Sig::new([Ty::Ptr, Ty::I64], Ty::I64),
         );
         let mut args = vec![Value::Local(fb.param(0)), Value::Local(fb.param(1))];
@@ -133,7 +129,7 @@ impl<'m> Lowerer<'m> {
                 Ty::I32 => fb.i32(0),
                 Ty::I64 => fb.i64(0),
                 Ty::F64 => fb.f64(0),
-                Ty::Agg(id) => fb.ins(Ty::Agg(*id), Op::AggZero(*id)),
+                Ty::Agg(id) => fb.agg_zero(*id),
                 _ => fb.null(),
             };
             args.push(Value::Local(z));
@@ -143,98 +139,102 @@ impl<'m> Lowerer<'m> {
         fb.call(d.clone(), Callee::Direct(sm), sm_sig.clone(), args);
         let result = match sm_sig.ret {
             Ty::Void => fb.i64(0),
-            Ty::F64 => fb.bitcast(crate::nir::Scalar::I64, d[0]),
-            Ty::I32 => fb.convert(crate::nir::Scalar::I64, Value::Local(d[0])),
-            Ty::Ptr => fb.bitcast(crate::nir::Scalar::I64, Value::Local(d[0])),
-            _ => d[0],
+            Ty::F64 => fb.bitcast(Scalar::I64, d[0]),
+            Ty::I32 => fb.convert(Scalar::I64, Value::Local(d[0])),
+            Ty::Ptr => fb.bitcast(Scalar::I64, Value::Local(d[0])),
+            Ty::I64 => d[0],
+            // The result of a suspending function is excluded from by-value flattening and the
+            // resume channel carries one word; these cases cannot occur.
+            Ty::Agg(_) | Ty::Pair => fb.i64(0),
         };
         fb.ret(vec![Value::Local(result)]);
-        self.define(resume_id, fb);
-        let _ = resumes;
+        fb.finish();
     }
 
     /// The function a `const`'s callers call: evaluates the body once and remembers its word value
     /// or defect in the `em_const` cell (spec 5.6).
-    pub(super) fn const_wrapper(&mut self, id: FuncId, f: &LirFunction) {
+    pub(super) fn const_wrapper(&mut self, id: FunctionValue<'ctx>, f: &LirFunction, lid: LirFnId) {
         let ret = emela_lir::repr_of(self.core(), f.ret);
-        let cell = self.const_cell(id, &f.name);
-        let init = self.inits[&self.find_lir_id(id)];
+        let cell = self.const_cell(id, &f.name, lid);
+        let init = self.inits[&lid];
         let sig = self.lir_sig(f);
-        let name = self.statics.module().functions[id.index()].name.clone();
-        let mut fb = FunctionBuilder::new(name, Linkage::Internal, sig.clone());
+        let mut fb = FnBuilder::new(self.context, self.values, id, sig.clone());
         let cell_p = fb.data(cell);
-        let enter = self.ext(Rt::ConstEnterPair);
-        let enter_sig = self.statics.module().externs[enter.index()].sig.clone();
+        let enter = self.runtime_fn(Rt::ConstEnterPair);
+        let enter_sig = Rt::ConstEnterPair.sig();
         let entered = [fb.local(Ty::I64), fb.local(Ty::I64)];
         fb.call(
             entered.to_vec(),
-            Callee::Extern(enter),
+            Callee::Direct(enter),
             enter_sig,
             vec![Value::Local(cell_p)],
         );
         let end_b = fb.block();
         let eval_b = fb.block();
         let out_word = fb.local(Ty::I64);
-        fb.op(vec![out_word], Op::Copy(Value::Local(entered[0])));
+        fb.assign(out_word, Value::Local(entered[0]));
         let zero = fb.i64(0);
         let must_eval = fb.cmp(
-            crate::nir::CmpOp::Ne,
-            crate::nir::Scalar::I64,
+            crate::types::CmpOp::Ne,
+            Scalar::I64,
             Value::Local(entered[1]),
             Value::Local(zero),
         );
         fb.br_if(Value::Local(must_eval), eval_b, end_b);
         fb.at(eval_b);
-        let init_sig = self.statics.module().functions[init.index()].sig.clone();
+        let init_sig = sig.clone();
         let rets = init_sig.ret_count();
         let d: Vec<_> = (0..rets).map(|_| fb.local(init_sig.ret)).collect();
         fb.call(d.clone(), Callee::Direct(init), init_sig, Vec::new());
         let w = word_from_ret(&mut fb, ret, &d);
-        let leave = self.ext(Rt::ConstLeave);
-        let leave_sig = self.statics.module().externs[leave.index()].sig.clone();
+        let leave = self.runtime_fn(Rt::ConstLeave);
+        let leave_sig = Rt::ConstLeave.sig();
         fb.call(
             Vec::new(),
-            Callee::Extern(leave),
+            Callee::Direct(leave),
             leave_sig,
             vec![Value::Local(cell_p), Value::Local(w)],
         );
-        fb.op(vec![out_word], Op::Copy(Value::Local(w)));
+        fb.assign(out_word, Value::Local(w));
         fb.br(end_b);
         fb.at(end_b);
         let out_val = out_word;
         match ret {
             Repr::Void => fb.ret(Vec::new()),
             Repr::F64 => {
-                let v = fb.bitcast(crate::nir::Scalar::F64, Value::Local(out_val));
+                let v = fb.bitcast(Scalar::F64, Value::Local(out_val));
                 fb.ret(vec![Value::Local(v)]);
             }
             Repr::I32 | Repr::I64 => {
                 let v = fb.convert(
                     if ret == Repr::I32 {
-                        crate::nir::Scalar::I32
+                        Scalar::I32
                     } else {
-                        crate::nir::Scalar::I64
+                        Scalar::I64
                     },
                     Value::Local(out_val),
                 );
                 fb.ret(vec![Value::Local(v)]);
             }
             Repr::Ref => {
-                let v = fb.bitcast(crate::nir::Scalar::Ptr, Value::Local(out_val));
+                let v = fb.bitcast(Scalar::Ptr, Value::Local(out_val));
                 fb.ret(vec![Value::Local(v)]);
             }
         }
-        self.define(id, fb);
+        fb.finish();
     }
 
-    fn const_cell(&mut self, id: FuncId, name: &str) -> DataId {
+    fn const_cell(
+        &mut self,
+        id: FunctionValue<'ctx>,
+        name: &str,
+        lid: LirFnId,
+    ) -> GlobalValue<'ctx> {
         if let Some(&d) = self.const_cells.get(&id) {
             return d;
         }
-        let index = ix(self.find_lir_id(id));
-        let is_ref =
-            emela_lir::repr_of(self.core(), self.lir().functions[self.find_lir_id(id)].ret)
-                == Repr::Ref;
+        let index = ix(lid);
+        let is_ref = emela_lir::repr_of(self.core(), self.lir().functions[lid].ret) == Repr::Ref;
         let d = self.statics.const_cell(index, name, is_ref);
         self.const_cells.insert(id, d);
         d
@@ -242,29 +242,30 @@ impl<'m> Lowerer<'m> {
 
     /// An external function: converts arguments to the host C ABI, calls the host function and
     /// converts the result back (spec 12.4, 12.6).
-    pub(super) fn external(&mut self, id: FuncId, f: &LirFunction, ext: &emela_core::External) {
+    pub(super) fn external(
+        &mut self,
+        id: FunctionValue<'ctx>,
+        f: &LirFunction,
+        ext: &emela_core::External,
+    ) {
         let sig = self.lir_sig(f);
-        let mut fb = FunctionBuilder::new(
-            self.statics.module().functions[id.index()].name.clone(),
-            Linkage::Internal,
-            sig.clone(),
-        );
+        let mut fb = FnBuilder::new(self.context, self.values, id, sig.clone());
         let Some(binding) = ext.binding("c") else {
             let msg = format!(
                 "external function `{}` is not available on this target",
-                crate::nir::names::display_name(&f.name)
+                crate::names::display_name(&f.name)
             );
             let s = self.statics.cstr(msg.as_bytes());
             let p = fb.data(s);
-            let e = self.ext(Rt::RaiseCstr);
+            let e = self.runtime_fn(Rt::RaiseCstr);
             fb.call(
                 Vec::new(),
-                Callee::Extern(e),
+                Callee::Direct(e),
                 Sig::new([Ty::Ptr], Ty::Void),
                 vec![Value::Local(p)],
             );
             self.ret_dummy(&mut fb, emela_lir::repr_of(self.core(), f.ret));
-            self.define(id, fb);
+            fb.finish();
             return;
         };
         let host = match &binding.host {
@@ -286,7 +287,7 @@ impl<'m> Lowerer<'m> {
                 name.clone()
             }
         };
-        if !crate::nir::names::is_c_identifier(&host) {
+        if !crate::names::is_c_identifier(&host) {
             self.errors.push(LowerError::new(
                 LowerErrorKind::Unsupported,
                 format!(
@@ -328,7 +329,7 @@ impl<'m> Lowerer<'m> {
         };
         let Some(ret_ty) = ret_ty.filter(|_| ok) else {
             self.ret_dummy(&mut fb, emela_lir::repr_of(self.core(), f.ret));
-            self.define(id, fb);
+            fb.finish();
             return;
         };
         let mut hs = Vec::new();
@@ -339,10 +340,7 @@ impl<'m> Lowerer<'m> {
             hs.push(Ty::Ptr);
         }
         let host_sig = Sig::new(hs, if f.suspends { Ty::Void } else { ret_ty.ret });
-        let he = self
-            .statics
-            .module()
-            .declare_extern(&host, host_sig.clone());
+        let he = self.declare_host_fn(&host, &host_sig);
         // A String argument containing U+0000 sets a pending defect and `em_cstr` returns
         // NULL. That abnormal path returns a dummy value directly without calling the host or
         // converting an uninitialised result; only the normal path continues to the call.
@@ -356,13 +354,13 @@ impl<'m> Lowerer<'m> {
                     let c = self.ext_word_fb(&mut fb, Rt::Cstr, vec![v]);
                     let null = fb.null();
                     let is_null = fb.cmp(
-                        crate::nir::CmpOp::Eq,
-                        crate::nir::Scalar::Ptr,
+                        crate::types::CmpOp::Eq,
+                        Scalar::Ptr,
                         Value::Local(c),
                         Value::Local(null),
                     );
                     let cont = fb.block();
-                    fb.br_if(Value::Local(is_null), err_b.unwrap(), cont);
+                    fb.br_if_weighted(Value::Local(is_null), err_b.unwrap(), cont, COLD_THEN);
                     fb.at(cont);
                     args.push(Value::Local(c));
                 }
@@ -374,12 +372,7 @@ impl<'m> Lowerer<'m> {
                 }
                 Bits::Bool => {
                     let zero = fb.i32(0);
-                    let b = fb.cmp(
-                        crate::nir::CmpOp::Ne,
-                        crate::nir::Scalar::I32,
-                        v,
-                        Value::Local(zero),
-                    );
+                    let b = fb.cmp(crate::types::CmpOp::Ne, Scalar::I32, v, Value::Local(zero));
                     args.push(Value::Local(b));
                 }
                 Bits::Handle => {
@@ -391,7 +384,7 @@ impl<'m> Lowerer<'m> {
                         && ty == Ty::I32
                         && f.vars[*p].repr == Repr::Ref
                     {
-                        let b = fb.bitcast(crate::nir::Scalar::I32, v);
+                        let b = fb.bitcast(Scalar::I32, v);
                         args.push(Value::Local(b));
                     } else if !t.params.is_empty() {
                         args.push(v);
@@ -401,7 +394,7 @@ impl<'m> Lowerer<'m> {
         }
         let name_lit = self
             .statics
-            .cstr(crate::nir::names::display_name(&f.name).as_bytes());
+            .cstr(crate::names::display_name(&f.name).as_bytes());
         let name_p = Value::Local(fb.data(name_lit));
         if f.suspends {
             let kind = fb.i32(ret_ty.task_kind);
@@ -420,18 +413,18 @@ impl<'m> Lowerer<'m> {
                 );
             }
             args.push(Value::Local(task));
-            fb.call(Vec::new(), Callee::Extern(he), host_sig, args);
+            fb.call(Vec::new(), Callee::Direct(he), host_sig, args);
             let w = self.ext_word_fb(&mut fb, Rt::TaskEnd, vec![Value::Local(task)]);
             self.ret_word(&mut fb, ret, Value::Local(w));
             if let Some(eb) = err_b {
                 fb.at(eb);
                 self.ret_dummy(&mut fb, ret);
             }
-            self.define(id, fb);
+            fb.finish();
             return;
         }
         let d = super::ret_locals(&mut fb, host_sig.ret);
-        fb.call(d.clone(), Callee::Extern(he), host_sig, args);
+        fb.call(d.clone(), Callee::Direct(he), host_sig, args);
         match ret_ty.bits {
             Bits::String => {
                 let r = self.ext_word_fb(
@@ -452,9 +445,9 @@ impl<'m> Lowerer<'m> {
             Bits::Bool => {
                 let zero = fb.i32(0);
                 let b = fb.cmp(
-                    crate::nir::CmpOp::Ne,
-                    crate::nir::Scalar::I32,
-                    d[0],
+                    crate::types::CmpOp::Ne,
+                    Scalar::I32,
+                    Value::Local(d[0]),
                     Value::Local(zero),
                 );
                 fb.ret(vec![Value::Local(b)]);
@@ -472,10 +465,10 @@ impl<'m> Lowerer<'m> {
             fb.at(eb);
             self.ret_dummy(&mut fb, ret);
         }
-        self.define(id, fb);
+        fb.finish();
     }
 
-    fn ret_dummy(&mut self, fb: &mut FunctionBuilder, repr: Repr) {
+    fn ret_dummy(&mut self, fb: &mut FnBuilder<'ctx, 'v, 'm>, repr: Repr) {
         match repr {
             Repr::Void => fb.ret(Vec::new()),
             Repr::I32 => {
@@ -497,7 +490,7 @@ impl<'m> Lowerer<'m> {
         }
     }
 
-    fn ret_word(&mut self, fb: &mut FunctionBuilder, repr: Repr, w: Value) {
+    fn ret_word(&mut self, fb: &mut FnBuilder<'ctx, 'v, 'm>, repr: Repr, w: Value<'ctx>) {
         if repr == Repr::Void {
             fb.ret(Vec::new());
             return;
@@ -533,7 +526,7 @@ impl<'m> Lowerer<'m> {
         let functions = self.scheduler;
         if functions.is_empty() {
             let d = self.statics.global_word("em_sched", None);
-            self.statics.module().data[d.index()].linkage = Linkage::External;
+            d.set_linkage(LlvmLinkage::External);
             return;
         }
         let mut adapters = Vec::new();
@@ -552,11 +545,9 @@ impl<'m> Lowerer<'m> {
                 }
             }
             let ret = self.nir_ty(f.ret);
-            let mut fb = FunctionBuilder::new(
-                format!("em_sched_{name}"),
-                Linkage::Internal,
-                Sig::new(params, ret),
-            );
+            let ad_sig = Sig::new(params, ret);
+            let adapter = self.declare(&format!("em_sched_{name}"), Linkage::Internal, &ad_sig);
+            let mut fb = FnBuilder::new(self.context, self.values, adapter, ad_sig);
             let mut call_args = Vec::new();
             let mut pi = 0;
             for k in kinds {
@@ -581,42 +572,37 @@ impl<'m> Lowerer<'m> {
             let d: Vec<_> = (0..rets).map(|_| fb.local(sig.ret)).collect();
             fb.call(d.clone(), Callee::Direct(fid), sig, call_args);
             fb.ret(d.into_iter().map(Value::Local).collect());
-            adapters.push(self.statics.module().add_function(fb.finish()));
+            fb.finish();
+            adapters.push(adapter);
         }
-        let mut table = DataBuilder::new("em_sched_functions", Linkage::Internal, 8);
-        table.set_constant();
-        for &a in &adapters {
-            table.reloc8(Symbol::Func(a), 0);
-        }
-        let table_d = self.statics.module().add_data(table.finish());
-        let d = self
-            .statics
-            .global_word("em_sched", Some(Symbol::Data(table_d)));
-        self.statics.module().data[d.index()].linkage = Linkage::External;
+        let table_d = self.statics.function_table("em_sched_functions", &adapters);
+        let d = self.statics.global_word("em_sched", Some(table_d));
+        d.set_linkage(LlvmLinkage::External);
     }
 
     /// `em_cleanup`: releases every constant cell.
     pub(super) fn cleanup(&mut self) {
-        let cells: Vec<DataId> = self.const_cells.values().copied().collect();
-        let mut fb = FunctionBuilder::new("em_cleanup", Linkage::Internal, Sig::new([], Ty::Void));
-        let e = self.ext(Rt::ConstRelease);
-        let sig = self.statics.module().externs[e.index()].sig.clone();
+        let cells: Vec<GlobalValue<'ctx>> = self.const_cells.values().copied().collect();
+        let func = self.declare("em_cleanup", Linkage::Internal, &Sig::new([], Ty::Void));
+        let mut fb = FnBuilder::new(self.context, self.values, func, Sig::new([], Ty::Void));
+        let e = self.runtime_fn(Rt::ConstRelease);
+        let sig = Rt::ConstRelease.sig();
         for cell in cells {
             let p = fb.data(cell);
             fb.call(
                 Vec::new(),
-                Callee::Extern(e),
+                Callee::Direct(e),
                 sig.clone(),
                 vec![Value::Local(p)],
             );
         }
         fb.ret(Vec::new());
-        let id = self.statics.module().add_function(fb.finish());
-        self.cleanup = Some(id);
+        fb.finish();
+        self.cleanup = Some(func);
     }
 
     /// The function that returns an entry's result as an `em_word` (`i64` bits).
-    pub(super) fn entry_thunk(&mut self, lid: LirFnId) -> FuncId {
+    pub(super) fn entry_thunk(&mut self, lid: LirFnId) -> FunctionValue<'ctx> {
         if let Some(&id) = self.thunks.get(&lid) {
             return id;
         }
@@ -627,19 +613,21 @@ impl<'m> Lowerer<'m> {
         let fid = self.funcs[ix(lid)];
         let sig = self.lir_sig(f);
         let ret = emela_lir::repr_of(self.core(), f.ret);
-        let name = format!(
-            "{}_entry",
-            self.statics.module().functions[fid.index()].name
-        );
-        let mut fb = FunctionBuilder::new(name, Linkage::Internal, Sig::new([], Ty::I64));
+        let fname = self.fn_names[ix(lid)].clone();
+        let c_name = format!("{fname}_entry");
+        let name = self.label(lid, &c_name, "entry", true);
+        let thunk_sig = Sig::new([], Ty::I64);
+        let thunk = self.declare(&name, Linkage::Internal, &thunk_sig);
+        self.keep_symbol(f, thunk);
+        let mut fb = FnBuilder::new(self.context, self.values, thunk, thunk_sig);
         let rets = sig.ret_count();
         let d: Vec<_> = (0..rets).map(|_| fb.local(sig.ret)).collect();
         fb.call(d.clone(), Callee::Direct(fid), sig, Vec::new());
         let w = word_from_ret(&mut fb, ret, &d);
         fb.ret(vec![Value::Local(w)]);
-        let id = self.statics.module().add_function(fb.finish());
-        self.thunks.insert(lid, id);
-        id
+        fb.finish();
+        self.thunks.insert(lid, thunk);
+        thunk
     }
 
     /// `[target.native.export]` functions with external linkage.
@@ -648,8 +636,8 @@ impl<'m> Lowerer<'m> {
         for &(lid, ref names) in exports {
             let f = &self.lir().functions[lid];
             let fid = self.funcs[ix(lid)];
-            let fname = self.statics.module().functions[fid.index()].name.clone();
-            let shown = crate::nir::names::display_name(&f.name).to_owned();
+            let fname = self.fn_names[ix(lid)].clone();
+            let shown = crate::names::display_name(&f.name).to_owned();
             let mut params = Vec::new();
             let mut ok = true;
             for &p in &f.params {
@@ -682,7 +670,7 @@ impl<'m> Lowerer<'m> {
             let Some(ret_ty) = ret_ty.filter(|_| ok) else {
                 continue;
             };
-            let mut arg_slots = Vec::new();
+            let mut arg_slots: Vec<Vec<GlobalValue<'ctx>>> = Vec::new();
             for (i, &(_, t)) in params.iter().enumerate() {
                 let suffixes: &[&str] = if t.bits == Bits::Bytes {
                     &["_data", "_len"]
@@ -700,7 +688,7 @@ impl<'m> Lowerer<'m> {
                     .collect();
                 arg_slots.push(slots);
             }
-            let result_slots: Vec<_> = if ret_ty.ret == Ty::Pair {
+            let result_slots: Vec<GlobalValue<'ctx>> = if ret_ty.ret == Ty::Pair {
                 vec![
                     self.statics.global_word(format!("{fname}_xr0"), None),
                     self.statics.global_word(format!("{fname}_xr1"), None),
@@ -711,10 +699,14 @@ impl<'m> Lowerer<'m> {
                 Vec::new()
             };
             let name_lit = self.statics.cstr(shown.as_bytes());
-            let thunk_name = format!("{fname}_xthunk");
-            let mut tb = FunctionBuilder::new(thunk_name, Linkage::Internal, Sig::new([], Ty::I64));
+            let thunk_c_name = format!("{fname}_xthunk");
+            let thunk_name = self.label(lid, &thunk_c_name, "xthunk", true);
+            let thunk_sig = Sig::new([], Ty::I64);
+            let thunk = self.declare(&thunk_name, Linkage::Internal, &thunk_sig);
+            self.keep_symbol(f, thunk);
+            let mut tb = FnBuilder::new(self.context, self.values, thunk, thunk_sig);
             let mut call_args = Vec::new();
-            let mut strings = Vec::new();
+            let mut owned_args: Vec<LocalId> = Vec::new();
             let done_b = tb.block();
             for (i, (_, t)) in params.iter().enumerate() {
                 let name_val = Value::Local(tb.data(name_lit));
@@ -723,11 +715,21 @@ impl<'m> Lowerer<'m> {
                         let is_string = t.bits == Bits::String;
                         let mut a = Vec::new();
                         let data_slot = Value::Local(tb.data(arg_slots[i][0]));
-                        let data = tb.load(crate::nir::Scalar::Ptr, data_slot, 0);
+                        let data = tb.load_with(
+                            Scalar::Ptr,
+                            data_slot,
+                            0,
+                            LoadMeta::tagged(TbaaTag::MutableGlobal),
+                        );
                         a.push(Value::Local(data));
                         if !is_string {
                             let len_slot = Value::Local(tb.data(arg_slots[i][1]));
-                            let len = tb.load(crate::nir::Scalar::I64, len_slot, 0);
+                            let len = tb.load_with(
+                                Scalar::I64,
+                                len_slot,
+                                0,
+                                LoadMeta::tagged(TbaaTag::MutableGlobal),
+                            );
                             a.push(Value::Local(len));
                         }
                         a.push(name_val);
@@ -739,32 +741,38 @@ impl<'m> Lowerer<'m> {
                         let s = self.ext_word_fb(&mut tb, f, a);
                         let null = tb.null();
                         let is_null = tb.cmp(
-                            crate::nir::CmpOp::Eq,
-                            crate::nir::Scalar::Ptr,
+                            crate::types::CmpOp::Eq,
+                            Scalar::Ptr,
                             Value::Local(s),
                             Value::Local(null),
                         );
                         let fail_b = tb.block();
                         let cont = tb.block();
-                        tb.br_if(Value::Local(is_null), fail_b, cont);
-                        // On failure, release the arguments converted so far and leave the
-                        // thunk without calling the Emela function.
+                        tb.br_if_weighted(Value::Local(is_null), fail_b, cont, COLD_THEN);
+                        // On failure, release the arguments converted so far (Strings, Bytes
+                        // and Handle host boxes) and leave the thunk without calling the Emela
+                        // function.
                         tb.at(fail_b);
-                        for &earlier in &strings {
+                        for &earlier in &owned_args {
                             self.ext_void_fb(&mut tb, Rt::Drop, vec![Value::Local(earlier)]);
                         }
                         tb.br(done_b);
                         tb.at(cont);
-                        strings.push(s);
+                        owned_args.push(s);
                         call_args.push(Value::Local(s));
                     }
                     Bits::Bool => {
                         let zero = tb.i32(0);
                         let slot = Value::Local(tb.data(arg_slots[i][0]));
-                        let raw = tb.load(crate::nir::Scalar::I32, slot, 0);
+                        let raw = tb.load_with(
+                            Scalar::I32,
+                            slot,
+                            0,
+                            LoadMeta::tagged(TbaaTag::MutableGlobal),
+                        );
                         let b = tb.cmp(
-                            crate::nir::CmpOp::Ne,
-                            crate::nir::Scalar::I32,
+                            crate::types::CmpOp::Ne,
+                            Scalar::I32,
                             Value::Local(raw),
                             Value::Local(zero),
                         );
@@ -772,8 +780,14 @@ impl<'m> Lowerer<'m> {
                     }
                     Bits::Handle => {
                         let slot = Value::Local(tb.data(arg_slots[i][0]));
-                        let raw = tb.load(crate::nir::Scalar::Ptr, slot, 0);
+                        let raw = tb.load_with(
+                            Scalar::Ptr,
+                            slot,
+                            0,
+                            LoadMeta::tagged(TbaaTag::MutableGlobal),
+                        );
                         let h = self.ext_word_fb(&mut tb, Rt::HostBox, vec![Value::Local(raw)]);
+                        owned_args.push(h);
                         call_args.push(Value::Local(h));
                     }
                     Bits::Direct => {
@@ -784,7 +798,12 @@ impl<'m> Lowerer<'m> {
                             continue;
                         };
                         let slot_p = Value::Local(tb.data(slot));
-                        let v = tb.load(ty_scalar(pty), slot_p, 0);
+                        let v = tb.load_with(
+                            ty_scalar(pty),
+                            slot_p,
+                            0,
+                            LoadMeta::tagged(TbaaTag::MutableGlobal),
+                        );
                         call_args.push(Value::Local(v));
                     }
                 }
@@ -795,15 +814,20 @@ impl<'m> Lowerer<'m> {
             tb.call(r.clone(), Callee::Direct(fid), sig, call_args);
             let after_b = tb.block();
             let g = self.global_fb(&mut tb, Rg::Defect);
-            let d = tb.load(crate::nir::Scalar::Ptr, Value::Local(g), 0);
+            let d = tb.load_with(
+                Scalar::Ptr,
+                Value::Local(g),
+                0,
+                LoadMeta::tagged(TbaaTag::MutableGlobal),
+            );
             let null = tb.null();
             let has_defect = tb.cmp(
-                crate::nir::CmpOp::Ne,
-                crate::nir::Scalar::Ptr,
+                crate::types::CmpOp::Ne,
+                Scalar::Ptr,
                 Value::Local(d),
                 Value::Local(null),
             );
-            tb.br_if(Value::Local(has_defect), done_b, after_b);
+            tb.br_if_weighted(Value::Local(has_defect), done_b, after_b, COLD_THEN);
             tb.at(after_b);
             if !result_slots.is_empty() {
                 let result = Value::Local(r[0]);
@@ -812,42 +836,73 @@ impl<'m> Lowerer<'m> {
                 match ret_ty.bits {
                     Bits::String => {
                         let s = self.ext_word_fb(&mut tb, Rt::ToExportString, vec![result]);
-                        tb.store(crate::nir::Scalar::Ptr, rs0, 0, Value::Local(s));
+                        tb.store_with(
+                            Scalar::Ptr,
+                            rs0,
+                            0,
+                            Value::Local(s),
+                            StoreMeta::tagged(TbaaTag::MutableGlobal),
+                        );
                     }
                     Bits::Bytes => {
                         let pair = self.ext_call_fb(&mut tb, Rt::ToExportBytes, vec![result]);
-                        tb.store(crate::nir::Scalar::I64, rs0, 0, Value::Local(pair[0]));
-                        tb.store(
-                            crate::nir::Scalar::I64,
+                        tb.store_with(
+                            Scalar::I64,
+                            rs0,
+                            0,
+                            Value::Local(pair[0]),
+                            StoreMeta::tagged(TbaaTag::MutableGlobal),
+                        );
+                        tb.store_with(
+                            Scalar::I64,
                             rs1.unwrap(),
                             0,
                             Value::Local(pair[1]),
+                            StoreMeta::tagged(TbaaTag::MutableGlobal),
                         );
                     }
                     Bits::Bool => {
                         let zero = tb.i32(0);
                         let b = tb.cmp(
-                            crate::nir::CmpOp::Ne,
-                            crate::nir::Scalar::I32,
+                            crate::types::CmpOp::Ne,
+                            Scalar::I32,
                             result,
                             Value::Local(zero),
                         );
-                        tb.store(crate::nir::Scalar::I32, rs0, 0, Value::Local(b));
+                        tb.store_with(
+                            Scalar::I32,
+                            rs0,
+                            0,
+                            Value::Local(b),
+                            StoreMeta::tagged(TbaaTag::MutableGlobal),
+                        );
                     }
                     Bits::Handle => {
                         let h = self.ext_word_fb(&mut tb, Rt::HostGet, vec![result]);
-                        tb.store(crate::nir::Scalar::Ptr, rs0, 0, Value::Local(h));
+                        tb.store_with(
+                            Scalar::Ptr,
+                            rs0,
+                            0,
+                            Value::Local(h),
+                            StoreMeta::tagged(TbaaTag::MutableGlobal),
+                        );
                         self.ext_void_fb(&mut tb, Rt::Drop, vec![result]);
                     }
                     _ => {
                         let scalar = match self.nir_ty(f.ret) {
-                            Ty::I32 => crate::nir::Scalar::I32,
-                            Ty::I64 => crate::nir::Scalar::I64,
-                            Ty::F64 => crate::nir::Scalar::F64,
-                            Ty::Ptr => crate::nir::Scalar::Ptr,
-                            _ => crate::nir::Scalar::I64,
+                            Ty::I32 => Scalar::I32,
+                            Ty::I64 => Scalar::I64,
+                            Ty::F64 => Scalar::F64,
+                            Ty::Ptr => Scalar::Ptr,
+                            _ => Scalar::I64,
                         };
-                        tb.store(scalar, rs0, 0, result);
+                        tb.store_with(
+                            scalar,
+                            rs0,
+                            0,
+                            result,
+                            StoreMeta::tagged(TbaaTag::MutableGlobal),
+                        );
                     }
                 }
             }
@@ -855,10 +910,10 @@ impl<'m> Lowerer<'m> {
             tb.at(done_b);
             let z = tb.i64(0);
             tb.ret(vec![Value::Local(z)]);
-            let thunk = self.statics.module().add_function(tb.finish());
+            tb.finish();
 
             for host_name in names {
-                if !crate::nir::names::is_c_identifier(host_name) {
+                if !crate::names::is_c_identifier(host_name) {
                     self.errors.push(LowerError::new(
                         LowerErrorKind::Unsupported,
                         format!("`{host_name}` in `@export(c, ...)` of `{shown}` is not a C function name"),
@@ -871,14 +926,12 @@ impl<'m> Lowerer<'m> {
                         c_params.push((ty, format!("a{i}_{j}")));
                     }
                 }
-                let mut eb = FunctionBuilder::new(
-                    host_name.clone(),
-                    Linkage::External,
-                    Sig::new(
-                        c_params.iter().map(|(t, _)| *t).collect::<Vec<_>>(),
-                        ret_ty.ret,
-                    ),
+                let eb_sig = Sig::new(
+                    c_params.iter().map(|(t, _)| *t).collect::<Vec<_>>(),
+                    ret_ty.ret,
                 );
+                let export_func = self.declare(host_name, Linkage::External, &eb_sig);
+                let mut eb = FnBuilder::new(self.context, self.values, export_func, eb_sig);
                 let name_p = Value::Local(eb.data(name_lit));
                 self.ext_void_fb(&mut eb, Rt::ExportEnter, vec![name_p]);
                 for (i, slot_group) in arg_slots.iter().enumerate() {
@@ -891,16 +944,24 @@ impl<'m> Lowerer<'m> {
                             + j;
                         let val = Value::Local(eb.param(idx));
                         let dst = Value::Local(eb.data(slot));
-                        eb.store(ty_scalar(c_params[idx].0), dst, 0, val);
+                        eb.store_with(
+                            ty_scalar(c_params[idx].0),
+                            dst,
+                            0,
+                            val,
+                            StoreMeta::tagged(TbaaTag::MutableGlobal),
+                        );
                     }
                 }
-                let e = self.ext(Rt::Run);
-                let repr = eb.i32(repr_code(emela_lir::repr_of(core, f.ret)));
-                let suspends = eb.i32(i32::from(f.suspends));
+                let e = self.runtime_fn(Rt::Run);
+                // The thunk converts and stores the real result and always returns 0, so it has
+                // no representation (`EM_REPR_VOID`) and never suspends.
+                let repr = eb.i32(repr_code(Repr::Void));
+                let suspends = eb.i32(0);
                 let thunk_p = eb.func(thunk);
                 eb.call(
                     Vec::new(),
-                    Callee::Extern(e),
+                    Callee::Direct(e),
                     Sig::new([Ty::Ptr, Ty::I32, Ty::I32], Ty::Void),
                     vec![
                         Value::Local(thunk_p),
@@ -912,17 +973,24 @@ impl<'m> Lowerer<'m> {
                 if ret_ty.ret == Ty::Pair {
                     let p0 = Value::Local(eb.data(result_slots[0]));
                     let p1 = Value::Local(eb.data(result_slots[1]));
-                    let a = eb.load(crate::nir::Scalar::I64, p0, 0);
-                    let b = eb.load(crate::nir::Scalar::I64, p1, 0);
+                    let a =
+                        eb.load_with(Scalar::I64, p0, 0, LoadMeta::tagged(TbaaTag::MutableGlobal));
+                    let b =
+                        eb.load_with(Scalar::I64, p1, 0, LoadMeta::tagged(TbaaTag::MutableGlobal));
                     eb.ret(vec![Value::Local(a), Value::Local(b)]);
                 } else if !result_slots.is_empty() {
                     let p0 = Value::Local(eb.data(result_slots[0]));
-                    let v = eb.load(ty_scalar(ret_ty.ret), p0, 0);
+                    let v = eb.load_with(
+                        ty_scalar(ret_ty.ret),
+                        p0,
+                        0,
+                        LoadMeta::tagged(TbaaTag::MutableGlobal),
+                    );
                     eb.ret(vec![Value::Local(v)]);
                 } else {
                     eb.ret(Vec::new());
                 }
-                self.statics.module().add_function(eb.finish());
+                eb.finish();
             }
         }
     }
@@ -946,16 +1014,14 @@ impl<'m> Lowerer<'m> {
 
     /// The generated `main` function.
     pub(super) fn main_func(&mut self, main: Option<LirFnId>) {
-        let mut fb = FunctionBuilder::new(
-            "main",
-            Linkage::External,
-            Sig::new([Ty::I32, Ty::Ptr], Ty::I32),
-        );
-        let start = self.ext(Rt::Start);
+        let main_sig = Sig::new([Ty::I32, Ty::Ptr], Ty::I32);
+        let func = self.declare("main", Linkage::External, &main_sig);
+        let mut fb = FnBuilder::new(self.context, self.values, func, main_sig);
+        let start = self.runtime_fn(Rt::Start);
         if main.is_some() {
             fb.call(
                 Vec::new(),
-                Callee::Extern(start),
+                Callee::Direct(start),
                 Sig::new([Ty::I32, Ty::Ptr], Ty::Void),
                 vec![Value::Local(fb.param(0)), Value::Local(fb.param(1))],
             );
@@ -964,7 +1030,7 @@ impl<'m> Lowerer<'m> {
             let null = fb.null();
             fb.call(
                 Vec::new(),
-                Callee::Extern(start),
+                Callee::Direct(start),
                 Sig::new([Ty::I32, Ty::Ptr], Ty::Void),
                 vec![Value::Local(z), Value::Local(null)],
             );
@@ -976,26 +1042,26 @@ impl<'m> Lowerer<'m> {
         let cp = fb.func(cleanup);
         let r = self.ext_word_fb(&mut fb, Rt::Exit, vec![Value::Local(cp)]);
         fb.ret(vec![Value::Local(r)]);
-        self.statics.module().add_function(fb.finish());
+        fb.finish();
     }
 
     /// Test functions, run one by one with the JS test runner's protocol.
     pub(super) fn test_main(&mut self, tests: &[(String, LirFnId)]) {
-        let mut fb = FunctionBuilder::new(
-            "main",
-            Linkage::External,
-            Sig::new([Ty::I32, Ty::Ptr], Ty::I32),
-        );
-        let start = self.ext(Rt::Start);
+        let main_sig = Sig::new([Ty::I32, Ty::Ptr], Ty::I32);
+        let func = self.declare("main", Linkage::External, &main_sig);
+        let mut fb = FnBuilder::new(self.context, self.values, func, main_sig);
+        let start = self.runtime_fn(Rt::Start);
         let z = fb.i32(0);
         let null = fb.null();
         fb.call(
             Vec::new(),
-            Callee::Extern(start),
+            Callee::Direct(start),
             Sig::new([Ty::I32, Ty::Ptr], Ty::Void),
             vec![Value::Local(z), Value::Local(null)],
         );
-        self.ext_void_fb(&mut fb, Rt::TestStart, vec![]);
+        if self.symbols.is_some() {
+            self.ext_void_fb(&mut fb, Rt::TestStart, vec![]);
+        }
         for (name, lid) in tests {
             self.run_call(&mut fb, *lid);
             let s = self.statics.cstr(name.as_bytes());
@@ -1007,12 +1073,12 @@ impl<'m> Lowerer<'m> {
         let cp = fb.func(cleanup);
         let r = self.ext_word_fb(&mut fb, Rt::Exit, vec![Value::Local(cp)]);
         fb.ret(vec![Value::Local(r)]);
-        self.statics.module().add_function(fb.finish());
+        fb.finish();
     }
 
-    fn run_call(&mut self, fb: &mut FunctionBuilder, lid: LirFnId) {
+    fn run_call(&mut self, fb: &mut FnBuilder<'ctx, 'v, 'm>, lid: LirFnId) {
         let thunk = self.entry_thunk(lid);
-        let e = self.ext(Rt::Run);
+        let e = self.runtime_fn(Rt::Run);
         let repr = fb.i32(repr_code(emela_lir::repr_of(
             self.core(),
             self.lir().functions[lid].ret,
@@ -1021,18 +1087,22 @@ impl<'m> Lowerer<'m> {
         let p = fb.func(thunk);
         fb.call(
             Vec::new(),
-            Callee::Extern(e),
+            Callee::Direct(e),
             Sig::new([Ty::Ptr, Ty::I32, Ty::I32], Ty::Void),
             vec![Value::Local(p), Value::Local(repr), Value::Local(suspends)],
         );
     }
 }
 
-/// Converts an `em_word` bit pattern (an `i64` local) into the representation of a LIR value.
+/// Converts an `em_word` bit pattern into the representation of a LIR value.
 /// If `w` is already a local of the target representation, it is used as is.
-pub(super) fn word_to_repr(fb: &mut FunctionBuilder, repr: Repr, w: Value) -> crate::nir::LocalId {
+pub(super) fn word_to_repr<'ctx, 'v, 'm>(
+    fb: &mut FnBuilder<'ctx, 'v, 'm>,
+    repr: Repr,
+    w: Value<'ctx>,
+) -> LocalId {
     let current = match w {
-        Value::Local(l) => fb.func.local_ty(l),
+        Value::Local(l) => fb.local_ty(l),
         _ => None,
     };
     let want = match repr {
@@ -1050,32 +1120,32 @@ pub(super) fn word_to_repr(fb: &mut FunctionBuilder, repr: Repr, w: Value) -> cr
     }
     match repr {
         Repr::Void => fb.i64(0),
-        Repr::I64 => fb.bitcast(crate::nir::Scalar::I64, w),
-        Repr::Ref => fb.bitcast(crate::nir::Scalar::Ptr, w),
-        Repr::F64 => fb.bitcast(crate::nir::Scalar::F64, w),
-        Repr::I32 => fb.convert(crate::nir::Scalar::I32, w),
+        Repr::I64 => fb.bitcast(Scalar::I64, w),
+        Repr::Ref => fb.bitcast(Scalar::Ptr, w),
+        Repr::F64 => fb.bitcast(Scalar::F64, w),
+        Repr::I32 => fb.convert(Scalar::I32, w),
     }
 }
 
-fn ty_scalar(t: Ty) -> crate::nir::Scalar {
+fn ty_scalar(t: Ty) -> Scalar {
     match t {
-        Ty::I32 => crate::nir::Scalar::I32,
-        Ty::I64 => crate::nir::Scalar::I64,
-        Ty::F64 => crate::nir::Scalar::F64,
-        _ => crate::nir::Scalar::Ptr,
+        Ty::I32 => Scalar::I32,
+        Ty::I64 => Scalar::I64,
+        Ty::F64 => Scalar::F64,
+        _ => Scalar::Ptr,
     }
 }
 
-fn word_from_ret(
-    fb: &mut FunctionBuilder,
+fn word_from_ret<'ctx, 'v, 'm>(
+    fb: &mut FnBuilder<'ctx, 'v, 'm>,
     repr: Repr,
-    d: &[crate::nir::LocalId],
-) -> crate::nir::LocalId {
+    d: &[LocalId],
+) -> LocalId {
     match repr {
         Repr::Void => fb.i64(0),
-        Repr::F64 => fb.bitcast(crate::nir::Scalar::I64, Value::Local(d[0])),
-        Repr::I32 => fb.convert(crate::nir::Scalar::I64, Value::Local(d[0])),
+        Repr::F64 => fb.bitcast(Scalar::I64, Value::Local(d[0])),
+        Repr::I32 => fb.convert(Scalar::I64, Value::Local(d[0])),
         Repr::I64 => fb.copy(Ty::I64, Value::Local(d[0])),
-        Repr::Ref => fb.bitcast(crate::nir::Scalar::I64, Value::Local(d[0])),
+        Repr::Ref => fb.bitcast(Scalar::I64, Value::Local(d[0])),
     }
 }

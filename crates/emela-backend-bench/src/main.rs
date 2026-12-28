@@ -4,6 +4,10 @@
 //! (generated C + `cc -O2 -c` vs LLVM IR via `emela_codegen_llvm::emit`) → link with the fixed
 //! runtime (`RUNTIME_C` compiled once to an archive) → run with `EMELA_LEAK_CHECK=1`.
 //!
+//! The C compile column includes Core → LIR preparation because `emela-codegen-c` only exposes
+//! compilation from Core IR (`compile*`), not emission from already prepared LIR. The LLVM compile
+//! column measures `emit_output` from the prepared LIR; the report labels the C row accordingly.
+//!
 //! - `cargo run -p emela-backend-bench --release`: synthetic LIR workload (hand-written `hot`
 //!   compiled by LLVM at O0/O1/O2/O3 vs a hand-written C equivalent compiled with `cc -O2`, driven
 //!   by a timing `main` and linked with the fixed runtime).
@@ -122,13 +126,21 @@ fn ms(d: Duration) -> f64 {
     d.as_secs_f64() * 1000.0
 }
 
+/// The fixed flags of a native build (`CC_FLAGS` in `emela-driver`), with `-O2` as this C baseline's
+/// optimisation level. `-ffp-contract=off` keeps Float multiply-add rounding identical to the
+/// other targets, the driver and the LLVM backend.
+const CC_FLAGS: [&str; 5] = [
+    "-std=c11",
+    "-O2",
+    "-ffp-contract=off",
+    "-fno-strict-aliasing",
+    "-pthread",
+];
+
 fn cc_compile(dir: &Path, src: &Path, obj: &Path) -> Duration {
     let start = Instant::now();
     let out = Command::new(cc())
-        .arg("-std=c11")
-        .arg("-fno-strict-aliasing")
-        .arg("-pthread")
-        .arg("-O2")
+        .args(CC_FLAGS)
         .arg("-I")
         .arg(dir)
         .arg("-c")
@@ -511,8 +523,16 @@ fn synthetic() {
     for (label, opt) in LLVM_OPTS {
         let tag = label.replace(' ', "_");
         let (compile, bytes) = time(ITERATIONS, || {
-            emela_codegen_llvm::emit(&lir, &entry, &[], &emela_codegen_llvm::EmitOptions { opt })
-                .unwrap()
+            emela_codegen_llvm::emit(
+                &lir,
+                &entry,
+                &[],
+                &emela_codegen_llvm::EmitOptions {
+                    opt,
+                    ..Default::default()
+                },
+            )
+            .unwrap()
         });
         let obj = dir.path().join(format!("{tag}.o"));
         std::fs::write(&obj, &bytes).unwrap();
@@ -629,6 +649,7 @@ fn real_programs() {
         "bench_loops",
         "bench_arrays",
         "bench_records",
+        "body_array",
     ];
     const CORPUS_STEMS: &[&str] = &[
         "array",
@@ -637,10 +658,32 @@ fn real_programs() {
         "core_numeric",
         "unsigned",
     ];
-    let default_names = BENCH_STEMS
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let bench_dir = manifest.join("programs");
+    let corpus = manifest.join("../emela-codegen-c/tests/programs");
+    // `programs/*.emel` are discovered automatically, so adding a workload file includes it in
+    // the default run without editing this list. The explicit stems keep the established order.
+    let mut default_stems: Vec<String> = BENCH_STEMS.iter().map(|s| (*s).to_owned()).collect();
+    let mut discovered: Vec<String> = std::fs::read_dir(&bench_dir)
+        .unwrap()
+        .filter_map(|entry| {
+            let path = entry.ok()?.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("emel") {
+                return None;
+            }
+            Some(path.file_stem()?.to_str()?.to_owned())
+        })
+        .collect();
+    discovered.sort();
+    for stem in discovered {
+        if !default_stems.contains(&stem) {
+            default_stems.push(stem);
+        }
+    }
+    let default_names = default_stems
         .iter()
-        .chain(CORPUS_STEMS.iter())
-        .map(|s| (*s).to_owned())
+        .map(String::as_str)
+        .chain(CORPUS_STEMS.iter().copied())
         .collect::<Vec<_>>()
         .join(",");
     let names: Vec<String> = std::env::var("BENCH_PROGRAMS")
@@ -650,9 +693,6 @@ fn real_programs() {
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
         .collect();
-    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let bench_dir = manifest.join("programs");
-    let corpus = manifest.join("../emela-codegen-c/tests/programs");
     let dir = tempfile::tempdir().unwrap();
     let archive = runtime_archive(dir.path());
 
@@ -718,7 +758,10 @@ fn real_programs() {
                     &prepared.lir,
                     &prepared.entry,
                     &prepared.scheduler,
-                    &emela_codegen_llvm::EmitOptions { opt },
+                    &emela_codegen_llvm::EmitOptions {
+                        opt,
+                        ..Default::default()
+                    },
                 )
                 .unwrap_or_else(|e| panic!("{name}/{label}: emit: {e:?}"))
             });
@@ -764,6 +807,9 @@ fn real_programs() {
         }
 
         // C baseline: Core → C source (`emela_codegen_c::compile_with_lir`) → `cc -O2 -c`.
+        // `emela-codegen-c` exposes no public API to emit C from the already prepared LIR (`emit`
+        // is private), so `compile_with_lir` repeats Core → LIR preparation here. This `gen_t`
+        // therefore includes LIR preparation, unlike LLVM's `emit_output` column measured above.
         let (gen_t, c_out) = time(ITERATIONS, || {
             emela_codegen_c::compile_with_lir(
                 &core,
@@ -782,7 +828,11 @@ fn real_programs() {
         }
         let c_obj = dir.path().join(format!("{stem}_CbaselineO2.o"));
         let cc_t = best_cc_compile(dir.path(), &c_src, &c_obj);
-        let label = format!("C baseline (gen {:.1} + cc {:.1})", ms(gen_t), ms(cc_t));
+        let label = format!(
+            "C baseline (gen incl. LIR {:.1} + cc {:.1})",
+            ms(gen_t),
+            ms(cc_t)
+        );
         let c_got = run_one(
             &label,
             ms(gen_t) + ms(cc_t),
@@ -808,8 +858,10 @@ fn real_programs() {
         "# Real-program backend comparison (C vs LLVM)\n\n\
          - Programs: {}; LIR functions: [{}]; Core → LIR prepare best of {ITERATIONS}: \
          [{}] ms; `EMELA_LEAK_CHECK=1`.\n\
-         - C's LIR→object column includes C source generation + `cc -O2 -c`; LLVM's column is \
-         `emit` from the same prepared LIR.\n",
+         - C's LIR→object column includes Core→LIR preparation (repeated inside \
+         `emela-codegen-c::compile_with_lir`, whose public API takes Core IR only) + C source \
+         generation + `cc -O2 -c` with `-ffp-contract=off`; LLVM's column is `emit_output` from \
+         the already prepared LIR (`prepare` above).\n",
         names.len(),
         lir_counts
             .iter()

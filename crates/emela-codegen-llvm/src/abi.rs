@@ -8,7 +8,7 @@
 //! `em_word` is represented as `I64` (the bit pattern of its 8-byte union), and `em_bytes` as
 //! `Pair` (two integer registers on x86-64 SysV).
 
-use crate::nir::{ExternId, Module, Sig, Ty};
+use crate::types::{Sig, Ty};
 use Ty::*;
 use emela_core::{External, HostModule, HostRef, Type, TypeId};
 use emela_lir::{Repr, repr_of};
@@ -240,21 +240,11 @@ runtime_globals! {
     DescCellVal => "em_desc_cell_val",
 }
 
-/// Declares a runtime function in `m` (deduplicated by symbol name).
-pub fn declare(m: &mut Module, f: RuntimeFn) -> ExternId {
-    m.declare_runtime(f.name(), f.sig(), f.shim())
-}
-
-/// Declares a global runtime symbol whose address the module takes.
-pub fn declare_global(m: &mut Module, g: RuntimeGlobal) -> ExternId {
-    m.declare_runtime(g.name(), Sig::new([], Ty::Void), None)
-}
-
 #[derive(Debug, Clone, Copy)]
 pub struct CHostTy {
     pub params: &'static [Ty],
     pub ret: Ty,
-    /// How the NIR value's bits map to the host C parameter (and back for the result).
+    /// How the low-level value's bits map to the host C parameter (and back for the result).
     pub bits: Bits,
     /// The `EM_HOST_*` kind for `suspend fn` tasks.
     pub task_kind: i32,
@@ -343,9 +333,9 @@ pub fn c_ty(core: &emela_core::Module, ty: TypeId) -> Option<CHostTy> {
     })
 }
 
-/// The NIR type of a LIR variable of Core type `ty`. With NIR's layout all non-scalar values are
-/// heap references (`Ptr`); there is no by-value aggregate representation.
-pub fn nir_ty(core: &emela_core::Module, ty: TypeId) -> Ty {
+/// The boxed low-level ABI type of a Core type `ty`: every non-scalar value is a heap reference
+/// (`Ptr`). The by-value aggregate layouts are applied by [`crate::values::Values`].
+pub fn ty_of(core: &emela_core::Module, ty: TypeId) -> Ty {
     match repr_of(core, ty) {
         Repr::I32 => Ty::I32,
         Repr::I64 => Ty::I64,

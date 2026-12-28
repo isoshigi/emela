@@ -1,8 +1,7 @@
-//! Symbol names used by the NIR lowering.
+//! Symbol names used by the LLVM lowering.
 //!
 //! These match the names the C backend uses for its functions, so the two native representations
-//! of the same program have the same symbol names. They are local to NIR: no dependency on the
-//! C emitter.
+//! of the same program have the same symbol names.
 
 /// A C-ABI symbol for the IR function `index` named `name`: `e12_show_List_Int_`.
 pub(crate) fn function(index: usize, name: &str) -> String {

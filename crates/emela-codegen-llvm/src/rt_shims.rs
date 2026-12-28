@@ -9,15 +9,47 @@ use inkwell::context::Context;
 use inkwell::memory_buffer::MemoryBuffer;
 use inkwell::module::{Linkage, Module};
 
-use crate::EmitError;
+use crate::{AllocGuard, EmitError};
 
 const SHIMS_IR: &[u8] = include_bytes!("rt_shims.ll");
 
 pub(super) fn link_shims<'ctx>(
     context: &'ctx Context,
     module: &Module<'ctx>,
+    alloc_guard: AllocGuard,
 ) -> Result<(), EmitError> {
-    let buffer = MemoryBuffer::create_from_memory_range_copy(SHIMS_IR, "emela-rt-shims");
+    let source: std::borrow::Cow<'static, [u8]> = match alloc_guard {
+        AllocGuard::Runtime => std::borrow::Cow::Borrowed(SHIMS_IR),
+        AllocGuard::Normal => {
+            // The fixed runtime's guards are only non-zero in measurement/ASan builds. Remove
+            // the guard loads and branches from the hot-path shims before LLVM sees them, so
+            // normal builds have no guard load or branch at any optimisation level.
+            let text = std::str::from_utf8(SHIMS_IR)
+                .expect("runtime shims are UTF-8")
+                .replace(
+                    "@emela_rt_alloc_guarded = external constant i8, align 1\n",
+                    "",
+                )
+                .replace(
+                    "@emela_rt_cell_guarded = external constant i8, align 1\n",
+                    "",
+                )
+                .replace(
+                    "  %g8 = load i8, ptr @emela_rt_alloc_guarded, align 1\n  %guarded = icmp ne i8 %g8, 0\n  br i1 %guarded, label %slow, label %fast, !prof !{!\"branch_weights\", i32 1, i32 256}\n",
+                    "  br label %fast\n",
+                )
+                .replace(
+                    "  %g8 = load i8, ptr @emela_rt_cell_guarded, align 1\n  %guarded = icmp ne i8 %g8, 0\n  br i1 %guarded, label %slow, label %fast, !prof !{!\"branch_weights\", i32 1, i32 256}\n",
+                    "  br label %fast\n",
+                );
+            assert!(
+                !text.contains("emela_rt_alloc_guarded") && !text.contains("emela_rt_cell_guarded"),
+                "guard branches were not removed from the runtime shims"
+            );
+            std::borrow::Cow::Owned(text.into_bytes())
+        }
+    };
+    let buffer = MemoryBuffer::create_from_memory_range_copy(&source, "emela-rt-shims");
     let shim = context
         .create_module_from_ir(buffer)
         .map_err(|e| EmitError::Internal(format!("parsing runtime shims: {e}")))?;

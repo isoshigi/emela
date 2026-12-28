@@ -2,14 +2,15 @@
 //!
 //! Layouts come from the shared [`emela_lir::analysis::values::Values`] with
 //! [`emela_lir::analysis::values::Options::llvm`] (no padding, fixed C-ABI boundaries and
-//! lowering-specific operand exclusions). This module only adapts the shared [`Layout`] to the
-//! LLVM lowering's [`Agg`] table.
+//! lowering-specific operand exclusions). This module only adapts the shared `Layout` to the
+//! LLVM lowering's aggregate table.
 
 use emela_core::{Type, TypeId};
 use emela_lir::{FnId as LirFnId, Module as LirModule, Repr};
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use crate::nir::{Agg, AggId, FieldSpan, Scalar, Ty, abi};
+use crate::abi;
+use crate::types::{Agg, AggId, FieldSpan, Scalar, Ty};
 
 /// The by-value layouts of a module, keyed by Core type.
 #[derive(Debug)]
@@ -84,15 +85,11 @@ impl<'m> Values<'m> {
         &self.layouts[id.index()]
     }
 
-    pub(crate) fn all_aggs(&self) -> &[Agg] {
-        &self.layouts
-    }
-
     /// The low-level ABI type of a Core type under this representation.
     pub(crate) fn nir_ty(&self, ty: TypeId) -> Ty {
         match self.agg(ty) {
             Some(id) => Ty::Agg(id),
-            None => abi::nir_ty(self.core, ty),
+            None => abi::ty_of(self.core, ty),
         }
     }
 }

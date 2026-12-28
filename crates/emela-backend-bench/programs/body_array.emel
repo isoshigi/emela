@@ -1,0 +1,44 @@
+## E2 record-array workload: Array[Body] construction, in-place update and fold.
+import Std.Array.{Array}
+
+@external(c, "emela_test_print")
+pure fn print(s: String) -> ()
+
+@external(c, "emela_test_half32")
+pure fn half32(n: UInt) -> UInt
+
+type Body(x: Float, y: Float, mass: Float)
+
+fn step(b: Body, k: Float) -> Body {
+  Body(
+    x: b.x * k + b.y * 0.01,
+    y: b.y * k - b.x * 0.02,
+    mass: b.mass + 0.001
+  )
+}
+
+fn body_at(bodies: Array[Body], i: Int) -> Body {
+  Array.get(bodies, i) |> Option.or(Body(x: 0.0, y: 0.0, mass: 0.0))
+}
+
+fn advance(bodies: Array[Body], n: Int, k: Float) -> Array[Body] {
+  loop go(i: 0, arr: bodies) {
+    if i >= n { arr }
+    else { go(i + 1, Array.set(arr, i, step(body_at(arr, i), k))) }
+  }
+}
+
+fn main() {
+  n = Int64.to_int(UInt.to_int64(half32(200000)))
+  rounds = Int64.to_int(UInt.to_int64(half32(800)))
+  a = Array.from_list(List.map(List.range(0, n), |i| Body(
+    x: Float.from_int(i % 17) + 0.5,
+    y: Float.from_int(i % 13) - 0.25,
+    mass: Float.from_int(i % 11) + 1.0
+  )))
+  moved = loop go(r: 0, arr: a) {
+    if r >= rounds { arr } else { go(r + 1, advance(arr, n, 0.999)) }
+  }
+  s = Array.fold(moved, 0.0, |acc, b| acc + b.x * b.mass - b.y)
+  print("#{n} #{rounds} #{s}")
+}

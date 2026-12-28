@@ -6,13 +6,17 @@
 //! stderr are compared with the corpus `.expected` at both `OptLevel::None` and
 //! `OptLevel::Default`, with `EMELA_LEAK_CHECK=1`.
 
+use std::collections::HashMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use emela_codegen_llvm::{EmitOptions, Entry, LlvmOutput, OptLevel, compile_with, emit};
+use emela_codegen_llvm::{
+    AllocGuard, EmitOptions, Entry, LlvmOutput, OptLevel, compile_with, compile_with_options, emit,
+    emit_bitcode, emit_output,
+};
 use emela_core::Roots;
 
 #[path = "../../emela-core/tests/support/mod.rs"]
@@ -171,17 +175,20 @@ fn output_for(
     if opt == OptLevel::Default {
         return base.clone();
     }
-    let object = emit(
+    let out = emit_output(
         &prepared.lir,
         &prepared.entry,
         &prepared.scheduler,
-        &EmitOptions { opt },
+        &EmitOptions {
+            opt,
+            ..Default::default()
+        },
     )
-    .unwrap_or_else(|e| panic!("emit ({opt:?}) failed: {e}"));
+    .unwrap_or_else(|e| panic!("emit_output ({opt:?}) failed: {e}"));
     LlvmOutput {
-        object,
         bundled: base.bundled.clone(),
         host_files: base.host_files.clone(),
+        ..out
     }
 }
 
@@ -401,6 +408,7 @@ fn dump_ir_child() {
         &prepared.scheduler,
         &EmitOptions {
             opt: OptLevel::Default,
+            ..Default::default()
         },
     )
     .expect("emit");
@@ -425,7 +433,10 @@ fn direct_emit_verifier_dump_and_relocations() {
             &prepared.lir,
             &prepared.entry,
             &prepared.scheduler,
-            &EmitOptions { opt },
+            &EmitOptions {
+                opt,
+                ..Default::default()
+            },
         )
         .expect("emit succeeds and LLVM verifies before and after passes");
         assert!(object.starts_with(b"\x7fELF"));
@@ -511,6 +522,7 @@ fn array_set_ir_child() {
         &prepared.scheduler,
         &EmitOptions {
             opt: OptLevel::Default,
+            ..Default::default()
         },
     )
     .expect("emit");
@@ -768,7 +780,11 @@ fn test_runner_protocol_and_entry_tests() {
     let out = compile_with(&core, &entry, true).unwrap();
     let got = link_and_run("llvm-tests", &out);
     assert_eq!(got.code, 0, "stderr: {}", got.stderr);
-    assert!(got.stdout.contains("\"event\":\"start\""), "{}", got.stdout);
+    assert!(
+        !got.stdout.contains("\"event\":\"start\""),
+        "a build without profiling must not write the start event: {}",
+        got.stdout
+    );
     assert!(got.stdout.contains("one\n"), "{}", got.stdout);
     assert!(
         got.stdout.contains("\"name\":\"one\",\"outcome\":\"ok\""),
@@ -783,6 +799,412 @@ fn test_runner_protocol_and_entry_tests() {
     );
     assert!(got.stdout.contains("\"event\":\"done\""), "{}", got.stdout);
     assert_eq!(got.stderr, "");
+}
+
+/// A test runner built with profiling writes `em_test_start`, while an ordinary build does not,
+/// matching the C emitter (`[cmd.profile]`).
+#[test]
+fn test_main_emits_start_only_when_profiling() {
+    let core = support::lower_all(TESTS_SAMPLE, "c");
+    let find = |name: &str| {
+        core.functions
+            .iter()
+            .find(|(_, f)| f.name == name)
+            .map(|(id, _)| id)
+            .unwrap_or_else(|| panic!("missing test fn {name}"))
+    };
+    let entry = Entry::Tests(vec![
+        emela_codegen_llvm::TestEntry {
+            name: "one".into(),
+            function: find("one"),
+        },
+        emela_codegen_llvm::TestEntry {
+            name: "two".into(),
+            function: find("two"),
+        },
+    ]);
+    let options = |profiling| EmitOptions {
+        opt: OptLevel::None,
+        profiling,
+        ..Default::default()
+    };
+    let plain = compile_with_options(
+        &core,
+        &entry,
+        true,
+        emela_lir::opt::Options::default(),
+        options(false),
+    )
+    .unwrap();
+    assert!(plain.symbols.is_empty());
+    let plain_ir = parse_bitcode_ir(&plain.bitcode);
+    assert!(
+        !plain_ir.contains("@em_test_start"),
+        "ordinary test build calls em_test_start:\n{plain_ir}"
+    );
+    let got = link_and_run("llvm-tests-plain", &plain);
+    assert!(
+        !got.stdout.contains("\"event\":\"start\""),
+        "{}",
+        got.stdout
+    );
+
+    let profiling = compile_with_options(
+        &core,
+        &entry,
+        true,
+        emela_lir::opt::Options::default(),
+        options(true),
+    )
+    .unwrap();
+    let profiling_ir = parse_bitcode_ir(&profiling.bitcode);
+    assert!(
+        profiling_ir.contains("call void @em_test_start"),
+        "profiling test build does not call em_test_start:\n{profiling_ir}"
+    );
+    assert!(
+        profiling_ir.contains("@Main.one$entry") || profiling_ir.contains("@\"Main.one$entry\""),
+        "test entry thunk does not have its profiling symbol:\n{profiling_ir}"
+    );
+    let got = link_and_run("llvm-tests-profiling", &profiling);
+    assert!(got.stdout.contains("\"event\":\"start\""), "{}", got.stdout);
+}
+
+const PROFILING_SAMPLE: &str = r##"
+@external(c, "emela_test_print")
+pure fn print(s: String) -> ()
+
+const LIMIT = 3 * 7
+
+@export(c, "answer")
+fn answer() -> Int { LIMIT }
+
+fn fib(n: Int) -> Int {
+  if n < 2 { n } else { fib(n - 1) + fib(n - 2) }
+}
+
+fn main() {
+  print("#{fib(6) + answer()}")
+}
+"##;
+
+fn c_function_name(index: usize, name: &str) -> String {
+    let mut out = format!("e{index}_");
+    for c in name.chars().take(48) {
+        out.push(if c.is_ascii_alphanumeric() { c } else { '_' });
+    }
+    out
+}
+
+fn expected_symbols(
+    lir: &emela_lir::Module,
+    entry: &emela_lir::prepare::Run,
+) -> Vec<emela_lir::Symbol> {
+    use emela_lir::{Stmt, Symbols};
+    let is_machine = |f: &emela_lir::Function| {
+        f.suspends
+            && f.body.is_some()
+            && f.stmts.iter().any(|(_, s)| {
+                matches!(
+                    s,
+                    Stmt::Let {
+                        on_suspend: Some(_),
+                        ..
+                    }
+                )
+            })
+    };
+    let names: Vec<String> = lir
+        .functions
+        .iter()
+        .enumerate()
+        .map(|(i, (_, f))| c_function_name(i, &f.name))
+        .collect();
+    let mut symbols = Symbols::default();
+    for (i, (_, f)) in lir.functions.iter().enumerate() {
+        let base = &names[i];
+        let machine = is_machine(f);
+        if f.constant {
+            symbols.add(f, format!("{base}_init"), "init", false);
+        }
+        symbols.add(f, base.clone(), "", f.constant || machine);
+        if machine {
+            symbols.add(f, format!("{base}_sm"), "sm", false);
+            symbols.add(f, format!("{base}_resume"), "resume", true);
+        }
+    }
+    let entry_thunk = |symbols: &mut Symbols, lid: &emela_lir::FnId| {
+        let index = u32::from((*lid).into_raw()) as usize;
+        symbols.add(
+            &lir.functions[*lid],
+            format!("{}_entry", names[index]),
+            "entry",
+            true,
+        );
+    };
+    match entry {
+        emela_lir::prepare::Run::Main(main, exports) => {
+            for (lid, _) in exports {
+                let index = u32::from((*lid).into_raw()) as usize;
+                symbols.add(
+                    &lir.functions[*lid],
+                    format!("{}_xthunk", names[index]),
+                    "xthunk",
+                    true,
+                );
+            }
+            if let Some(lid) = main {
+                entry_thunk(&mut symbols, lid);
+            }
+        }
+        emela_lir::prepare::Run::Tests(tests) => {
+            for (_, lid) in tests {
+                entry_thunk(&mut symbols, lid);
+            }
+        }
+    }
+    symbols.finish()
+}
+
+/// A profiling build names every emitted function after the Emela function and its role, as the C
+/// emitter does, and gives every definition the frame-pointer attribute. A build without profiling
+/// keeps the plain LLVM names and has no symbols or frame-pointer attribute.
+#[test]
+fn profiling_symbols_and_frame_pointers() {
+    let core = support::try_lower_for(
+        &[("main.emel", PROFILING_SAMPLE)],
+        Roots::Exported,
+        "c",
+        false,
+    )
+    .unwrap_or_else(|e| panic!("lowering failed: {e:#?}"));
+    let prepared = emela_lir::prepare::prepare_with_check(
+        &core,
+        &Entry::Main,
+        emela_lir::prepare::Options {
+            optimize: false,
+            ..Default::default()
+        },
+        emela_runtime_c::check::unsupported,
+    )
+    .unwrap();
+    let profiling = emit_output(
+        &prepared.lir,
+        &prepared.entry,
+        &prepared.scheduler,
+        &EmitOptions {
+            opt: OptLevel::None,
+            profiling: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(profiling.object.starts_with(b"\x7fELF"));
+    assert!(profiling.bitcode.starts_with(b"BC\xc0\xde"));
+    let expected = expected_symbols(&prepared.lir, &prepared.entry);
+    assert!(!expected.is_empty());
+    assert_eq!(profiling.symbols, expected);
+
+    let by_symbol = |symbol: &str| {
+        profiling
+            .symbols
+            .iter()
+            .find(|s| s.symbol == symbol)
+            .unwrap_or_else(|| panic!("no symbol {symbol} in {:#?}", profiling.symbols))
+    };
+    let fib = by_symbol("Main.fib");
+    assert_eq!(fib.path, "Main.fib");
+    assert!(!fib.wrapper);
+    assert_eq!(fib.location.as_deref(), Some("src/main.emel:10"));
+    assert!(fib.c_name.starts_with("e"));
+    assert_ne!(fib.c_name, fib.symbol);
+
+    let limit = by_symbol("Main.LIMIT");
+    assert!(limit.wrapper, "the const primary is a wrapper: {limit:?}");
+    let init = by_symbol("Main.LIMIT$init");
+    assert!(!init.wrapper, "the const init is not a wrapper: {init:?}");
+    assert!(init.c_name.ends_with("_init"), "{init:?}");
+    assert_eq!(init.path, "Main.LIMIT");
+
+    let answer = by_symbol("Main.answer");
+    assert!(!answer.wrapper);
+    let xthunk = by_symbol("Main.answer$xthunk");
+    assert!(xthunk.wrapper);
+    assert!(xthunk.c_name.ends_with("_xthunk"), "{xthunk:?}");
+    let entry = by_symbol("Main.main$entry");
+    assert!(entry.wrapper);
+    assert!(entry.c_name.ends_with("_entry"), "{entry:?}");
+    let xthunk_index = profiling
+        .symbols
+        .iter()
+        .position(|s| s.symbol == "Main.answer$xthunk")
+        .unwrap();
+    let entry_index = profiling
+        .symbols
+        .iter()
+        .position(|s| s.symbol == "Main.main$entry")
+        .unwrap();
+    assert!(
+        xthunk_index < entry_index,
+        "export thunks come before the entry thunk, as in the C emitter"
+    );
+
+    let ir = parse_bitcode_ir(&profiling.bitcode);
+    let has_function =
+        |symbol: &str| ir.contains(&format!("@{symbol}")) || ir.contains(&format!("@\"{symbol}\""));
+    for symbol in [
+        "Main.fib",
+        "Main.LIMIT",
+        "Main.LIMIT$init",
+        "Main.answer",
+        "Main.answer$xthunk",
+        "Main.main",
+        "Main.main$entry",
+    ] {
+        assert!(has_function(symbol), "missing @{symbol} in:\n{ir}");
+    }
+    let groups: HashMap<String, String> = ir
+        .lines()
+        .filter_map(|line| line.strip_prefix("attributes "))
+        .filter_map(|line| line.split_once(" = "))
+        .map(|(group, attrs)| (group.to_owned(), attrs.to_owned()))
+        .collect();
+    let defines: Vec<&str> = ir
+        .lines()
+        .filter(|line| line.starts_with("define "))
+        .collect();
+    assert!(!defines.is_empty());
+    for define in &defines {
+        let has_attr = define.contains("\"frame-pointer\"=\"all\"")
+            || define
+                .split_whitespace()
+                .find(|word| word.starts_with('#'))
+                .and_then(|group| groups.get(group))
+                .is_some_and(|attrs| attrs.contains("\"frame-pointer\"=\"all\""));
+        assert!(
+            has_attr,
+            "definition without the frame-pointer attribute: {define}"
+        );
+    }
+
+    let plain = emit_output(
+        &prepared.lir,
+        &prepared.entry,
+        &prepared.scheduler,
+        &EmitOptions {
+            opt: OptLevel::None,
+            profiling: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(plain.symbols.is_empty());
+    let plain_ir = parse_bitcode_ir(&plain.bitcode);
+    assert!(!plain_ir.contains("\"frame-pointer\""), "{plain_ir}");
+    assert!(!plain_ir.contains("@Main.fib"), "{plain_ir}");
+    assert!(!plain_ir.contains("@Main.main$entry"), "{plain_ir}");
+    assert!(!plain_ir.contains("@\"Main.main$entry\""), "{plain_ir}");
+
+    let optimized = emit_output(
+        &prepared.lir,
+        &prepared.entry,
+        &prepared.scheduler,
+        &EmitOptions {
+            opt: OptLevel::Default,
+            profiling: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let optimized_ir = parse_bitcode_ir(&optimized.bitcode);
+    assert!(
+        optimized_ir.contains("\"frame-pointer\"=\"all\""),
+        "{optimized_ir}"
+    );
+    assert!(optimized_ir.contains("noinline"), "{optimized_ir}");
+    assert!(
+        optimized_ir.contains("@Main.fib") || optimized_ir.contains("@\"Main.fib\""),
+        "{optimized_ir}"
+    );
+}
+
+const SUSPEND_PROFILING_SAMPLE: &str = r#"
+@external(c, "emela_test_never")
+suspend fn never() -> ()
+
+effect Host {
+  suspend fn wait() -> ()
+}
+
+handler HostImpl: Host {
+  fn wait() { never() }
+}
+
+fn main() {
+  with HostImpl {
+    h <- Host
+    h.wait()
+  }
+}
+"#;
+
+/// A state machine gets the `sm` and `resume` symbols with the C emitter's roles and wrapper
+/// flags, and its primary function is a wrapper too.
+#[test]
+fn profiling_symbols_include_state_machine_roles() {
+    let core = support::try_lower_for(
+        &[("main.emel", SUSPEND_PROFILING_SAMPLE)],
+        Roots::Exported,
+        "c",
+        false,
+    )
+    .unwrap_or_else(|e| panic!("lowering failed: {e:#?}"));
+    let prepared = emela_lir::prepare::prepare_with_check(
+        &core,
+        &Entry::Main,
+        emela_lir::prepare::Options {
+            optimize: false,
+            ..Default::default()
+        },
+        emela_runtime_c::check::unsupported,
+    )
+    .unwrap();
+    let out = emit_output(
+        &prepared.lir,
+        &prepared.entry,
+        &prepared.scheduler,
+        &EmitOptions {
+            opt: OptLevel::None,
+            profiling: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        out.symbols,
+        expected_symbols(&prepared.lir, &prepared.entry)
+    );
+    let by_symbol = |symbol: &str| {
+        out.symbols
+            .iter()
+            .find(|s| s.symbol == symbol)
+            .unwrap_or_else(|| panic!("no symbol {symbol}"))
+    };
+    let primary = by_symbol("Main.main");
+    assert!(primary.wrapper, "a state machine's primary is a wrapper");
+    let sm = by_symbol("Main.main$sm");
+    assert_eq!(sm.path, "Main.main");
+    assert!(!sm.wrapper);
+    assert!(sm.c_name.ends_with("_sm"), "{sm:?}");
+    let resume = by_symbol("Main.main$resume");
+    assert_eq!(resume.path, "Main.main");
+    assert!(resume.wrapper);
+    assert!(resume.c_name.ends_with("_resume"), "{resume:?}");
+    let ir = parse_bitcode_ir(&out.bitcode);
+    assert!(
+        ir.contains("@Main.main$sm") || ir.contains("@\"Main.main$sm\""),
+        "{ir}"
+    );
 }
 
 const EXTERNAL_HOST_SAMPLE: &str = r##"
@@ -835,7 +1257,10 @@ fn compile_with_options_honors_the_opt_level() {
             &Entry::Main,
             true,
             emela_lir::opt::Options::default(),
-            EmitOptions { opt },
+            EmitOptions {
+                opt,
+                ..Default::default()
+            },
         )
         .expect("compile_with_options");
         assert!(out.object.starts_with(b"\x7fELF"));
@@ -870,6 +1295,7 @@ fn concat_ir_child() {
         &prepared.scheduler,
         &EmitOptions {
             opt: OptLevel::Default,
+            ..Default::default()
         },
     )
     .expect("emit");
@@ -960,7 +1386,19 @@ fn main() {
 #[test]
 fn measurement_build_reports_fast_path_and_concat_allocations() {
     let core = to_core(ALLOC_STATS_SAMPLE);
-    let out = compile_with(&core, &Entry::Main, true).unwrap();
+    // The measurement runtime's guards are non-zero: the shims must keep reading them.
+    let out = compile_with_options(
+        &core,
+        &Entry::Main,
+        true,
+        emela_lir::opt::Options::default(),
+        EmitOptions {
+            opt: OptLevel::Default,
+            alloc_guard: AllocGuard::Runtime,
+            profiling: false,
+        },
+    )
+    .unwrap();
     let got = link_and_run_with_runtime("llvm-alloc-stats", &out, &[], shared_stats_object());
     assert_eq!(
         got.code, 0,
@@ -1092,8 +1530,6 @@ fn inline_array_elements_round_trip_and_agree_with_the_boxed_form() {
             OptLevel::Default => out.clone(),
             _ => {
                 let prepared = prepare(&core);
-                let base = compile_with(&core, &Entry::Main, true).unwrap();
-                let _ = &base;
                 output_for(&prepared, &out, opt)
             }
         };
@@ -1239,6 +1675,7 @@ fn array_e2_ir_child() {
         &prepared.scheduler,
         &EmitOptions {
             opt: OptLevel::Default,
+            ..Default::default()
         },
     )
     .expect("emit");
@@ -1332,5 +1769,1201 @@ fn inline_array_elements_work_when_the_element_type_is_boxed_elsewhere() {
         assert_eq!(got.code, 0, "{opt:?}: stderr: {}", got.stderr);
         assert_eq!(got.stdout, "2 2\n9\n2\n2 1\n3\n1 1 2\n", "{opt:?}");
         assert_eq!(got.stderr, "", "{opt:?}");
+    }
+}
+
+/// A bundled core module exposing `Rootstock.Kernel`'s `recast` with `Value` (`Any`) so the
+/// aggregate round-trip tests exercise `LirValue::Coerce` in both directions.
+const TEST_BOX: &str = r#"
+import Rootstock.Kernel.{Value, cell, read, recast}
+
+fn unbox_value[A](v: Value) -> A {
+  recast(v)
+}
+
+pub fn round_trip[A](value: A) -> A {
+  v: Value = recast(value)
+  c = cell(v)
+  r = read(c)
+  out: A = recast(r)
+  out
+}
+
+pub fn round_trip_direct[A](value: A) -> A {
+  v: Value = recast(value)
+  out: A = unbox_value(v)
+  out
+}
+
+pub fn round_trip_return[A](value: A) -> A {
+  v: Value = recast(value)
+  unbox_value(v)
+}
+
+pub fn round_trip_list[A](value: A) -> A {
+  v: Value = recast(value)
+  xs = [v]
+  first = xs match {
+    [x, ..rest] -> x
+    [] -> panic("empty list")
+  }
+  out: A = recast(first)
+  out
+}
+
+pub fn box_in_list[A](value: A) -> List[Value] {
+  [recast(value)]
+}
+
+pub fn round_trip_list_return[A](value: A) -> A {
+  xs = box_in_list(value)
+  xs match {
+    [x, ..rest] -> unbox_value(x)
+    [] -> panic("empty list")
+  }
+}
+"#;
+
+fn to_core_with_test_box(src: &str) -> emela_core::Module {
+    let mut core_sources = emela_core::core_sources().to_vec();
+    core_sources.push(("TestBox", TEST_BOX));
+    support::try_lower_with(
+        &[("main.emel", src)],
+        Roots::Exported,
+        &core_sources,
+        emela_core::bundled_files(),
+    )
+    .unwrap_or_else(|e| panic!("lowering failed: {e:#?}"))
+}
+
+/// A value held by value round-trips through `Any` (`Agg -> Any -> Agg`) with one scalar leaf or
+/// several, fields of every scalar type, and nested records. The `Any` box owns the box of the
+/// value (`em_box_ref`), so every run with the leak check on must release both.
+#[test]
+fn aggregate_any_round_trip_does_not_leak() {
+    let src = r#"
+import TestBox.{round_trip, round_trip_direct, round_trip_return, round_trip_list, round_trip_list_return}
+
+@external(c, "emela_test_print")
+pure fn print(s: String) -> ()
+
+type One(n: Int)
+type Point(x: Int, y: Int)
+type Mixed(n: Int, f: Float)
+type Wide(a: Int64, b: Float)
+type PointPair(left: Point, right: Point)
+type Nested(left: Mixed, right: Wide)
+
+fn main() {
+  one = round_trip(One(n: 11))
+  assert one.n == 11
+  p = round_trip(Point(x: 3, y: 4))
+  assert p.x == 3 && p.y == 4
+  m = round_trip(Mixed(n: -7, f: 1.5))
+  assert m.n == -7 && m.f == 1.5
+  w = round_trip(Wide(a: Int64.from_int(1234567), b: -2.25))
+  assert w.a == Int64.from_int(1234567) && w.b == -2.25
+  pair = round_trip(PointPair(left: Point(x: 1, y: 2), right: Point(x: 5, y: 6)))
+  assert pair.left.x == 1 && pair.left.y == 2
+  assert pair.right.x == 5 && pair.right.y == 6
+  nested = round_trip(Nested(
+    left: Mixed(n: 9, f: 0.25),
+    right: Wide(a: Int64.from_int(-42), b: 8.0),
+  ))
+  assert nested.left.n == 9 && nested.left.f == 0.25
+  assert nested.right.a == Int64.from_int(-42) && nested.right.b == 8.0
+
+  direct = round_trip_direct(Point(x: 8, y: 9))
+  assert direct.x == 8 && direct.y == 9
+  direct_one = round_trip_direct(One(n: 5))
+  assert direct_one.n == 5
+
+  r1 = round_trip_return(Mixed(n: -7, f: 1.5))
+  assert r1.n == -7 && r1.f == 1.5
+  r2 = round_trip_list(Point(x: 3, y: 4))
+  assert r2.x == 3 && r2.y == 4
+  r3 = round_trip_list_return(Point(x: 3, y: 4))
+  assert r3.x == 3 && r3.y == 4
+  print("ok")
+}
+"#;
+    let core = to_core_with_test_box(src);
+    for opt in [OptLevel::None, OptLevel::Default] {
+        let out = compile_with_options(
+            &core,
+            &Entry::Main,
+            true,
+            emela_lir::opt::Options::default(),
+            EmitOptions {
+                opt,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let got = link_and_run(&format!("llvm-any-round-trip-{opt:?}"), &out);
+        assert_eq!(got.code, 0, "{opt:?}: stderr: {}", got.stderr);
+        assert_eq!(got.stdout, "ok\n", "{opt:?}");
+        assert_eq!(got.stderr, "", "{opt:?}");
+    }
+}
+
+const EXPORT_HANDLE_NULL_SAMPLE: &str = r##"
+@external
+type Handle
+
+@export(c, "use_handle_string")
+fn use_handle_string(h: Handle, s: String) -> Int {
+  String.length(s) + 1
+}
+
+fn main() {}
+"##;
+
+const EXPORT_HANDLE_NULL_DRIVER: &str = r#"#include <stdint.h>
+#include <stddef.h>
+#include "emela.h"
+int32_t use_handle_string(void *h, const char *s);
+__attribute__((constructor)) static void before_main(void) {
+  use_handle_string((void *)(uintptr_t)0x1234, NULL);
+}
+"#;
+
+/// A `Handle` argument converted before a failing `String` argument must release its host box
+/// when the later conversion returns NULL and raises the defect.
+#[test]
+fn export_handle_argument_is_released_when_a_later_string_is_null() {
+    let core = to_core(EXPORT_HANDLE_NULL_SAMPLE);
+    let out = compile_with(&core, &Entry::Main, true).unwrap();
+    let got = link_and_run_sources(
+        "llvm-export-handle-null",
+        &out,
+        &[("driver.c", EXPORT_HANDLE_NULL_DRIVER)],
+    );
+    assert_eq!(
+        got.code, 101,
+        "stdout: {} stderr: {}",
+        got.stdout, got.stderr
+    );
+    assert_eq!(
+        got.stderr,
+        "defect: exported function `use_handle_string` was given NULL\n"
+    );
+}
+
+#[test]
+#[ignore = "invoked as a subprocess by export_run_uses_void_repr_and_never_suspends"]
+fn export_run_ir_child() {
+    let core = to_core(EXPORT_SAMPLE);
+    let prepared = prepare(&core);
+    emit(
+        &prepared.lir,
+        &prepared.entry,
+        &prepared.scheduler,
+        &EmitOptions {
+            opt: OptLevel::Default,
+            ..Default::default()
+        },
+    )
+    .expect("emit");
+    assert!(std::env::var_os("EMELA_LLVM_DUMP_PRE").is_some());
+}
+
+/// The export wrapper passes `EM_REPR_VOID` (0) and `suspends = false` (0) to `em_run`: the
+/// thunk always returns 0 after converting and storing the actual result.
+#[test]
+fn export_run_uses_void_repr_and_never_suspends() {
+    let dump = Command::new(std::env::current_exe().unwrap())
+        .arg("--exact")
+        .arg("export_run_ir_child")
+        .arg("--ignored")
+        .arg("--nocapture")
+        .env("EMELA_LLVM_DUMP_PRE", "1")
+        .env("EMELA_LLVM_DUMP", "1")
+        .output()
+        .unwrap();
+    assert!(
+        dump.status.success(),
+        "{}",
+        String::from_utf8_lossy(&dump.stderr)
+    );
+    let ir = String::from_utf8_lossy(&dump.stderr);
+    let run_calls: Vec<&str> = ir
+        .lines()
+        .filter(|line| line.contains("call void @em_run("))
+        .collect();
+    assert!(
+        !run_calls.is_empty(),
+        "no em_run call in the export wrapper"
+    );
+    assert!(
+        run_calls.iter().any(|line| line.contains("i32 0, i32 0)")),
+        "em_run must receive EM_REPR_VOID and suspends=false: {run_calls:?}"
+    );
+}
+
+#[test]
+#[ignore = "invoked as a subprocess by alloc_guard_modes_fold_or_read_runtime_guards"]
+fn alloc_guard_ir_child() {
+    let core = to_core(ALLOC_STATS_SAMPLE);
+    let prepared = prepare(&core);
+    let guard = if std::env::var_os("EMELA_LLVM_TEST_RUNTIME_GUARD").is_some() {
+        AllocGuard::Runtime
+    } else {
+        AllocGuard::Normal
+    };
+    emit(
+        &prepared.lir,
+        &prepared.entry,
+        &prepared.scheduler,
+        &EmitOptions {
+            opt: OptLevel::Default,
+            alloc_guard: guard,
+            profiling: false,
+        },
+    )
+    .expect("emit");
+    assert!(std::env::var_os("EMELA_LLVM_DUMP_PRE").is_some());
+}
+
+/// Normal builds remove the allocator/cell guard loads from the runtime shims; measurement and
+/// ASan builds keep reading the runtime's exported guards.
+#[test]
+fn alloc_guard_modes_fold_or_read_runtime_guards() {
+    let run = |runtime: bool| {
+        let mut cmd = Command::new(std::env::current_exe().unwrap());
+        cmd.arg("--exact")
+            .arg("alloc_guard_ir_child")
+            .arg("--ignored")
+            .arg("--nocapture")
+            .env("EMELA_LLVM_DUMP_PRE", "1");
+        if runtime {
+            cmd.env("EMELA_LLVM_TEST_RUNTIME_GUARD", "1");
+        } else {
+            cmd.env_remove("EMELA_LLVM_TEST_RUNTIME_GUARD");
+        }
+        let dump = cmd.output().unwrap();
+        assert!(
+            dump.status.success(),
+            "{}",
+            String::from_utf8_lossy(&dump.stderr)
+        );
+        String::from_utf8_lossy(&dump.stderr).into_owned()
+    };
+    let normal = run(false);
+    assert!(
+        !normal.contains("emela_rt_alloc_guarded") && !normal.contains("emela_rt_cell_guarded"),
+        "normal build must not load the runtime guards"
+    );
+    let runtime = run(true);
+    assert!(
+        runtime.contains("load i8, ptr @emela_rt_alloc_guarded")
+            && runtime.contains("load i8, ptr @emela_rt_cell_guarded"),
+        "measurement/ASan build must keep the runtime guard loads"
+    );
+}
+
+const METADATA_SAMPLE: &str = r##"
+import Std.Array.{Array}
+
+@external(c, "emela_test_print")
+pure fn print(s: String) -> ()
+
+@external(c, "emela_test_half32")
+pure fn half32(n: UInt) -> UInt
+
+@export(c, "md_echo")
+fn md_echo(s: String) -> Int { String.length(s) }
+
+type Point(x: Int, y: Int)
+enum Mixed {
+  Mix(Float, Int)
+  Other
+}
+
+fn point_at(a: Array[Point], i: Int) -> Point {
+  Array.get(a, i) |> Option.or(Point(x: 0, y: 0))
+}
+
+fn mixed_f(m: Mixed, n: Int) -> Float {
+  if n == 0 {
+    m match {
+      Mix(f, _) -> f
+      Other -> 0.0
+    }
+  } else {
+    mixed_f(m, n - 1)
+  }
+}
+
+fn bump(a: Array[Int], i: Int, v: Int) -> Array[Int] {
+  Array.set(a, i, v)
+}
+
+fn main() {
+  n = Int64.to_int(UInt.to_int64(half32(1)))
+  a = Array.from_list([Point(x: n, y: 2), Point(x: 3, y: 4)])
+  p = point_at(a, n)
+  m = Mix(Float.from_int(n) * 0.5, 2)
+  b = bump(Array.from_list([1, n + 2, 3]), n, 9)
+  print("#{p.x} #{p.y} #{mixed_f(m, n)} #{Option.or(Array.get(b, 1), 0)}")
+}
+"##;
+
+const LOOP_METADATA_SAMPLE: &str = r##"
+@export(c, "md_loop")
+fn md_loop(n: Int) -> Int {
+  loop go(i: 0, s: 0) {
+    if i >= n { s } else { go(i + 1, s + i) }
+  }
+}
+
+fn main() {}
+"##;
+
+const INVARIANT_SAMPLE: &str = r##"
+type Point(x: Int, y: Int)
+
+@external(c, "emela_test_print")
+pure fn print(s: String) -> ()
+
+@external(c, "emela_test_half32")
+pure fn half32(n: UInt) -> UInt
+
+fn opt_total(o: Option[Point], n: Int) -> Int {
+  loop go(i: 0, acc: 0) {
+    if i >= n {
+      acc
+    } else {
+      v = o match {
+        Some(p) -> p.x + p.y
+        None -> 0
+      }
+      go(i + 1, acc + v)
+    }
+  }
+}
+
+fn main() {
+  n = Int64.to_int(UInt.to_int64(half32(5)))
+  o = Some(Point(x: 1, y: 2))
+  print("#{opt_total(o, n)}")
+}
+"##;
+
+#[test]
+#[ignore = "invoked as a subprocess by metadata_is_conservative_and_accurate"]
+fn metadata_pre_ir_child() {
+    let core = to_core(METADATA_SAMPLE);
+    let prepared = emela_lir::prepare::prepare_with_check(
+        &core,
+        &Entry::Main,
+        emela_lir::prepare::Options {
+            optimize: false,
+            ..Default::default()
+        },
+        emela_runtime_c::check::unsupported,
+    )
+    .unwrap();
+    emit(
+        &prepared.lir,
+        &prepared.entry,
+        &prepared.scheduler,
+        &EmitOptions {
+            opt: OptLevel::Default,
+            ..Default::default()
+        },
+    )
+    .expect("emit");
+    assert!(std::env::var_os("EMELA_LLVM_DUMP_PRE").is_some());
+}
+
+#[test]
+#[ignore = "invoked as a subprocess by metadata_branch_weights_avoid_loops"]
+fn loop_metadata_pre_ir_child() {
+    let core = to_core(LOOP_METADATA_SAMPLE);
+    let prepared = emela_lir::prepare::prepare_with_check(
+        &core,
+        &Entry::Main,
+        emela_lir::prepare::Options {
+            optimize: false,
+            ..Default::default()
+        },
+        emela_runtime_c::check::unsupported,
+    )
+    .unwrap();
+    emit(
+        &prepared.lir,
+        &prepared.entry,
+        &prepared.scheduler,
+        &EmitOptions {
+            opt: OptLevel::Default,
+            ..Default::default()
+        },
+    )
+    .expect("emit");
+    assert!(std::env::var_os("EMELA_LLVM_DUMP_PRE").is_some());
+}
+
+#[test]
+#[ignore = "invoked as a subprocess by invariant_descriptor_load_is_folded_or_hoisted"]
+fn invariant_post_ir_child() {
+    let core = to_core(INVARIANT_SAMPLE);
+    let prepared = prepare(&core);
+    emit(
+        &prepared.lir,
+        &prepared.entry,
+        &prepared.scheduler,
+        &EmitOptions {
+            opt: OptLevel::Default,
+            ..Default::default()
+        },
+    )
+    .expect("emit verifies before and after optimisation");
+    assert!(std::env::var_os("EMELA_LLVM_DUMP").is_some());
+}
+
+fn dump_ir(test_name: &str, env_key: &str) -> String {
+    let dump = Command::new(std::env::current_exe().unwrap())
+        .arg("--exact")
+        .arg(test_name)
+        .arg("--ignored")
+        .arg("--nocapture")
+        .env(env_key, "1")
+        .env_remove(if env_key == "EMELA_LLVM_DUMP_PRE" {
+            "EMELA_LLVM_DUMP"
+        } else {
+            "EMELA_LLVM_DUMP_PRE"
+        })
+        .output()
+        .unwrap();
+    assert!(
+        dump.status.success(),
+        "{test_name}: {}",
+        String::from_utf8_lossy(&dump.stderr)
+    );
+    String::from_utf8_lossy(&dump.stderr).into_owned()
+}
+
+struct MetadataIds {
+    tbaa: HashMap<String, String>,
+    invariant: Option<String>,
+    prof: HashMap<(u32, u32), Vec<String>>,
+}
+
+fn parse_metadata_ids(ir: &str) -> MetadataIds {
+    let mut nodes: Vec<(String, String)> = Vec::new();
+    for line in ir.lines() {
+        if let Some((id, node)) = line.split_once(" = ")
+            && id.starts_with('!')
+        {
+            nodes.push((id.to_owned(), node.trim().to_owned()));
+        }
+    }
+    let mut type_ids: HashMap<String, String> = HashMap::new();
+    for (id, node) in &nodes {
+        let Some(inner) = node.strip_prefix("!{").and_then(|s| s.strip_suffix('}')) else {
+            continue;
+        };
+        let parts: Vec<&str> = inner.split(", ").collect();
+        if parts.len() == 3
+            && parts[0].starts_with("!\"")
+            && parts[0].ends_with('"')
+            && parts[1].starts_with('!')
+            && parts[2] == "i64 0"
+        {
+            let name = &parts[0][2..parts[0].len() - 1];
+            type_ids.insert(id.clone(), name.to_owned());
+        }
+    }
+    let mut tbaa = HashMap::new();
+    for (id, node) in &nodes {
+        let Some(inner) = node.strip_prefix("!{").and_then(|s| s.strip_suffix('}')) else {
+            continue;
+        };
+        let parts: Vec<&str> = inner.split(", ").collect();
+        if parts.len() == 3
+            && parts[0].starts_with('!')
+            && parts[0] == parts[1]
+            && parts[2] == "i64 0"
+            && let Some(name) = type_ids.get(parts[0])
+        {
+            tbaa.entry(name.clone()).or_insert_with(|| id.clone());
+        }
+    }
+    let invariant = nodes
+        .iter()
+        .find(|(_, node)| node == "!{}")
+        .map(|(id, _)| id.clone());
+    let mut prof: HashMap<(u32, u32), Vec<String>> = HashMap::new();
+    for (id, node) in &nodes {
+        let Some(inner) = node.strip_prefix("!{").and_then(|s| s.strip_suffix('}')) else {
+            continue;
+        };
+        let parts: Vec<&str> = inner.split(", ").collect();
+        if parts.len() == 3
+            && parts[0] == "!\"branch_weights\""
+            && let (Some(then), Some(else_)) = (
+                parts[1].strip_prefix("i32 ").and_then(|n| n.parse().ok()),
+                parts[2].strip_prefix("i32 ").and_then(|n| n.parse().ok()),
+            )
+        {
+            prof.entry((then, else_)).or_default().push(id.clone());
+        }
+    }
+    MetadataIds {
+        tbaa,
+        invariant,
+        prof,
+    }
+}
+
+fn has_md(line: &str, kind: &str, id: &str) -> bool {
+    let kind = format!("!{kind}");
+    let tokens: Vec<&str> = line
+        .split(|c: char| c.is_whitespace() || c == ',')
+        .filter(|t| !t.is_empty())
+        .collect();
+    tokens
+        .windows(2)
+        .any(|w| w[0] == kind.as_str() && w[1] == id)
+}
+
+fn has_tbaa(line: &str, ids: &MetadataIds, tag: &str) -> bool {
+    has_md(
+        line,
+        "tbaa",
+        ids.tbaa
+            .get(tag)
+            .unwrap_or_else(|| panic!("missing TBAA tag `{tag}`")),
+    )
+}
+
+fn has_invariant_load(line: &str, ids: &MetadataIds) -> bool {
+    let id = ids
+        .invariant
+        .as_deref()
+        .expect("missing empty metadata node for !invariant.load");
+    has_md(line, "invariant.load", id)
+}
+
+fn has_branch_weights(line: &str, ids: &MetadataIds, then: u32, else_: u32) -> bool {
+    if line.contains(&format!(
+        "!prof !{{!\"branch_weights\", i32 {then}, i32 {else_}}}"
+    )) {
+        return true;
+    }
+    ids.prof
+        .get(&(then, else_))
+        .is_some_and(|nodes| nodes.iter().any(|id| has_md(line, "prof", id)))
+}
+
+/// The IR of every function other than the private runtime shims (i.e. direct lowering output).
+fn direct_function_chunks(ir: &str) -> Vec<&str> {
+    let mut chunks = Vec::new();
+    let mut start = None;
+    let mut offset = 0;
+    for line in ir.split_inclusive('\n') {
+        if line.starts_with("define ") {
+            if let Some(s) = start {
+                chunks.push(&ir[s..offset]);
+            }
+            start = Some(offset);
+        }
+        offset += line.len();
+    }
+    if let Some(s) = start {
+        chunks.push(&ir[s..]);
+    }
+    chunks
+        .into_iter()
+        .filter(|chunk| !chunk.lines().next().unwrap_or("").contains("@emela_rt_"))
+        .collect()
+}
+
+fn function_body<'a>(ir: &'a str, name: &str) -> &'a str {
+    let marker = format!("@{name}(");
+    let mut offset = 0;
+    let mut start = None;
+    for line in ir.split_inclusive('\n') {
+        if line.starts_with("define ") && line.contains(&marker) {
+            start = Some(offset);
+            break;
+        }
+        offset += line.len();
+    }
+    let start = match start {
+        Some(start) => start,
+        None => {
+            let defines: Vec<&str> = ir.lines().filter(|l| l.starts_with("define ")).collect();
+            panic!("missing function @{name}; functions: {defines:#?}");
+        }
+    };
+    let rest = &ir[start..];
+    let end = rest.find("\n}\n").map_or(rest.len(), |i| i + 3);
+    &rest[..end]
+}
+
+fn function_with_name<'a>(ir: &'a str, fragment: &str) -> &'a str {
+    for line in ir.lines() {
+        if line.starts_with("define ") && line.contains(fragment) {
+            let marker = line
+                .split('@')
+                .nth(1)
+                .and_then(|s| s.split('(').next())
+                .unwrap();
+            return function_body(ir, marker);
+        }
+    }
+    let defines: Vec<&str> = ir.lines().filter(|l| l.starts_with("define ")).collect();
+    panic!("missing function containing `{fragment}`; functions: {defines:#?}");
+}
+
+#[test]
+fn metadata_is_conservative_and_accurate() {
+    let ir = dump_ir("metadata_pre_ir_child", "EMELA_LLVM_DUMP_PRE");
+    let ids = parse_metadata_ids(&ir);
+    for tag in [
+        "emela-static",
+        "emela-heap-header",
+        "emela-heap-slot",
+        "emela-stack",
+        "emela-mutable-global",
+    ] {
+        assert!(
+            ids.tbaa.contains_key(tag),
+            "missing TBAA category `{tag}`:\n{}",
+            ids.tbaa.keys().cloned().collect::<Vec<_>>().join(", ")
+        );
+    }
+    assert!(ids.invariant.is_some(), "missing !invariant.load node");
+
+    // Normal alloc-guard rewriting removes the guards but keeps all metadata.
+    assert!(
+        !ir.contains("emela_rt_alloc_guarded") && !ir.contains("emela_rt_cell_guarded"),
+        "normal build must not keep the runtime guards"
+    );
+
+    // Descriptor field loads: static, immutable -> Static TBAA + !invariant.load.
+    let alloc = function_body(&ir, "emela_rt_alloc");
+    for line in alloc.lines() {
+        if line.contains("load i32, ptr %desc")
+            || (line.contains("load i32, ptr %p1") && line.contains("nfields"))
+        {
+            assert!(has_tbaa(line, &ids, "emela-static"), "line: {line}");
+            assert!(has_invariant_load(line, &ids), "line: {line}");
+        }
+    }
+    let tag_fn = function_body(&ir, "emela_rt_tag");
+    let tag_field = tag_fn
+        .lines()
+        .find(|l| l.contains("load i32, ptr %p11"))
+        .expect("descriptor tag load");
+    assert!(has_tbaa(tag_field, &ids, "emela-static"), "{tag_field}");
+    assert!(has_invariant_load(tag_field, &ids), "{tag_field}");
+    let header_desc = tag_fn
+        .lines()
+        .find(|l| l.contains("load ptr, ptr %p10"))
+        .expect("header desc load");
+    assert!(
+        has_tbaa(header_desc, &ids, "emela-heap-header"),
+        "{header_desc}"
+    );
+    assert!(!has_invariant_load(header_desc, &ids), "{header_desc}");
+
+    // Header fields (rc/aux/desc and the recycled next pointer) are all one HeapHeader tag.
+    let dup = function_body(&ir, "emela_rt_dup");
+    for line in dup
+        .lines()
+        .filter(|l| l.contains("load i32, ptr %o") || l.contains("store i32 %rc1, ptr %o"))
+    {
+        assert!(has_tbaa(line, &ids, "emela-heap-header"), "{line}");
+        assert!(!has_invariant_load(line, &ids), "{line}");
+    }
+    for line in alloc
+        .lines()
+        .filter(|l| l.contains("load ptr, ptr %o") || l.contains("store ptr %desc, ptr %p2"))
+    {
+        assert!(has_tbaa(line, &ids, "emela-heap-header"), "{line}");
+        assert!(!has_invariant_load(line, &ids), "{line}");
+    }
+
+    // Heap slots, arrays and heap boxes: one HeapSlot tag (no Float/Int64 split).
+    let array_size = function_body(&ir, "emela_rt_array_size");
+    let len = array_size
+        .lines()
+        .find(|l| l.contains("load i64, ptr %p20"))
+        .expect("array length load");
+    assert!(has_tbaa(len, &ids, "emela-heap-slot"), "{len}");
+    assert!(!has_invariant_load(len, &ids), "{len}");
+    assert!(
+        ir.lines()
+            .any(|l| l.contains("load double") && has_tbaa(l, &ids, "emela-heap-slot")),
+        "expected a Float view loaded with the shared HeapSlot tag"
+    );
+    assert!(
+        ir.lines()
+            .any(|l| l.contains("load double") && has_tbaa(l, &ids, "emela-stack")),
+        "expected a Float local loaded with the shared Stack tag"
+    );
+    assert!(
+        ir.lines()
+            .any(|l| l.contains("store i64") && has_tbaa(l, &ids, "emela-heap-slot")),
+        "expected an i64 heap slot store with the shared HeapSlot tag"
+    );
+
+    // Stack alloca (the const shim's temporary) is Stack and never invariant.
+    let const_enter = function_body(&ir, "emela_rt_const_enter_pair");
+    let tmp = const_enter
+        .lines()
+        .find(|l| l.contains("load i64, ptr %tmp"))
+        .expect("const temp load");
+    assert!(has_tbaa(tmp, &ids, "emela-stack"), "{tmp}");
+    assert!(!has_invariant_load(tmp, &ids), "{tmp}");
+
+    // em_const cell fields are mutable globals and never invariant.
+    for line in const_enter.lines().filter(|l| {
+        l.contains("load i32, ptr %c")
+            || l.contains("load i64, ptr %p8")
+            || l.contains("load i8, ptr %p9")
+    }) {
+        assert!(has_tbaa(line, &ids, "emela-mutable-global"), "{line}");
+        assert!(!has_invariant_load(line, &ids), "{line}");
+    }
+    // em_bins, em_live, em_suspending are mutable globals and never invariant.
+    for body in [&alloc, function_body(&ir, "emela_rt_suspending")] {
+        for line in body.lines().filter(|l| {
+            (l.contains("load") || l.contains("store"))
+                && (l.contains("ptr @em_bins")
+                    || l.contains("load ptr, ptr %bin")
+                    || l.contains("ptr @em_live")
+                    || l.contains("ptr @em_suspending"))
+        }) {
+            assert!(has_tbaa(line, &ids, "emela-mutable-global"), "{line}");
+            assert!(!has_invariant_load(line, &ids), "{line}");
+        }
+    }
+
+    // Conservative omissions: a closure may be static or heap, and string/bytes data may be a
+    // static literal or heap object, so those loads carry no TBAA and no invariant metadata.
+    let closure_fn = function_body(&ir, "emela_rt_closure_fn");
+    let fn_load = closure_fn
+        .lines()
+        .find(|l| l.contains("load ptr, ptr %p14"))
+        .expect("closure fn load");
+    assert!(!fn_load.contains("!tbaa"), "{fn_load}");
+    assert!(!has_invariant_load(fn_load, &ids), "{fn_load}");
+    let bytes_get = function_body(&ir, "emela_rt_bytes_get_or");
+    for line in bytes_get
+        .lines()
+        .filter(|l| l.contains("load i64, ptr %p19") || l.contains("load i8, ptr %p"))
+    {
+        assert!(!line.contains("!tbaa"), "{line}");
+        assert!(!has_invariant_load(line, &ids), "{line}");
+    }
+
+    // !invariant.load is present only on the four immutable descriptor field loads in the shims.
+    let invariant_lines: Vec<&str> = ir.lines().filter(|l| has_invariant_load(l, &ids)).collect();
+    assert_eq!(
+        invariant_lines.len(),
+        4,
+        "only descriptor field loads may be invariant:\n{}",
+        invariant_lines.join("\n")
+    );
+    for line in &invariant_lines {
+        assert!(has_tbaa(line, &ids, "emela-static"), "{line}");
+        assert!(
+            line.contains("ptr %desc")
+                || line.contains("ptr %p1")
+                || line.contains("ptr %p11")
+                || line.contains("ptr %p13"),
+            "unexpected invariant load: {line}"
+        );
+    }
+
+    // Direct lowering: stack locals use Stack, heap slots use HeapSlot, and mutable export/defect
+    // globals use MutableGlobal; none of them is invariant.
+    let main_fn = function_with_name(&ir, "main");
+    assert!(
+        main_fn
+            .lines()
+            .any(|l| l.contains("store") && has_tbaa(l, &ids, "emela-stack")),
+        "expected Stack stores in main"
+    );
+    assert!(
+        main_fn
+            .lines()
+            .any(|l| l.contains("load") && has_tbaa(l, &ids, "emela-stack")),
+        "expected Stack loads in main"
+    );
+    for line in main_fn.lines().filter(|l| has_tbaa(l, &ids, "emela-stack")) {
+        assert!(!has_invariant_load(line, &ids), "{line}");
+    }
+    let echo = function_with_name(&ir, "md_echo");
+    for line in echo.lines().filter(|l| {
+        l.contains("ptr @em_defect")
+            || l.contains("ptr @em_failure")
+            || l.contains("xr")
+            || l.contains("xa")
+    }) {
+        if line.contains("load") || line.contains("store") {
+            assert!(
+                has_tbaa(line, &ids, "emela-mutable-global"),
+                "export global access must be MutableGlobal: {line}"
+            );
+            assert!(!has_invariant_load(line, &ids), "{line}");
+        }
+    }
+
+    // Direct lowering branch weights: the Array.get bounds branches and export null check use
+    // cold-then weights; the Array.set copy slow path uses the runtime-slow-path weights.
+    let direct = direct_function_chunks(&ir);
+    assert!(
+        direct.iter().any(|chunk| chunk
+            .lines()
+            .any(|l| l.contains("br i1") && has_branch_weights(l, &ids, 1, 16))),
+        "expected direct lowering cold-then branch weights"
+    );
+    assert!(
+        direct.iter().any(|chunk| chunk
+            .lines()
+            .any(|l| l.contains("br i1") && has_branch_weights(l, &ids, 4, 1))),
+        "Array.set slow-path branch must carry runtime-slow weights"
+    );
+    let echo_fns: Vec<&str> = direct
+        .iter()
+        .copied()
+        .filter(|chunk| chunk.contains("md_echo"))
+        .collect();
+    assert!(
+        echo_fns.iter().any(|chunk| chunk
+            .lines()
+            .any(|l| l.contains("br i1") && has_branch_weights(l, &ids, 1, 16))),
+        "export null check branch must carry cold-then weights"
+    );
+}
+
+#[test]
+fn metadata_branch_weights_avoid_loops() {
+    let ir = dump_ir("loop_metadata_pre_ir_child", "EMELA_LLVM_DUMP_PRE");
+    let loop_fn = function_with_name(&ir, "md_loop_go");
+    let branches: Vec<&str> = loop_fn.lines().filter(|l| l.contains("br i1")).collect();
+    assert!(
+        !branches.is_empty(),
+        "expected the loop condition branch in md_loop:\n{loop_fn}"
+    );
+    for branch in &branches {
+        assert!(
+            !branch.contains("!prof"),
+            "loop/conditional branch must not get invented weights: {branch}"
+        );
+    }
+}
+
+#[test]
+fn invariant_descriptor_load_is_folded_or_hoisted() {
+    let ir = dump_ir("invariant_post_ir_child", "EMELA_LLVM_DUMP");
+    // The optimised module still verifies (the child's emit succeeded), the tag shim is inlined,
+    // and the invariant descriptor tag load is hoisted out of the loop (or folded away).
+    assert!(
+        !ir.contains("call i32 @emela_rt_tag"),
+        "the tag shim should be inlined in optimized IR"
+    );
+    let func = function_body(&ir, "e0_main_entry");
+    let invariant_loads: Vec<&str> = func
+        .lines()
+        .filter(|l| l.contains("!invariant.load"))
+        .collect();
+    assert!(
+        invariant_loads.len() <= 1,
+        "expected descriptor loads to be folded or hoisted, remaining:\n{}",
+        invariant_loads.join("\n")
+    );
+    if let Some(load) = invariant_loads.first() {
+        assert!(
+            load.contains("load i32"),
+            "unexpected invariant load: {load}"
+        );
+        let load_pos = func
+            .lines()
+            .position(|l| l.contains("!invariant.load"))
+            .unwrap();
+        if let Some(loop_phi_pos) = func.lines().position(|l| l.contains(" = phi i32 ")) {
+            assert!(
+                load_pos < loop_phi_pos,
+                "the invariant descriptor load must be hoisted before the loop header:\n{func}"
+            );
+        }
+    }
+}
+
+/// The bitcode of `lir` parsed by LLVM, as textual IR. Parsing also validates the bitcode.
+fn parse_bitcode_ir(bitcode: &[u8]) -> String {
+    let context = inkwell::context::Context::create();
+    let buffer =
+        inkwell::memory_buffer::MemoryBuffer::create_from_memory_range_copy(bitcode, "program.bc");
+    let module = inkwell::module::Module::parse_bitcode_from_buffer(&buffer, &context)
+        .expect("LLVM parses the emitted bitcode");
+    module.print_to_string().to_string()
+}
+
+/// `emit_bitcode` writes a valid bitcode module with the native target triple and data layout at
+/// every optimisation level, and the `compile*` output carries the same bitcode.
+#[test]
+fn bitcode_has_magic_target_triple_and_data_layout() {
+    inkwell::targets::Target::initialize_native(&inkwell::targets::InitializationConfig::default())
+        .unwrap();
+    let triple = inkwell::targets::TargetMachine::get_default_triple();
+    let triple_text = triple.as_str().to_str().unwrap().to_owned();
+    let machine = inkwell::targets::Target::from_triple(&triple)
+        .unwrap()
+        .create_target_machine(
+            &triple,
+            "",
+            "",
+            inkwell::OptimizationLevel::None,
+            inkwell::targets::RelocMode::PIC,
+            inkwell::targets::CodeModel::Default,
+        )
+        .unwrap();
+    let layout_text = machine
+        .get_target_data()
+        .get_data_layout()
+        .as_str()
+        .to_str()
+        .unwrap()
+        .to_owned();
+
+    let core = to_core(IR_SAMPLE);
+    let prepared = prepare(&core);
+    for opt in [
+        OptLevel::None,
+        OptLevel::Less,
+        OptLevel::Default,
+        OptLevel::Aggressive,
+    ] {
+        let bitcode = emit_bitcode(
+            &prepared.lir,
+            &prepared.entry,
+            &prepared.scheduler,
+            &EmitOptions {
+                opt,
+                ..Default::default()
+            },
+        )
+        .unwrap_or_else(|e| panic!("emit_bitcode ({opt:?}) failed: {e}"));
+        assert!(bitcode.starts_with(b"BC\xc0\xde"), "{opt:?}: bitcode magic");
+        let context = inkwell::context::Context::create();
+        let buffer = inkwell::memory_buffer::MemoryBuffer::create_from_memory_range_copy(
+            &bitcode,
+            "program.bc",
+        );
+        let module = inkwell::module::Module::parse_bitcode_from_buffer(&buffer, &context)
+            .unwrap_or_else(|e| panic!("LLVM parses bitcode ({opt:?}): {e}"));
+        assert_eq!(module.get_triple().as_str().to_str().unwrap(), triple_text);
+        assert_eq!(
+            module.get_data_layout().as_str().to_str().unwrap(),
+            layout_text
+        );
+    }
+
+    let out = compile_with_options(
+        &core,
+        &Entry::Main,
+        true,
+        emela_lir::opt::Options::default(),
+        EmitOptions {
+            opt: OptLevel::Default,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(out.object.starts_with(b"\x7fELF"));
+    assert!(out.bitcode.starts_with(b"BC\xc0\xde"));
+    // `emit_output` is the same source of both outputs as `compile_with_options`.
+    let both = emit_output(
+        &prepared.lir,
+        &prepared.entry,
+        &prepared.scheduler,
+        &EmitOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(both.object, out.object);
+    assert_eq!(both.bitcode, out.bitcode);
+}
+
+/// `assign-guid` and `embed-bitcode<thinlto;emit-summary>` put a ThinLTO summary index in the
+/// bitcode. `llvm-bcanalyzer` and `llvm-dis` confirm the block when they are installed.
+#[test]
+fn bitcode_carries_a_thinlto_module_summary() {
+    let core = to_core(IR_SAMPLE);
+    let prepared = prepare(&core);
+    let bitcode = emit_bitcode(
+        &prepared.lir,
+        &prepared.entry,
+        &prepared.scheduler,
+        &EmitOptions::default(),
+    )
+    .unwrap();
+    let dir = test_dir().join(format!("bitcode-summary-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("main.bc");
+    std::fs::write(&path, &bitcode).unwrap();
+
+    if let Ok(out) = Command::new("llvm-bcanalyzer")
+        .arg("-dump")
+        .arg(&path)
+        .output()
+    {
+        if out.status.success() {
+            let text = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                text.contains("GLOBALVAL_SUMMARY_BLOCK"),
+                "the bitcode has no module summary block:\n{text}"
+            );
+        } else {
+            eprintln!(
+                "skipping llvm-bcanalyzer check: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    } else {
+        eprintln!("skipping llvm-bcanalyzer check: tool not found");
+    }
+    if let Ok(out) = Command::new("llvm-dis")
+        .arg("-o")
+        .arg("-")
+        .arg(&path)
+        .output()
+    {
+        if out.status.success() {
+            let text = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                text.contains("^0 = module:"),
+                "the bitcode disassembly has no module summary:\n{text}"
+            );
+            assert!(text.contains("!guid"), "the bitcode has no GUID metadata");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The bitcode of the program links with the fixed runtime C and a host C helper in one
+/// `clang -flto=thin` invocation, and the executable runs with the leak check.
+#[test]
+fn bitcode_links_with_clang_thin_lto() {
+    let clang_available = Command::new("clang")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if !clang_available {
+        eprintln!("skipping: clang is not available");
+        return;
+    }
+    let main = r#"
+@external(c, "emela_test_print")
+pure fn print(s: String) -> ()
+
+fn main() {
+  print("thinlto")
+  ()
+}
+"#;
+    let core = to_core(main);
+    let prepared = prepare(&core);
+    let bitcode = emit_bitcode(
+        &prepared.lir,
+        &prepared.entry,
+        &prepared.scheduler,
+        &EmitOptions::default(),
+    )
+    .unwrap();
+    let dir = test_dir().join(format!("bitcode-thinlto-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    write_runtime_sources(&dir);
+    std::fs::write(dir.join("helper.c"), HELPER).unwrap();
+    std::fs::write(dir.join("main.bc"), &bitcode).unwrap();
+    let built = Command::new("clang")
+        .args([
+            "-std=c11",
+            "-O2",
+            "-ffp-contract=off",
+            "-fno-strict-aliasing",
+            "-pthread",
+            "-I.",
+            "-flto=thin",
+            "-o",
+            "main",
+            "main.bc",
+            emela_runtime_c::RUNTIME_C_FILE,
+            "helper.c",
+            "-lm",
+        ])
+        .current_dir(&dir)
+        .output()
+        .expect("start clang");
+    assert!(
+        built.status.success(),
+        "clang -flto=thin failed: {}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    let ran = Command::new(dir.join("main"))
+        .env("EMELA_LEAK_CHECK", "1")
+        .output()
+        .expect("run linked program");
+    let stdout = String::from_utf8_lossy(&ran.stdout);
+    let stderr = String::from_utf8_lossy(&ran.stderr);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(ran.status.success(), "stdout: {stdout}\nstderr: {stderr}");
+    assert_eq!(stdout, "thinlto\n");
+}
+
+/// The bitcode path keeps the runtime allocation guard loads for measurement/ASan builds and
+/// folds them for normal builds, as the object path does.
+#[test]
+fn bitcode_respects_alloc_guard_modes() {
+    let core = to_core(ALLOC_STATS_SAMPLE);
+    let prepared = prepare(&core);
+    for opt in [OptLevel::None, OptLevel::Default] {
+        let normal = emit_bitcode(
+            &prepared.lir,
+            &prepared.entry,
+            &prepared.scheduler,
+            &EmitOptions {
+                opt,
+                alloc_guard: AllocGuard::Normal,
+                profiling: false,
+            },
+        )
+        .unwrap();
+        let runtime = emit_bitcode(
+            &prepared.lir,
+            &prepared.entry,
+            &prepared.scheduler,
+            &EmitOptions {
+                opt,
+                alloc_guard: AllocGuard::Runtime,
+                profiling: false,
+            },
+        )
+        .unwrap();
+        let normal_ir = parse_bitcode_ir(&normal);
+        let runtime_ir = parse_bitcode_ir(&runtime);
+        assert!(
+            !normal_ir.contains("emela_rt_alloc_guarded")
+                && !normal_ir.contains("emela_rt_cell_guarded"),
+            "{opt:?}: normal bitcode keeps runtime guard loads:\n{normal_ir}"
+        );
+        assert!(
+            runtime_ir.contains("@emela_rt_alloc_guarded")
+                && runtime_ir.contains("load i8, ptr @emela_rt_alloc_guarded"),
+            "{opt:?}: runtime bitcode lost the alloc guard load:\n{runtime_ir}"
+        );
+        assert!(
+            runtime_ir.contains("@emela_rt_cell_guarded")
+                && runtime_ir.contains("load i8, ptr @emela_rt_cell_guarded"),
+            "{opt:?}: runtime bitcode lost the cell guard load:\n{runtime_ir}"
+        );
     }
 }

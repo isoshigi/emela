@@ -1,4 +1,5 @@
-//! Array element lowering for the direct LLVM backend, driven by `emela_lir::ArrayElementForm`.
+//! Array element lowering for the direct LLVM backend, driven by
+//! `emela_lir::ArrayElementForm`.
 //!
 //! The shared form decides whether an array stores one-word elements or inline all-scalar
 //! records/tuples (`value_size = 8 * slots`, `refs[0] = false`). The fixed C runtime uses the same
@@ -9,18 +10,19 @@
 
 use emela_core::{Type, TypeId};
 use emela_lir::{ArrayElementForm, ArrayElementLayout, Repr};
+use inkwell::values::GlobalValue;
 
-use crate::nir::abi::{RuntimeFn as Rt, RuntimeGlobal as Rg};
-use crate::nir::layout::{self, DescKey};
-use crate::nir::{AggId, CmpOp, DataId, IntBinOp, Op, Scalar, Ty, Value};
+use crate::abi::{RuntimeFn as Rt, RuntimeGlobal as Rg};
+use crate::layout::{self, DescKey};
+use crate::types::{AggId, CmpOp, IntBinOp, Scalar};
 
 use super::*;
 
-impl<'m> Lowerer<'m> {
+impl<'ctx, 'm, 'v> Lowerer<'ctx, 'm, 'v> {
     /// The element form the LLVM lowering uses for `array_ty`.
     ///
     /// The shared form is the answer for the type. A nested aggregate can be copied as a flat
-    /// sequence of slots only when the backend holds that aggregate by value as flattened SSA
+    /// sequence of slots only when the backend holds that aggregate by value as flattened
     /// leaves; a boxed record stores nested fields as references, so that case keeps one-word
     /// elements.
     pub(super) fn array_element_form(&self, array_ty: TypeId) -> ArrayElementForm {
@@ -47,10 +49,14 @@ impl<'m> Lowerer<'m> {
     }
 
     /// The address of the array descriptor for a value of array type `dst_ty`.
-    pub(super) fn array_desc_for(&mut self, cx: &mut Cx<'_>, dst_ty: Option<TypeId>) -> Value {
+    pub(super) fn array_desc_for(
+        &mut self,
+        cx: &mut Cx<'_, 'ctx, 'v, 'm>,
+        dst_ty: Option<TypeId>,
+    ) -> Value<'ctx> {
         let Some(ty) = dst_ty else {
             let g = self.runtime_global(Rg::DescArrayVal);
-            return Value::Local(cx.fb.ins(Ty::Ptr, Op::AddrOfExtern(g)));
+            return Value::Local(cx.fb.data(g));
         };
         match self.array_element_form(ty) {
             ArrayElementForm::Word { refs } => {
@@ -59,8 +65,8 @@ impl<'m> Lowerer<'m> {
                 } else {
                     Rg::DescArrayVal
                 };
-                let e = self.runtime_global(g);
-                Value::Local(cx.fb.ins(Ty::Ptr, Op::AddrOfExtern(e)))
+                let g = self.runtime_global(g);
+                Value::Local(cx.fb.data(g))
             }
             ArrayElementForm::Inline(layout) => {
                 let form = ArrayElementForm::Inline(layout);
@@ -81,7 +87,7 @@ impl<'m> Lowerer<'m> {
     }
 
     /// The descriptor of the box of one inline element.
-    pub(super) fn array_elem_desc(&mut self, layout: &ArrayElementLayout) -> DataId {
+    pub(super) fn array_elem_desc(&mut self, layout: &ArrayElementLayout) -> GlobalValue<'ctx> {
         let meta = emela_runtime_c::abi::array_element_descriptor(&ArrayElementForm::Inline(
             layout.clone(),
         ))
@@ -100,9 +106,9 @@ impl<'m> Lowerer<'m> {
 
     pub(super) fn array_elem_desc_value(
         &mut self,
-        cx: &mut Cx<'_>,
+        cx: &mut Cx<'_, 'ctx, 'v, 'm>,
         layout: &ArrayElementLayout,
-    ) -> Value {
+    ) -> Value<'ctx> {
         let d = self.array_elem_desc(layout);
         Value::Local(cx.fb.data(d))
     }
@@ -111,8 +117,8 @@ impl<'m> Lowerer<'m> {
     /// index * stride_bytes` (slot 0 of the array holds its length).
     pub(super) fn array_elem_ptr(
         &mut self,
-        cx: &mut Cx<'_>,
-        arr: Value,
+        cx: &mut Cx<'_, 'ctx, 'v, 'm>,
+        arr: Value<'ctx>,
         index: LocalId,
         stride_bytes: u32,
     ) -> LocalId {
@@ -136,7 +142,7 @@ impl<'m> Lowerer<'m> {
     }
 
     /// The payload bytes of a boxed reference (`obj + SLOT_OFFSET`).
-    pub(super) fn box_payload(&mut self, cx: &mut Cx<'_>, obj: LocalId) -> LocalId {
+    pub(super) fn box_payload(&mut self, cx: &mut Cx<'_, 'ctx, 'v, 'm>, obj: LocalId) -> LocalId {
         let off = cx.fb.i64(emela_runtime_c::abi::SLOT_OFFSET as i64);
         cx.fb.ptr_add(Value::Local(obj), Value::Local(off))
     }
@@ -144,7 +150,7 @@ impl<'m> Lowerer<'m> {
     /// Copies `words` 8-byte slots from `src + src_off` to `dst + dst_off`.
     pub(super) fn copy_words(
         &mut self,
-        cx: &mut Cx<'_>,
+        cx: &mut Cx<'_, 'ctx, 'v, 'm>,
         src: LocalId,
         src_off: i64,
         dst: LocalId,
@@ -153,51 +159,75 @@ impl<'m> Lowerer<'m> {
     ) {
         for k in 0..words {
             let off = (k * 8) as i64;
-            let w = cx.fb.load(Scalar::I64, Value::Local(src), src_off + off);
-            cx.fb.store(
+            let w = cx.fb.load_with(
+                Scalar::I64,
+                Value::Local(src),
+                src_off + off,
+                LoadMeta::tagged(TbaaTag::HeapSlot),
+            );
+            cx.fb.store_with(
                 Scalar::I64,
                 Value::Local(dst),
                 dst_off + off,
                 Value::Local(w),
+                StoreMeta::tagged(TbaaTag::HeapSlot),
             );
         }
     }
 
-    /// Writes the scalar leaves of by-value aggregate `val` to `dst + dst_off` as 8-byte words.
+    /// Writes the scalar leaves of by-value aggregate `val` to `dst` as 8-byte words.
+    /// `tag` names the destination storage (a heap array element or a stack byte slot).
     pub(super) fn store_agg_bytes(
         &mut self,
-        cx: &mut Cx<'_>,
+        cx: &mut Cx<'_, 'ctx, 'v, 'm>,
         id: AggId,
         val: LocalId,
         dst: LocalId,
+        tag: TbaaTag,
     ) {
         let leaves = self.values.get(id).leaves.clone();
         for (i, &s) in leaves.iter().enumerate() {
             let leaf = cx.fb.agg_get(s.ty(), Value::Local(val), i as u32);
             let w = self.leaf_to_word(cx, Value::Local(leaf), s);
-            cx.fb.store(
+            cx.fb.store_with(
                 Scalar::I64,
                 Value::Local(dst),
                 (i * 8) as i64,
                 Value::Local(w),
+                StoreMeta::tagged(tag),
             );
         }
     }
 
     /// Materializes by-value aggregate `val` into a fresh stack slot and returns its address.
-    pub(super) fn agg_to_bytes(&mut self, cx: &mut Cx<'_>, id: AggId, val: LocalId) -> LocalId {
+    pub(super) fn agg_to_bytes(
+        &mut self,
+        cx: &mut Cx<'_, 'ctx, 'v, 'm>,
+        id: AggId,
+        val: LocalId,
+    ) -> LocalId {
         let slots = self.values.get(id).slots();
         let slot = cx.fb.stack_slot((slots * 8) as u32, 8);
-        self.store_agg_bytes(cx, id, val, slot);
+        self.store_agg_bytes(cx, id, val, slot, TbaaTag::Stack);
         slot
     }
 
     /// Reads a by-value aggregate of `id` from the 8-byte words at `ptr`.
-    pub(super) fn load_bytes_agg(&mut self, cx: &mut Cx<'_>, id: AggId, ptr: LocalId) -> LocalId {
+    pub(super) fn load_bytes_agg(
+        &mut self,
+        cx: &mut Cx<'_, 'ctx, 'v, 'm>,
+        id: AggId,
+        ptr: LocalId,
+    ) -> LocalId {
         let leaves = self.values.get(id).leaves.clone();
         let mut out = Vec::with_capacity(leaves.len());
         for (i, &s) in leaves.iter().enumerate() {
-            let w = cx.fb.load(Scalar::I64, Value::Local(ptr), (i * 8) as i64);
+            let w = cx.fb.load_with(
+                Scalar::I64,
+                Value::Local(ptr),
+                (i * 8) as i64,
+                LoadMeta::tagged(TbaaTag::HeapSlot),
+            );
             out.push(Value::Local(self.word_to_leaf(cx, Value::Local(w), s)));
         }
         cx.fb.agg(id, out)
@@ -207,7 +237,7 @@ impl<'m> Lowerer<'m> {
     /// `dst` as the inline element layout's 8-byte slots.
     pub(super) fn store_operand_bytes(
         &mut self,
-        cx: &mut Cx<'_>,
+        cx: &mut Cx<'_, 'ctx, 'v, 'm>,
         layout: &ArrayElementLayout,
         o: &Operand,
         dst: LocalId,
@@ -215,7 +245,7 @@ impl<'m> Lowerer<'m> {
         let ty = Self::operand_ty(cx.f, o);
         let val = self.operand_value(cx, o);
         if let Some(id) = self.values.agg(ty) {
-            self.store_agg_bytes(cx, id, val, dst);
+            self.store_agg_bytes(cx, id, val, dst, TbaaTag::HeapSlot);
         } else {
             let payload = self.box_payload(cx, val);
             self.copy_words(cx, payload, 0, dst, 0, layout.slots());
@@ -223,7 +253,11 @@ impl<'m> Lowerer<'m> {
     }
 
     /// A pointer to the bytes of operand `o` for a runtime `_agg` call.
-    pub(super) fn operand_bytes_pointer(&mut self, cx: &mut Cx<'_>, o: &Operand) -> LocalId {
+    pub(super) fn operand_bytes_pointer(
+        &mut self,
+        cx: &mut Cx<'_, 'ctx, 'v, 'm>,
+        o: &Operand,
+    ) -> LocalId {
         let ty = Self::operand_ty(cx.f, o);
         let val = self.operand_value(cx, o);
         if let Some(id) = self.values.agg(ty) {
@@ -236,7 +270,7 @@ impl<'m> Lowerer<'m> {
     /// Allocates a box of an inline element copying the bytes at `bytes`.
     pub(super) fn box_bytes(
         &mut self,
-        cx: &mut Cx<'_>,
+        cx: &mut Cx<'_, 'ctx, 'v, 'm>,
         layout: &ArrayElementLayout,
         bytes: LocalId,
     ) -> LocalId {
@@ -252,7 +286,7 @@ impl<'m> Lowerer<'m> {
     /// `ArrayGetOr` for an inline element.
     pub(super) fn array_get_or_inline(
         &mut self,
-        cx: &mut Cx<'_>,
+        cx: &mut Cx<'_, 'ctx, 'v, 'm>,
         dst: VarId,
         layout: &ArrayElementLayout,
         args: &[Operand],
@@ -272,11 +306,15 @@ impl<'m> Lowerer<'m> {
             let in_b = cx.fb.block();
             let out_b = cx.fb.block();
             let end_b = cx.fb.block();
-            cx.fb.br_if(Value::Local(neg), out_b, check_b);
+            cx.fb
+                .br_if_weighted(Value::Local(neg), out_b, check_b, COLD_THEN);
             cx.fb.at(check_b);
-            let len = cx
-                .fb
-                .load(Scalar::I64, Value::Local(arr), layout::slot_offset(0));
+            let len = cx.fb.load_with(
+                Scalar::I64,
+                Value::Local(arr),
+                layout::slot_offset(0),
+                LoadMeta::tagged(TbaaTag::HeapSlot),
+            );
             let idx64 = cx.fb.convert(Scalar::I64, Value::Local(idx));
             let hi = cx.fb.cmp(
                 CmpOp::Uge,
@@ -284,7 +322,8 @@ impl<'m> Lowerer<'m> {
                 Value::Local(idx64),
                 Value::Local(len),
             );
-            cx.fb.br_if(Value::Local(hi), out_b, in_b);
+            cx.fb
+                .br_if_weighted(Value::Local(hi), out_b, in_b, COLD_THEN);
             cx.fb.at(in_b);
             let ptr = self.array_elem_ptr(cx, Value::Local(arr), idx64, layout.size as u32);
             let loaded = self.load_bytes_agg(cx, id, ptr);
@@ -318,7 +357,7 @@ impl<'m> Lowerer<'m> {
     /// `ArrayLoadUnchecked` for an inline element.
     pub(super) fn array_load_unchecked_inline(
         &mut self,
-        cx: &mut Cx<'_>,
+        cx: &mut Cx<'_, 'ctx, 'v, 'm>,
         dst: VarId,
         layout: &ArrayElementLayout,
         args: &[Operand],
@@ -342,19 +381,25 @@ impl<'m> Lowerer<'m> {
             self.copy_to(cx, dst, Value::Local(boxed));
         }
     }
+
     /// The defect check and next-iteration step after an `ArrayMapRange` element has been
     /// stored. A defect from the closure shortens the array to the elements already written and
     /// releases it; otherwise `i` advances and the loop continues at `head`.
     pub(super) fn array_map_range_after_store(
         &mut self,
-        cx: &mut Cx<'_>,
+        cx: &mut Cx<'_, 'ctx, 'v, 'm>,
         arr: LocalId,
         i: LocalId,
-        head: crate::nir::BlockId,
-        end_b: crate::nir::BlockId,
+        head: BlockId,
+        end_b: BlockId,
     ) {
         let g = self.global(cx, Rg::Defect);
-        let def = cx.fb.load(Scalar::Ptr, Value::Local(g), 0);
+        let def = cx.fb.load_with(
+            Scalar::Ptr,
+            Value::Local(g),
+            0,
+            LoadMeta::tagged(TbaaTag::MutableGlobal),
+        );
         let null = cx.fb.null();
         let is_def = cx.fb.cmp(
             CmpOp::Ne,
@@ -364,13 +409,15 @@ impl<'m> Lowerer<'m> {
         );
         let defect_b = cx.fb.block();
         let next_b = cx.fb.block();
-        cx.fb.br_if(Value::Local(is_def), defect_b, next_b);
+        cx.fb
+            .br_if_weighted(Value::Local(is_def), defect_b, next_b, COLD_THEN);
         cx.fb.at(defect_b);
-        cx.fb.store(
+        cx.fb.store_with(
             Scalar::I64,
             Value::Local(arr),
             layout::slot_offset(0),
             Value::Local(i),
+            StoreMeta::tagged(TbaaTag::HeapSlot),
         );
         self.ext_void(cx, Rt::Drop, vec![Value::Local(arr)]);
         cx.fb.br(end_b);
@@ -382,7 +429,7 @@ impl<'m> Lowerer<'m> {
             Value::Local(i),
             Value::Local(one),
         );
-        cx.fb.op(vec![i], Op::Copy(Value::Local(next)));
+        cx.fb.assign(i, Value::Local(next));
         cx.fb.br(head);
     }
 }

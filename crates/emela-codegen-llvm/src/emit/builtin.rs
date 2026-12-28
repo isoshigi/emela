@@ -1,16 +1,17 @@
-//! Lowering of LIR `Builtin` operations to NIR calls and arithmetic.
+//! Lowering of LIR `Builtin` operations directly to LLVM calls and arithmetic.
 
-use crate::nir::{Callee, CmpOp, IntBinOp, Op, Scalar, Sig, Ty, UnOp, Value};
 use emela_core::{Builtin, Type};
 use emela_lir::{ArrayElementForm, Const, Operand, Repr};
 
 use super::*;
-use crate::nir::abi::{RuntimeFn as Rt, RuntimeGlobal as Rg};
+use crate::abi::{RuntimeFn as Rt, RuntimeGlobal as Rg};
+use crate::layout;
+use crate::types::{CmpOp, IntBinOp, Scalar, Sig, Ty, UnOp};
 
-impl<'m> Lowerer<'m> {
+impl<'ctx, 'm, 'v> Lowerer<'ctx, 'm, 'v> {
     pub(super) fn builtin(
         &mut self,
-        cx: &mut Cx<'_>,
+        cx: &mut Cx<'_, 'ctx, 'v, 'm>,
         dst: Option<VarId>,
         op: Builtin,
         args: &[Operand],
@@ -33,7 +34,7 @@ impl<'m> Lowerer<'m> {
             }
         }
         let v = |x: LocalId| Value::Local(x);
-        let named = |lower: &mut Self, cx: &mut Cx<'_>, f: Rt| {
+        let named = |lower: &mut Self, cx: &mut Cx<'_, 'ctx, 'v, 'm>, f: Rt| {
             lower.ext_word(cx, f, a.iter().copied().map(v).collect())
         };
         let out: LocalId = match op {
@@ -87,7 +88,7 @@ impl<'m> Lowerer<'m> {
                     ArrayElementForm::Inline(_) => {
                         let value_ptr = match args {
                             [value, _] => self.operand_bytes_pointer(cx, value),
-                            _ => cx.fb.i64(0),
+                            _ => cx.fb.null(),
                         };
                         let count = if args.len() == 2 { a[1] } else { a[0] };
                         self.ext_word(cx, Rt::ArrayFillAgg, vec![v(value_ptr), v(count), desc])
@@ -158,8 +159,9 @@ impl<'m> Lowerer<'m> {
                         let idx64 = cx.fb.convert(Scalar::I64, v(a[1]));
                         let ptr = self.array_elem_ptr(cx, v(arr), idx64, layout.size as u32);
                         self.store_operand_bytes(cx, &layout, &args[2], ptr);
-                        if let Some(d) = dst {
-                            self.copy_to(cx, d, v(arr));
+                        match dst {
+                            Some(d) => self.copy_to(cx, d, v(arr)),
+                            None => self.ext_void(cx, Rt::Drop, vec![v(arr)]),
                         }
                         return;
                     }
@@ -167,8 +169,18 @@ impl<'m> Lowerer<'m> {
                         let w = self.word(cx, &args[2]);
                         let idx = cx.fb.convert(Scalar::I64, v(a[1]));
                         let p = self.array_elem_ptr(cx, v(a[0]), idx, 8);
-                        cx.fb.store(Scalar::I64, v(p), 0, v(w));
-                        a[0]
+                        cx.fb.store_with(
+                            Scalar::I64,
+                            v(p),
+                            0,
+                            v(w),
+                            StoreMeta::tagged(TbaaTag::HeapSlot),
+                        );
+                        match dst {
+                            Some(d) => self.copy_to(cx, d, v(a[0])),
+                            None => self.ext_void(cx, Rt::Drop, vec![v(a[0])]),
+                        }
+                        return;
                     }
                 }
             }
@@ -184,21 +196,23 @@ impl<'m> Lowerer<'m> {
                         let fast_b = cx.fb.block();
                         let slow_b = cx.fb.block();
                         let end_b = cx.fb.block();
-                        cx.fb.br_if(v(cond), fast_b, slow_b);
+                        cx.fb.br_if_weighted(v(cond), fast_b, slow_b, SLOW_ELSE);
                         cx.fb.at(fast_b);
                         let idx64 = cx.fb.convert(Scalar::I64, v(idx));
                         let ptr = self.array_elem_ptr(cx, v(arr), idx64, layout.size as u32);
                         self.store_operand_bytes(cx, &layout, &args[2], ptr);
-                        if let Some(d) = dst {
-                            self.copy_to(cx, d, v(arr));
+                        match dst {
+                            Some(d) => self.copy_to(cx, d, v(arr)),
+                            None => self.ext_void(cx, Rt::Drop, vec![v(arr)]),
                         }
                         cx.fb.br(end_b);
                         cx.fb.at(slow_b);
                         let value_ptr = self.operand_bytes_pointer(cx, &args[2]);
                         let slow =
                             self.ext_word(cx, Rt::ArraySetAgg, vec![v(arr), v(idx), v(value_ptr)]);
-                        if let Some(d) = dst {
-                            self.copy_to(cx, d, v(slow));
+                        match dst {
+                            Some(d) => self.copy_to(cx, d, v(slow)),
+                            None => self.ext_void(cx, Rt::Drop, vec![v(slow)]),
                         }
                         cx.fb.br(end_b);
                         cx.fb.at(end_b);
@@ -218,12 +232,18 @@ impl<'m> Lowerer<'m> {
                                 let fast_b = cx.fb.block();
                                 let slow_b = cx.fb.block();
                                 let end_b = cx.fb.block();
-                                cx.fb.br_if(v(cond), fast_b, slow_b);
+                                cx.fb.br_if_weighted(v(cond), fast_b, slow_b, SLOW_ELSE);
                                 cx.fb.at(fast_b);
                                 let idx = cx.fb.convert(Scalar::I64, v(a[1]));
                                 let p = self.array_elem_ptr(cx, v(a[0]), idx, 8);
-                                cx.fb.store(Scalar::I64, v(p), 0, v(w));
-                                cx.fb.op(vec![cx.v(d)], Op::Copy(v(a[0])));
+                                cx.fb.store_with(
+                                    Scalar::I64,
+                                    v(p),
+                                    0,
+                                    v(w),
+                                    StoreMeta::tagged(TbaaTag::HeapSlot),
+                                );
+                                cx.fb.assign(cx.v(d), v(a[0]));
                                 cx.fb.br(end_b);
                                 // `em_array_set` consumes the array; calling it before the branch
                                 // would free the array that the in-place fast path is about to
@@ -231,17 +251,21 @@ impl<'m> Lowerer<'m> {
                                 cx.fb.at(slow_b);
                                 let slow =
                                     self.ext_word(cx, Rt::ArraySet, vec![v(a[0]), v(a[1]), v(w)]);
-                                cx.fb.op(vec![cx.v(d)], Op::Copy(v(slow)));
+                                cx.fb.assign(cx.v(d), v(slow));
                                 cx.fb.br(end_b);
                                 cx.fb.at(end_b);
                             }
                             Some(d) => {
                                 let slow =
                                     self.ext_word(cx, Rt::ArraySet, vec![v(a[0]), v(a[1]), v(w)]);
-                                cx.fb.op(vec![cx.v(d)], Op::Copy(v(slow)));
+                                cx.fb.assign(cx.v(d), v(slow));
                             }
                             None => {
-                                self.ext_void(cx, Rt::ArraySet, vec![v(a[0]), v(a[1]), v(w)]);
+                                // `ArraySet` consumes the input array and returns a new owner;
+                                // without a destination the result must be released here.
+                                let slow =
+                                    self.ext_word(cx, Rt::ArraySet, vec![v(a[0]), v(a[1]), v(w)]);
+                                self.ext_void(cx, Rt::Drop, vec![v(slow)]);
                             }
                         }
                         return;
@@ -262,7 +286,7 @@ impl<'m> Lowerer<'m> {
                 let desc = self.array_desc_for(cx, Some(f.vars[d].ty));
                 let count = self.ext_word(cx, Rt::RangeSize, vec![v(a[0]), v(a[1])]);
                 let arr = self.ext_word(cx, Rt::ArrayNew, vec![v(count), desc]);
-                cx.fb.op(vec![cx.v(d)], Op::Copy(v(arr)));
+                cx.fb.assign(cx.v(d), v(arr));
                 let lo = cx.fb.copy(Ty::I32, v(a[0]));
                 let fun = cx.fb.copy(Ty::Ptr, v(a[2]));
                 let i = cx.fb.i64(0);
@@ -287,23 +311,33 @@ impl<'m> Lowerer<'m> {
                 );
                 match form {
                     ArrayElementForm::Inline(layout) => {
-                        if let Some(Ty::Agg(id)) = cx.fb.func.local_ty(r) {
+                        if let Some(Ty::Agg(id)) = cx.fb.local_ty(r) {
                             let ptr = self.array_elem_ptr(cx, v(arr), i, layout.size as u32);
-                            self.store_agg_bytes(cx, id, r, ptr);
+                            self.store_agg_bytes(cx, id, r, ptr, TbaaTag::HeapSlot);
                             self.array_map_range_after_store(cx, arr, i, head, end_b);
                         } else {
                             // A boxed element result: check the defect before touching it, copy
                             // its slots into the inline element, and release the box.
                             let g = self.global(cx, Rg::Defect);
-                            let def = cx.fb.load(Scalar::Ptr, v(g), 0);
+                            let def = cx.fb.load_with(
+                                Scalar::Ptr,
+                                v(g),
+                                0,
+                                LoadMeta::tagged(TbaaTag::MutableGlobal),
+                            );
                             let null = cx.fb.null();
                             let is_def = cx.fb.cmp(CmpOp::Ne, Scalar::Ptr, v(def), v(null));
                             let defect_b = cx.fb.block();
                             let next_b = cx.fb.block();
-                            cx.fb.br_if(v(is_def), defect_b, next_b);
+                            cx.fb.br_if_weighted(v(is_def), defect_b, next_b, COLD_THEN);
                             cx.fb.at(defect_b);
-                            cx.fb
-                                .store(Scalar::I64, v(arr), layout::slot_offset(0), v(i));
+                            cx.fb.store_with(
+                                Scalar::I64,
+                                v(arr),
+                                layout::slot_offset(0),
+                                v(i),
+                                StoreMeta::tagged(TbaaTag::HeapSlot),
+                            );
                             self.ext_void(cx, Rt::Drop, vec![v(arr)]);
                             cx.fb.br(end_b);
                             cx.fb.at(next_b);
@@ -313,7 +347,7 @@ impl<'m> Lowerer<'m> {
                             self.ext_void(cx, Rt::Drop, vec![v(r)]);
                             let one = cx.fb.i64(1);
                             let next = cx.fb.int_bin(IntBinOp::Add, Scalar::I64, v(i), v(one));
-                            cx.fb.op(vec![i], Op::Copy(v(next)));
+                            cx.fb.assign(i, v(next));
                             cx.fb.br(head);
                         }
                     }
@@ -321,7 +355,13 @@ impl<'m> Lowerer<'m> {
                         if elem_repr != Repr::Void {
                             let w = self.repr_to_word(cx, elem_repr, r);
                             let p = self.array_elem_ptr(cx, v(arr), i, 8);
-                            cx.fb.store(Scalar::I64, v(p), 0, v(w));
+                            cx.fb.store_with(
+                                Scalar::I64,
+                                v(p),
+                                0,
+                                v(w),
+                                StoreMeta::tagged(TbaaTag::HeapSlot),
+                            );
                         }
                         self.array_map_range_after_store(cx, arr, i, head, end_b);
                     }
@@ -408,7 +448,8 @@ impl<'m> Lowerer<'m> {
             Builtin::Int64ShiftRightUnsigned | Builtin::UInt64ShiftRight => {
                 named(self, cx, Rt::Lushr)
             }
-            // NIR `Convert` zero-extends, so sign extension goes through the fixed runtime shim.
+            // The builder `convert` zero-extends, so sign extension goes through the fixed
+            // runtime shim.
             Builtin::Int64FromInt => self.ext_word(cx, Rt::I32ToI64, vec![v(a[0])]),
             Builtin::Int64ToString => named(self, cx, Rt::Int64ToString),
             Builtin::Int64ToInt => cx.fb.convert(Scalar::I32, v(a[0])),
@@ -474,17 +515,22 @@ impl<'m> Lowerer<'m> {
                     Some(o) => self.word(cx, o),
                     None => cx.fb.i64(0),
                 };
-                let desc_id = self.runtime_global(if content == Repr::Ref {
+                let desc_g = self.runtime_global(if content == Repr::Ref {
                     Rg::DescCellRef
                 } else {
                     Rg::DescCellVal
                 });
-                let desc_v = Value::Local(cx.fb.ins(Ty::Ptr, Op::AddrOfExtern(desc_id)));
+                let desc_v = Value::Local(cx.fb.data(desc_g));
                 let one = cx.fb.i64(1);
                 let cell = self.ext_word(cx, Rt::Alloc, vec![desc_v, v(one)]);
-                cx.fb
-                    .store(Scalar::I64, v(cell), layout::slot_offset(0), v(w));
-                cx.fb.op(vec![cx.v(d)], Op::Copy(v(cell)));
+                cx.fb.store_with(
+                    Scalar::I64,
+                    v(cell),
+                    layout::slot_offset(0),
+                    v(w),
+                    StoreMeta::tagged(TbaaTag::HeapSlot),
+                );
+                cx.fb.assign(cx.v(d), v(cell));
                 return;
             }
             Builtin::CellGet => {
@@ -500,17 +546,32 @@ impl<'m> Lowerer<'m> {
                 let Some(value) = args.get(1) else { return };
                 match Self::operand_repr(f, value) {
                     Repr::Ref => {
-                        let old = cx.fb.load(Scalar::Ptr, v(a[0]), layout::slot_offset(0));
+                        let old = cx.fb.load_with(
+                            Scalar::Ptr,
+                            v(a[0]),
+                            layout::slot_offset(0),
+                            LoadMeta::tagged(TbaaTag::HeapSlot),
+                        );
                         let w = self.word(cx, value);
-                        cx.fb
-                            .store(Scalar::I64, v(a[0]), layout::slot_offset(0), v(w));
+                        cx.fb.store_with(
+                            Scalar::I64,
+                            v(a[0]),
+                            layout::slot_offset(0),
+                            v(w),
+                            StoreMeta::tagged(TbaaTag::HeapSlot),
+                        );
                         self.ext_void(cx, Rt::Drop, vec![v(old)]);
                     }
                     Repr::Void => {}
                     _ => {
                         let w = self.word(cx, value);
-                        cx.fb
-                            .store(Scalar::I64, v(a[0]), layout::slot_offset(0), v(w));
+                        cx.fb.store_with(
+                            Scalar::I64,
+                            v(a[0]),
+                            layout::slot_offset(0),
+                            v(w),
+                            StoreMeta::tagged(TbaaTag::HeapSlot),
+                        );
                     }
                 }
                 return;
@@ -528,7 +589,7 @@ impl<'m> Lowerer<'m> {
             }
         };
         if let Some(d) = dst {
-            cx.fb.op(vec![cx.v(d)], Op::Copy(v(out)));
+            cx.fb.assign(cx.v(d), v(out));
         }
     }
 
@@ -547,7 +608,7 @@ impl<'m> Lowerer<'m> {
         )
     }
 
-    fn mask_u8(&mut self, cx: &mut Cx<'_>, r: LocalId, mask: bool) -> LocalId {
+    fn mask_u8(&mut self, cx: &mut Cx<'_, 'ctx, 'v, 'm>, r: LocalId, mask: bool) -> LocalId {
         if mask {
             let m = cx.fb.i32(0xFF);
             cx.fb.int_bin(IntBinOp::BitAnd, Scalar::I32, r, m)
@@ -562,13 +623,13 @@ impl<'m> Lowerer<'m> {
     }
 
     /// The element-is-reference flag as an `i32` argument of the runtime helpers.
-    fn elem_refs(&mut self, cx: &mut Cx<'_>, arr: &Operand) -> LocalId {
+    fn elem_refs(&mut self, cx: &mut Cx<'_, 'ctx, 'v, 'm>, arr: &Operand) -> LocalId {
         let refs = self.elem_is_ref(cx.f, arr);
         cx.fb.i32(i32::from(refs))
     }
 
-    fn repr_to_word(&mut self, cx: &mut Cx<'_>, repr: Repr, l: LocalId) -> LocalId {
-        if let Some(Ty::Agg(id)) = cx.fb.func.local_ty(l) {
+    fn repr_to_word(&mut self, cx: &mut Cx<'_, 'ctx, 'v, 'm>, repr: Repr, l: LocalId) -> LocalId {
+        if let Some(Ty::Agg(id)) = cx.fb.local_ty(l) {
             let boxed = self.box_agg(cx, id, Value::Local(l));
             return cx.fb.bitcast(Scalar::I64, Value::Local(boxed));
         }
@@ -580,7 +641,7 @@ impl<'m> Lowerer<'m> {
         }
     }
 
-    fn bits_to_repr(&mut self, cx: &mut Cx<'_>, repr: Repr, l: LocalId) -> LocalId {
+    fn bits_to_repr(&mut self, cx: &mut Cx<'_, 'ctx, 'v, 'm>, repr: Repr, l: LocalId) -> LocalId {
         super::entry::word_to_repr(&mut cx.fb, repr, Value::Local(l))
     }
 }
