@@ -54,8 +54,9 @@ Lowering and code generation
   6 representation  string concat, owned `String.append` (shared analysis),
                     value records (shared `Values` analysis; on by default in
                     the WASM and LLVM backends since E1 step 6, and in C where
-                    eligible), unboxed arrays (opt-in, E2), tagging, dead
-                    code and import pruning, switches
+                    eligible), inline array elements (shared `ArrayElementForm`;
+                    WASM via `aggregate_arrays`, C/LLVM with by-value values), tagging,
+                    dead code and import pruning, switches
 Runtime
   A fixed implementation of reference counting, allocation, strings and
   the scheduler. It is not an optimisation layer: no JIT, no runtime
@@ -75,9 +76,10 @@ slot, `Any`, and an array element. The entry thunk, exports, externals, constant
 keep the boxed form, so a type used there stays boxed everywhere, and two results stay boxed
 because their runtime path carries one word: a result of more than one leaf of a suspending
 function or operation, or of a call that may suspend, and a function value passed to a fiber
-operation together with its parameters and result. Array elements stay boxed unless the opt-in E2
-`aggregate_arrays` stores an all-scalar element inline. `WasmOptions::boxed()` selects the
-representation from before E1 step 6.
+operation together with its parameters and result. An array element is stored inline when the
+shared `ArrayElementForm` gives an all-scalar record or tuple and the backend's opt-in
+`aggregate_arrays` is on; the element layout comes from `emela-lir` rather than the WASM emitter.
+`WasmOptions::boxed()` selects the representation from before E1 step 6.
 
 The C and LLVM backends share the eligibility and leaf-layout analysis in
 `emela-lir::analysis::values`: `Options::c` selects padded C structs and `Options::llvm(roots,
@@ -92,10 +94,24 @@ catalogue). String interpolation parts use an entry-block stack slot instead of 
 array. Where a reference is needed, it allocates a box
 with `value_size = 8 * leaves.len()` and `refs` all false, writing one 8-byte word per leaf
 (zero-extending a 32-bit scalar, bitcasting a float or pointer), which matches the C backend's
-`em_box_value`; reading a box back unboxes it. Array elements stay boxed in both C and LLVM
-(`inline_array_elements` is false until E2's element layout is shared with the C runtime).
-The C backend's `inline_functions` heuristic stays a C-specific hint; LLVM relies on its own
-inliner.
+`em_box_value`; reading a box back unboxes it.
+
+Array elements have one shared representation in `emela-lir` (`array.rs`,
+`ArrayElementForm`): a word (`refs` says whether it is a reference), or `Inline(ArrayElementLayout)`
+for an all-scalar record or tuple, with one 8-byte slot per flattened scalar leaf (nested
+all-scalar records expand in place). The C runtime contract in `emela-runtime-c::abi` fixes the
+descriptor for an inline array (`EM_KIND_ARRAY`, `refs[0] = false`, `value_size = 8 * slots`) and
+for the box of one element (`EM_KIND_FIELDS`, all `refs` false, same `value_size`). The C, WASM
+and LLVM emitters all consume the same layout and descriptor contract. C inlines an element when
+the element type has a C by-value layout; WASM inlines it with `aggregate_arrays` on (a nested
+element requires `values` on so its boxed form is the flattened leaf span); LLVM inlines it
+unconditionally for all-scalar elements, reads and writes scalar leaves directly for a by-value
+`Agg` destination, and uses the runtime `em_array_*_agg` helpers only for a boxed destination
+(an element type excluded elsewhere, or a nested element whose type is boxed). `Array.from_list`,
+`concat`, `slice` and `new` use the shared array descriptor; `fill`, `get`, `get_or`,
+`load_unchecked`, `set` and `map_range` copy inline slots, with `map_range` preserving the
+defect shortening and array drop. The C backend's `inline_functions` heuristic stays a C-specific
+hint; LLVM relies on its own inliner.
 
 In the WASM and C backends, the result of a function passed to an operation with type parameters of
 its own (`start[A]` of `Tasks`) stays boxed as well: the operation has one implementation, which
@@ -412,11 +428,12 @@ changing behaviour is not.
 | [`crates/emela-lir/src/opt/analysis/`](../crates/emela-lir/src/opt/analysis/) | The shared LIR analyses: escape, liveness, borrow, ownership. |
 | [`crates/emela-lir/src/opt/`](../crates/emela-lir/src/opt/) | The LIR passes: loops over arrays without the tests that are known to hold (`array_loops`), SRA of tuples (records behind a flag), rc cleanup with the borrow elision, DCE, borrow inference and switch normalisation (E4), on by default. Switch normalisation writes the canonical case form the backends read: sorted and distinct keys, one case for the bodies that are the same sequence, and a direct block when every arm is that body. Drop specialisation is opt-in: with it on the M3 measurement grew the native binary by up to 7.5% and the C source by up to 3.7%, with no measured runtime gain. Reuse (`defer` and `reuse`, C4) is on by default. Record SRA rewrites nothing on the corpus and is off by default. Closure devirtualisation (E5/PR-037) and closure SRA of a record's scalar captures (C5/PR-043, after E5) are on by default as of the default change recorded above; suspension frame pruning is reserved. |
 | [`crates/emela-lir/src/analysis/reach.rs`](../crates/emela-lir/src/analysis/reach.rs) | The target-independent reachability analysis: called and referenced functions, performed handler operations and reachable externals, on the Flow and Heap IR. `prune_functions` removes neither-called-nor-referenced functions behind `LirRules::prune` (off by default). Both backends read the same analysis for bodies and host imports. |
-| [`crates/emela-lir/src/analysis/values.rs`](../crates/emela-lir/src/analysis/values.rs) | Layer 6 by-value representation analysis (`Values`), shared by the C, WASM and LLVM backends; parameterised by `Options` for the backend differences and `all_scalar` for E2 inline array elements. |
+| [`crates/emela-lir/src/analysis/values.rs`](../crates/emela-lir/src/analysis/values.rs) | Layer 6 by-value representation analysis (`Values`), shared by the C, WASM and LLVM backends; parameterised by `Options` for the backend differences and `all_scalar` for the flat leaf layout of all-scalar aggregates, including inline array elements. |
+| [`crates/emela-lir/src/array.rs`](../crates/emela-lir/src/array.rs) | Shared array element representation (`ArrayElementForm`, `ArrayElementLayout`): word vs inline all-scalar layout, consumed by the C, WASM and LLVM emitters; the runtime descriptor contract is in `emela-runtime-c::abi`. |
 | [`crates/emela-lir/src/analysis/owned_append.rs`](../crates/emela-lir/src/analysis/owned_append.rs) | The shared analysis of `String.append(a, b)` immediately followed by `Drop(a)`, consumed by the C and LLVM backends to emit `em_string_append_owned`. |
 | [`crates/emela-codegen-c/`](../crates/emela-codegen-c/) | The C backend: representation and layout; a canonical switch is one C `switch` with a label per key. |
 | [`crates/emela-codegen-llvm/`](../crates/emela-codegen-llvm/) | The direct LIR → LLVM IR backend: shared `Values` and `OwnedAppends` analyses, inline runtime hot paths, ELF object emission at `OptLevel::{None, Less, Default, Aggressive}`. |
-| [`crates/emela-codegen-wasm/`](../crates/emela-codegen-wasm/) | The WASM backend: representation (records and tuples by value by default, array elements inline only with E2), dead code elimination, and the switch encoding (`br_table` or the chain of `if`s, chosen from the canonical keys). `WasmOptions::boxed()` restores the pre-E1-step-6 representation. |
+| [`crates/emela-codegen-wasm/`](../crates/emela-codegen-wasm/) | The WASM backend: representation (records and tuples by value by default, array elements inline with the opt-in `aggregate_arrays` using the shared `ArrayElementForm`), dead code elimination, and the switch encoding (`br_table` or the chain of `if`s, chosen from the canonical keys). `WasmOptions::boxed()` restores the pre-E1-step-6 representation. |
 
 A pass's rustdoc states the contract; the module rustdoc states the pipeline and the fixed
 point.

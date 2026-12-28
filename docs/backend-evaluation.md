@@ -13,6 +13,7 @@ Core IR
 emela-lir (Stage::Flow → Stage::RefCounted)
   ├─ 共通準備パイプライン `prepare::prepare_with_check`
   ├─ 共有解析 `analysis::values`（Layer 6 by-value 表現選択。Options::{c, wasm, llvm}）
+  ├─ 共有配列表現 `ArrayElementForm` / `ArrayElementLayout`（word / inline all-scalar）
   ├─ 共有解析 `analysis::reach`（到達性・host import）
   ├─ 共有解析 `analysis::owned_append`（String.append + Drop の追記）
   │
@@ -27,7 +28,7 @@ emela-lir (Stage::Flow → Stage::RefCounted)
 ```
 
 - **`emela-runtime-c`**: `emela_runtime.c` / `emela_unicode*.c` / `emela_runtime.h` / `emela.h`、ネイティブ境界チェック、ABI 定数 (`abi`) を独立クレートに集約。`emela-codegen-c` / `emela-codegen-llvm` / `emela-driver` が対等に依存する。
-- **`emela-lir`**: Core → `RefCounted` LIR の共通準備、Layer 6 `Values` 解析、到達性解析、`OwnedAppends` 解析を共有する。`Values` の LLVM 用境界条件（scheduler・roots・suspends 結果・`can_produce_agg`・呼び出し引数伝播）も `Options::llvm(roots, scheduler)` に統合し、`emela-codegen-llvm/src/nir/values.rs` は共有 `Layout` を専用 `Agg` 表へ変換する薄いアダプタのみとした。
+- **`emela-lir`**: Core → `RefCounted` LIR の共通準備、Layer 6 `Values` 解析、到達性解析、`OwnedAppends` 解析、配列要素表現 `ArrayElementForm` を共有する。`ArrayElementForm` は全スカラの record / tuple（ネストは平坦化）を 8 バイト slot 列の `Inline(ArrayElementLayout)` とし、`emela-runtime-c::abi` の配列 descriptor 契約（`EM_KIND_ARRAY`、`refs[0] = false`、`value_size = 8 * slots`）と要素 box descriptor 契約（`EM_KIND_FIELDS`、`refs` 全 false）を C / WASM / LLVM で共有する。`Values` の LLVM 用境界条件（scheduler・roots・suspends 結果・`can_produce_agg`・呼び出し引数伝播）も `Options::llvm(roots, scheduler)` に統合し、`emela-codegen-llvm/src/nir/values.rs` は共有 `Layout` を専用 `Agg` 表へ変換する薄いアダプタのみとした。
 - **`emela-codegen-llvm`**: 旧 `emela-nir` / `emela-codegen-cranelift` / `emela-codegen-native` を撤去し、LIR からモジュール内の専用 SSA 中間表現 (`src/nir/`) を経て LLVM IR を直接生成する。ホットパス（RC・alloc・配列・tag・unique・cons・bytes・const・符号付き除算/剰余・符号拡張・浮動小数点 floor 等）は `src/rt_shims.ll` の LLVM IR として出力し、低速パスのみ `emela_runtime.c` の外部関数を呼ぶ。未使用シムは出力せず、`OptLevel::None` では `globaldce` のみ通して未参照の private シム・内部関数を落とす。
 - **内部 SSA 中間表現の型安全化**: `LocalId` / `BlockId` / `FuncId` / `DataId` / `ExternId` / `AggId` を newtype にし、`as usize` の暗黙変換を `.index()` に統一した。ランタイム呼び出しは `RuntimeFn` / `RuntimeGlobal` の型付き enum カタログで宣言し、`em_nrt_*` → `emela_rt_*` のシム解決も文字列 prefix ではなく `Extern::shim` を使う。`#![allow(dead_code)]` と未使用の IR 命令・ビルダーメソッド・ABI 項目を削除した。
 - **文字列補間と計測ビルド**: `RuntimeOp::Concat` の一時配列は NIR の `Op::StackSlot` から LLVM entry block の `alloca` になり、ヒープ確保・解放しない。`emela_rt_alloc` / `emela_rt_cell_free` シムは C ランタイムが公開する `emela_rt_alloc_guarded` / `emela_rt_cell_guarded` 定数を読み、`EM_ASAN` / `-DEMELA_ALLOC_STATS` ビルドで `emela_runtime.h` と同じ低速経路を取る。
@@ -69,6 +70,13 @@ emela-lir (Stage::Flow → Stage::RefCounted)
 - **`RuntimeOp::Concat` のスタック化**: 文字列補間の parts 配列を `Op::StackSlot { bytes, align }` で確保し、LLVM の entry block（phi の後）に `alloca` として配置する。`concatenation_uses_a_stack_slot` で IR 上の `alloca`、`em_string_concat` 呼び出し、`emela_rt_alloc` / `emela_rt_drop_block` が無いことを検証する。
 - **計測ガード**: `emela_runtime.h` は `EM_ASAN` / `EMELA_ALLOC_STATS` に応じた定数を公開し、`emela_runtime.c` がその値を定義する。LLVM シムはこれを読むため、統計ビルドでも fast path の割り当て（cons 等）が数えられ、ASan ビルドではセルを bin に入れない。`measurement_build_reports_fast_path_and_concat_allocations` が `-DEMELA_ALLOC_STATS` ランタイムで fast path の `cons` 集計、`concat` 一時オブジェクトが存在しないこと、String 割り当て数を検証する。
 - **テストハーネスのパイプ読み取り**: `emela-codegen-llvm` と `emela-codegen-c` のテストは子プロセスの stdout/stderr を待機中に並行して読み取り、パイプ容量（この環境では 8 KiB）を超える出力でデッドロックしないようにした。
+
+### 2.4 配列要素インライン集約 (E2) の共有表現化
+
+- **共有 LIR 表現**: `emela-lir::array` に `ArrayElementForm::{Word, Inline}` / `ArrayElementLayout` を追加し、`all_scalar` をネストした全スカラ record / tuple まで拡張した。C バックエンドは C の by-value レイアウトを持つ要素に共有 `ArrayElementForm` の `Inline` レイアウトを使い、C 構造体からの `value_size` 導出と要素 box descriptor の独自構築をやめた（`values = false` の boxed モードは従来どおり word 要素）。WASM バックエンドも共有フォームから stride と descriptor を生成し、既存の pin 出力（`emitted_inline_array_bytes_do_not_change`）を維持する。`Options::inline_array_elements` の dead field は削除した。
+- **ランタイム契約**: `emela-runtime-c::abi` に `array_descriptor_fields` / `array_element_descriptor` を追加し、C ランタイムの `em_array_*_agg` が読む `refs[0]`・`value_size`・要素 box descriptor を共有フォームから導出する。`abi::tests::the_array_descriptor_contract_matches_the_runtime` で契約を検証する。
+- **LLVM lowering**: `Array.from_list` / `concat` / `slice` / `new` は共有 descriptor を使い、`fill` は値の葉をスタック slot に並べて `em_array_fill_agg`、`to_list` は `em_array_to_list_agg`、`get` は `em_array_get_agg`、`set` は owned fast path で要素 bytes を直接書き込み、slow path は `em_array_set_agg` を呼ぶ。by-value の `Agg` 宛先の `ArrayGetOr` / `ArrayLoadUnchecked` は bounds test の後で要素ポインタから葉を直接ロードし box を作らない。要素型が別の理由（cell subtree など）で boxed の場合は `em_array_get_or_agg` / `em_array_load_unchecked_agg` + `em_box_value` を使い、ネスト要素が boxed の場合は 1 word の参照要素へフォールバックする。`ArrayMapRange` は inline 要素を直接格納し、boxed の closure 結果は defect を確認してから slot をコピーし box を解放する。`Values` の LLVM 除外解析は `ArrayGetOr` / `ArrayLoadUnchecked` を aggregate 生成として許可し、配列組み込みの要素引数を boxed に追い出さないようにした。
+- **テスト**: `inline_array_elements_round_trip_and_agree_with_the_boxed_form`（O0/O2、record・tuple・ネスト・Mixed の from_list / get / get_or / load_unchecked / set / slice / concat / to_list / repeat / map_range）、`inline_array_elements_runtime_operations_agree`、`inline_array_elements_allocate_no_object_per_element`（`-DEMELA_ALLOC_STATS` で Body は list literal の 2 個のみ、要素ごとの box なし）、`inline_array_elements_use_the_shared_runtime_contract`（最適化前 IR の `_agg` 呼び出しと直接読みの確認）、`inline_array_elements_work_when_the_element_type_is_boxed_elsewhere`（State の cell により boxed になる要素型の inline 配列読み・書きと、ネスト要素の word フォールバック、リーク）を追加した。
 
 ## 3. ベンチマーク
 
@@ -245,13 +253,12 @@ C 列は C ソース生成 + `cc -O2 -c`、LLVM 列は同じ準備済み LIR か
 
 - `cargo fmt --all --check`: 通過
 - `cargo check --workspace --all-targets`: 通過（警告ゼロ）
-- 全ワークスペースクレートのテスト: 通過（tmpfs 容量制限のため、デバッグ情報なし・`--no-fail-fast --test-threads=4` で分割実行。`emela-codegen-llvm` の **376/376** コーパスパリティ（188 プログラム × `OptLevel::None` / `Default`、`EMELA_LEAK_CHECK=1`）と追加テスト、`emela-codegen-c` の 207/207 実行テストを含む全テスト、`emela-lir` の 134 + 300 テスト、`emela-driver` の 386 + 512 + 201 + 97 + 131 テスト等、全件成功）
-- 追加テスト: `exported_functions_across_the_c_boundary`、`external_string_with_nul_defects_without_converting_a_result`、`external_host_boundary_types_round_trip`、`array_set_uses_the_owned_fast_path`、`concatenation_uses_a_stack_slot`、`measurement_build_reports_fast_path_and_concat_allocations`、`test_runner_protocol_and_entry_tests`、`compile_with_options_honors_the_opt_level`、`rt_shims::tests::shims_ir_matches_the_runtime_abi`、`abi::tests::allocator_guard_constants_match_the_runtime` がすべて通過
+- 全ワークスペースクレートのテスト: 通過（tmpfs 容量制限のため、デバッグ情報なし・`--no-fail-fast --test-threads=4` で分割実行。`emela-codegen-llvm` の **376/376** コーパスパリティ（188 プログラム × `OptLevel::None` / `Default`、`EMELA_LEAK_CHECK=1`）と追加テスト、`emela-codegen-c` の 207/207 実行テスト・スナップショット・`values`・`sra`、`emela-codegen-wasm` の 194 テスト、`emela-lir` の 138 + 300 テストと doctest、`emela-runtime-c` の 3 テスト等、全件成功）
+- 追加テスト: `exported_functions_across_the_c_boundary`、`external_string_with_nul_defects_without_converting_a_result`、`external_host_boundary_types_round_trip`、`array_set_uses_the_owned_fast_path`、`concatenation_uses_a_stack_slot`、`measurement_build_reports_fast_path_and_concat_allocations`、`test_runner_protocol_and_entry_tests`、`compile_with_options_honors_the_opt_level`、E2 の `inline_array_elements_round_trip_and_agree_with_the_boxed_form` / `inline_array_elements_runtime_operations_agree` / `inline_array_elements_allocate_no_object_per_element` / `inline_array_elements_use_the_shared_runtime_contract` / `inline_array_elements_work_when_the_element_type_is_boxed_elsewhere`、`rt_shims::tests::shims_ir_matches_the_runtime_abi`、`abi::tests::allocator_guard_constants_match_the_runtime`、`abi::tests::the_array_descriptor_contract_matches_the_runtime` がすべて通過
 - ベンチマーク 13 プログラム（計算集約 8 + コーパス 5）× 5 バックエンド = 65 構成すべてで出力・終了コードが C 基準と一致（`EMELA_LEAK_CHECK=1`）
 
 ## 5. 残る制約と今後の課題
 
-- **配列要素インライン集約 (E2)**: 共有解析 `all_scalar` は存在するが、LLVM / C の配列要素は 1 ワード（`em_word`）のまま。ランタイム記述子・組み込み操作・C バックエンドとの相互契約を同時に変える必要があり、`Options::llvm.inline_array_elements` は `false` としている。
 - **生成 IR の `!prof` / TBAA / `!invariant.load`**: `rt_shims.ll` のホットパスには `!prof` があるが、LIR 生成分岐・ストアへの付与は未実施。O2 は `cold` 属性で低速経路を分離しており、現状の差は測定誤差内と判断した。
 - **固定 C ランタイム**: `emela_runtime.c` は C 資産のまま共有しており、LLVM 単体での ThinLTO / bitcode 化は対象外。
 - **デバッグ情報 (DWARF)**: 未実装。

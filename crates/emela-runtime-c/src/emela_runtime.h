@@ -439,7 +439,7 @@ em_ref em_array_to_list(em_ref a);
  *
  * These reads are for an array whose elements are one `em_word`. An array of values held by value
  * is read by the `_agg` functions below, which copy the element out; the emitter picks between
- * the two from the element type (`layout::element`).
+ * the two from the shared LIR element form (`emela_lir::ArrayElementForm`).
  *
  * The reads are told whether their elements are references (`ref`) instead of reading that from
  * the descriptor, as `em_array_get` and `em_array_set` still do: the caller knows the element type

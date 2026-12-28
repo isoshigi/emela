@@ -101,6 +101,41 @@ pub fn repr_code(r: emela_lir::Repr) -> u32 {
     }
 }
 
+/// The fixed C runtime's array descriptor contract for an element form: `(refs[0], value_size)`.
+/// An inline all-scalar element has `refs[0] = false` and `value_size = 8 * slots`; a one-word
+/// element keeps `value_size = 0`.
+pub fn array_descriptor_fields(form: &emela_lir::ArrayElementForm) -> (bool, u32) {
+    (form.refs(), form.value_size())
+}
+
+/// The fixed C runtime's descriptor contract for the box of one inline element: fixed fields,
+/// one slot per scalar leaf, no references, and `value_size = 8 * slots`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArrayElementDesc {
+    pub kind: u32,
+    pub nfields: usize,
+    pub tag: u32,
+    pub name: String,
+    pub refs: Vec<bool>,
+    pub value_size: u32,
+}
+
+/// The descriptor of the box of an inline element, or `None` for a one-word element (which the
+/// runtime stores directly rather than through a box of this shape).
+pub fn array_element_descriptor(form: &emela_lir::ArrayElementForm) -> Option<ArrayElementDesc> {
+    let emela_lir::ArrayElementForm::Inline(layout) = form else {
+        return None;
+    };
+    Some(ArrayElementDesc {
+        kind: EM_KIND_FIELDS,
+        nfields: layout.slots(),
+        tag: layout.tag,
+        name: layout.name.clone(),
+        refs: vec![false; layout.slots()],
+        value_size: layout.size as u32,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -118,6 +153,40 @@ mod tests {
             "enum { EM_REPR_VOID = 0, EM_REPR_I32 = 1, EM_REPR_I64 = 2, EM_REPR_F64 = 3, EM_REPR_REF = 4 }"
         ));
         assert_eq!(repr_code(emela_lir::Repr::Ref), EM_REPR_REF);
+    }
+
+    #[test]
+    fn the_array_descriptor_contract_matches_the_runtime() {
+        use emela_core::{EnumDef, Type, TypeId, VariantDef};
+        let mut core = emela_core::Module::new();
+        let point = {
+            let def = EnumDef {
+                name: "Point".to_owned(),
+                params: 0,
+                variants: vec![VariantDef::named(
+                    "Point",
+                    vec![("x", TypeId::INT), ("y", TypeId::INT)],
+                )],
+                error: false,
+                external: false,
+            };
+            let id = core.add_enum(def);
+            core.types.enum_type(id, vec![])
+        };
+        let array = core.types.intern(Type::Array(point));
+        let form = emela_lir::ArrayElementForm::of_array(&core, array);
+        assert_eq!(array_descriptor_fields(&form), (false, 16));
+        let desc = array_element_descriptor(&form).expect("an inline element box");
+        assert_eq!(desc.kind, EM_KIND_FIELDS);
+        assert_eq!(desc.nfields, 2);
+        assert_eq!(desc.refs, [false, false]);
+        assert_eq!(desc.value_size, 16);
+        assert_eq!(desc.name, "Point");
+
+        let ints = core.types.intern(Type::Array(TypeId::INT));
+        let word = emela_lir::ArrayElementForm::of_array(&core, ints);
+        assert_eq!(array_descriptor_fields(&word), (false, 0));
+        assert!(array_element_descriptor(&word).is_none());
     }
 
     /// The LLVM allocator shims read the guard constants exported by the runtime; the header

@@ -30,14 +30,15 @@
 //!   subtree, and every operand or result that crosses a reference-shaped position of that
 //!   flattened ABI, iterating to a fixed point over flattened calls.
 //! - **LLVM** ([`Options::llvm`]) holds eligible values as spans of typed scalar SSA leaves (no
-//!   `pad32`, no inline array elements), excludes cell subtrees, word results, fixed C-ABI
-//!   signatures (scheduler, roots, externals, constants and error shows), suspending results and
-//!   destinations that cannot produce a value, and propagates exclusions through calls. See
+//!   `pad32`), excludes cell subtrees, word results, fixed C-ABI signatures (scheduler, roots,
+//!   externals, constants and error shows), suspending results and destinations that cannot
+//!   produce a value, and propagates exclusions through calls. See
 //!   [`emela_lir::analysis::values`] for the whole-module rules.
 //!
 //! [`all_scalar`] is the pure predicate for E2 inline array elements: a non-empty tuple or
-//! single-variant record of scalar fields with no nested aggregates, ignoring module-wide
-//! exclusions.
+//! single-variant record whose fields are scalar leaves or nested aggregates of scalar leaves,
+//! ignoring module-wide exclusions. The shared [`crate::ArrayElementForm`] wraps it for the
+//! backends and the runtime contract.
 
 use crate::{Callee, Const, FnId, Function, Module, Operand, Repr, Stmt, Value, repr_of};
 use emela_core::{Builtin, Type, TypeId};
@@ -56,6 +57,8 @@ pub struct Layout {
     pub size: usize,
     /// The constructor tag of a box of this type (0: it has one variant).
     pub tag: u32,
+    /// Whether any field is a nested record or tuple expanded in place.
+    pub nested: bool,
 }
 
 impl Layout {
@@ -83,8 +86,6 @@ pub struct Options {
     /// C: an `I32` leaf is a 4-byte member plus 4 bytes of padding, so every field is 8-byte
     /// aligned. WASM and LLVM give an `I32` local its own typed leaf without padding.
     pub pad32: bool,
-    /// Whether an all-scalar aggregate may be stored inline as an array element (E2).
-    pub inline_array_elements: bool,
     /// The functions the entry calls directly before any IR body; their signatures are not
     /// flattened by a local-only ABI.
     pub roots: Vec<FnId>,
@@ -126,7 +127,6 @@ impl Options {
     pub fn c() -> Self {
         Options {
             pad32: true,
-            inline_array_elements: false,
             roots: Vec::new(),
             scheduler: Vec::new(),
             exclude_builtin_args: true,
@@ -147,7 +147,6 @@ impl Options {
     pub fn wasm(roots: &[FnId]) -> Self {
         Options {
             pad32: false,
-            inline_array_elements: false,
             roots: roots.to_vec(),
             scheduler: Vec::new(),
             exclude_builtin_args: true,
@@ -168,7 +167,6 @@ impl Options {
     pub fn llvm(roots: &[FnId], scheduler: &[FnId]) -> Self {
         Options {
             pad32: false,
-            inline_array_elements: false,
             roots: roots.to_vec(),
             scheduler: scheduler.to_vec(),
             exclude_builtin_args: false,
@@ -307,15 +305,29 @@ impl<'m> Values<'m> {
 /// the module uses it.
 ///
 /// This is the pure part of [`Values`]'s predicate: a non-empty tuple or a single-variant,
-/// non-error, non-external enum whose fields are scalars. It does not apply the local-only
-/// exclusions (a function parameter, an array element and so on), so an array of the type can
-/// store it inline even though the local-only slice would keep it boxed.
+/// non-error, non-external enum whose fields are scalars or nested aggregates of scalars. It does
+/// not apply the local-only exclusions (a function parameter, an array element and so on), so an
+/// array of the type can store it inline even though the local-only slice would keep it boxed.
 ///
-/// A field of reference representation is rejected, directly or through a nested record. A nested
-/// record stays a box of its own: the array stores a reference to it (E1 step 5), or an inline
-/// element of several leaves once E2's element layout is widened.
+/// A field of reference representation is rejected, directly or through a nested record.
 pub fn all_scalar(core: &emela_core::Module, ty: TypeId) -> Option<Layout> {
-    build_layout(core, ty, false, |_| None).map(|(layout, _)| layout)
+    fn build(
+        core: &emela_core::Module,
+        ty: TypeId,
+        building: &mut FxHashSet<TypeId>,
+    ) -> Option<Layout> {
+        if !building.insert(ty) {
+            return None;
+        }
+        let built = build_layout(core, ty, true, |field| {
+            let child = build(core, field, building)?;
+            Some((0, child.leaves))
+        })
+        .map(|(layout, _)| layout);
+        building.remove(&ty);
+        built
+    }
+    build(core, ty, &mut FxHashSet::default())
 }
 
 /// The name and field types of a candidate aggregate, resolving a field's type parameter.
@@ -359,6 +371,7 @@ fn build_layout(
     let mut leaves = Vec::new();
     let mut spans = Vec::new();
     let mut nested_of = Vec::new();
+    let mut has_nested = false;
     for field in fields {
         let start = leaves.len();
         match repr_of(core, field) {
@@ -375,6 +388,7 @@ fn build_layout(
                 let (index, child) = nested(field)?;
                 leaves.extend_from_slice(&child);
                 nested_of.push(Some(index));
+                has_nested = true;
             }
             Repr::Void => return None,
         }
@@ -397,6 +411,7 @@ fn build_layout(
             fields: spans,
             size,
             tag: 0,
+            nested: has_nested,
         },
         nested_of,
     ))
@@ -761,6 +776,10 @@ fn can_produce_agg(value: &Value) -> bool {
             | Value::EnvGet { .. }
             | Value::Coerce(_)
             | Value::Call { .. }
+            | Value::Builtin {
+                op: Builtin::ArrayGetOr | Builtin::ArrayLoadUnchecked,
+                ..
+            }
             | Value::Const(Const::Unit)
     )
 }
@@ -802,6 +821,18 @@ fn excluded_llvm_operands(m: &Module, f: &Function, value: &Value, out: &mut FxH
                 }
             }
         }
+        // The array element value and default are consumed or copied by the array lowering,
+        // which accepts an aggregate directly (an element box is made only where a reference is
+        // required). The array and index are not aggregate types anyway.
+        Value::Builtin {
+            op:
+                Builtin::ArrayFill
+                | Builtin::ArraySet
+                | Builtin::ArrayGetOr
+                | Builtin::ArrayLoadUnchecked
+                | Builtin::ArrayMapRange,
+            ..
+        } => {}
         Value::Prim { args, .. } | Value::Builtin { args, .. } => {
             for a in args {
                 if let Operand::Var(v) = a {
@@ -1010,7 +1041,7 @@ mod tests {
     }
 
     #[test]
-    fn all_scalar_rejects_nested_and_reference_fields() {
+    fn all_scalar_expands_nested_aggregates_and_rejects_references() {
         let mut core = emela_core::Module::new();
         let point = record(
             &mut core,
@@ -1019,12 +1050,17 @@ mod tests {
         );
         let line = record(&mut core, "Line", vec![("a", point), ("b", point)]);
         let named = record(&mut core, "Named", vec![("s", TypeId::STRING)]);
+        let point_layout = all_scalar(&core, point).unwrap();
+        assert_eq!(point_layout.leaves, [Repr::I32, Repr::I32]);
+        assert_eq!(point_layout.size, 16);
+        assert!(!point_layout.nested);
+        let line_layout = all_scalar(&core, line).unwrap();
         assert_eq!(
-            all_scalar(&core, point).unwrap().leaves,
-            [Repr::I32, Repr::I32]
+            line_layout.leaves,
+            [Repr::I32, Repr::I32, Repr::I32, Repr::I32]
         );
-        assert_eq!(all_scalar(&core, point).unwrap().size, 16);
-        assert!(all_scalar(&core, line).is_none());
+        assert_eq!(line_layout.size, 32);
+        assert!(line_layout.nested);
         assert!(all_scalar(&core, named).is_none());
         assert!(all_scalar(&core, TypeId::INT).is_none());
     }

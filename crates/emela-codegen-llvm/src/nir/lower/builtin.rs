@@ -2,11 +2,10 @@
 
 use crate::nir::{Callee, CmpOp, IntBinOp, Op, Scalar, Sig, Ty, UnOp, Value};
 use emela_core::{Builtin, Type};
-use emela_lir::{Const, Operand, Repr};
+use emela_lir::{ArrayElementForm, Const, Operand, Repr};
 
 use super::*;
 use crate::nir::abi::{RuntimeFn as Rt, RuntimeGlobal as Rg};
-use emela_runtime_c::abi;
 
 impl<'m> Lowerer<'m> {
     pub(super) fn builtin(
@@ -79,46 +78,107 @@ impl<'m> Lowerer<'m> {
                 self.ext_word(cx, rtfn, vec![v(a[0]), desc])
             }
             Builtin::ArrayFill => {
-                let desc = self.array_desc_for(cx, dst.map(|d| f.vars[d].ty));
-                let w = match args {
-                    [value, _] => self.word(cx, value),
-                    _ => cx.fb.i64(0),
-                };
-                let count = if args.len() == 2 { a[1] } else { a[0] };
-                self.ext_word(cx, Rt::ArrayFill, vec![v(w), v(count), desc])
+                let array_ty = dst.map(|d| f.vars[d].ty);
+                let desc = self.array_desc_for(cx, array_ty);
+                let form = array_ty
+                    .map(|ty| self.array_element_form(ty))
+                    .unwrap_or(ArrayElementForm::Word { refs: false });
+                match form {
+                    ArrayElementForm::Inline(_) => {
+                        let value_ptr = match args {
+                            [value, _] => self.operand_bytes_pointer(cx, value),
+                            _ => cx.fb.i64(0),
+                        };
+                        let count = if args.len() == 2 { a[1] } else { a[0] };
+                        self.ext_word(cx, Rt::ArrayFillAgg, vec![v(value_ptr), v(count), desc])
+                    }
+                    ArrayElementForm::Word { .. } => {
+                        let w = match args {
+                            [value, _] => self.word(cx, value),
+                            _ => cx.fb.i64(0),
+                        };
+                        let count = if args.len() == 2 { a[1] } else { a[0] };
+                        self.ext_word(cx, Rt::ArrayFill, vec![v(w), v(count), desc])
+                    }
+                }
             }
-            Builtin::ArrayToList => named(self, cx, Rt::ArrayToList),
+            Builtin::ArrayToList => match self.array_element_form_of_operand(f, &args[0]) {
+                ArrayElementForm::Inline(layout) => {
+                    let elem = self.array_elem_desc_value(cx, &layout);
+                    self.ext_word(cx, Rt::ArrayToListAgg, vec![v(a[0]), elem])
+                }
+                ArrayElementForm::Word { .. } => self.ext_word(cx, Rt::ArrayToList, vec![v(a[0])]),
+            },
             Builtin::ArraySize => named(self, cx, Rt::ArraySize),
-            Builtin::ArrayGet => named(self, cx, Rt::ArrayGet),
-            Builtin::ArrayGetOr => {
-                let refs = self.elem_refs(cx, &args[0]);
-                let d = self.word(cx, &args[2]);
-                let r = self.ext_word(cx, Rt::ArrayGetOr, vec![v(a[0]), v(a[1]), v(refs), v(d)]);
-                let repr = dst.map(|d| f.vars[d].repr).unwrap_or(Repr::I64);
-                self.bits_to_repr(cx, repr, r)
-            }
-            Builtin::ArrayLoadUnchecked => {
-                let refs = self.elem_refs(cx, &args[0]);
-                let r = self.ext_word(cx, Rt::ArrayLoadUnchecked, vec![v(a[0]), v(a[1]), v(refs)]);
-                let repr = dst.map(|d| f.vars[d].repr).unwrap_or(Repr::I64);
-                self.bits_to_repr(cx, repr, r)
-            }
+            Builtin::ArrayGet => match self.array_element_form_of_operand(f, &args[0]) {
+                ArrayElementForm::Inline(layout) => {
+                    let elem = self.array_elem_desc_value(cx, &layout);
+                    self.ext_word(cx, Rt::ArrayGetAgg, vec![v(a[0]), v(a[1]), elem])
+                }
+                ArrayElementForm::Word { .. } => {
+                    self.ext_word(cx, Rt::ArrayGet, vec![v(a[0]), v(a[1])])
+                }
+            },
+            Builtin::ArrayGetOr => match self.array_element_form_of_operand(f, &args[0]) {
+                ArrayElementForm::Inline(layout) => {
+                    if let Some(d) = dst {
+                        self.array_get_or_inline(cx, d, &layout, args);
+                    }
+                    return;
+                }
+                ArrayElementForm::Word { .. } => {
+                    let refs = self.elem_refs(cx, &args[0]);
+                    let d = self.word(cx, &args[2]);
+                    let r =
+                        self.ext_word(cx, Rt::ArrayGetOr, vec![v(a[0]), v(a[1]), v(refs), v(d)]);
+                    let repr = dst.map(|d| f.vars[d].repr).unwrap_or(Repr::I64);
+                    self.bits_to_repr(cx, repr, r)
+                }
+            },
+            Builtin::ArrayLoadUnchecked => match self.array_element_form_of_operand(f, &args[0]) {
+                ArrayElementForm::Inline(layout) => {
+                    if let Some(d) = dst {
+                        self.array_load_unchecked_inline(cx, d, &layout, args);
+                    }
+                    return;
+                }
+                ArrayElementForm::Word { .. } => {
+                    let refs = self.elem_refs(cx, &args[0]);
+                    let r =
+                        self.ext_word(cx, Rt::ArrayLoadUnchecked, vec![v(a[0]), v(a[1]), v(refs)]);
+                    let repr = dst.map(|d| f.vars[d].repr).unwrap_or(Repr::I64);
+                    self.bits_to_repr(cx, repr, r)
+                }
+            },
             Builtin::ArrayStoreUnchecked => {
-                let w = self.word(cx, &args[2]);
-                let idx = cx.fb.convert(Scalar::I64, v(a[1]));
-                let p = self.array_elem_ptr(cx, v(a[0]), v(idx));
-                cx.fb.store(Scalar::I64, v(p), 0, v(w));
-                a[0]
+                let array_ty = Self::operand_ty(f, &args[0]);
+                match self.array_element_form(array_ty) {
+                    ArrayElementForm::Inline(layout) => {
+                        let arr = self.operand_value(cx, &args[0]);
+                        let idx64 = cx.fb.convert(Scalar::I64, v(a[1]));
+                        let ptr = self.array_elem_ptr(cx, v(arr), idx64, layout.size as u32);
+                        self.store_operand_bytes(cx, &layout, &args[2], ptr);
+                        if let Some(d) = dst {
+                            self.copy_to(cx, d, v(arr));
+                        }
+                        return;
+                    }
+                    ArrayElementForm::Word { .. } => {
+                        let w = self.word(cx, &args[2]);
+                        let idx = cx.fb.convert(Scalar::I64, v(a[1]));
+                        let p = self.array_elem_ptr(cx, v(a[0]), idx, 8);
+                        cx.fb.store(Scalar::I64, v(p), 0, v(w));
+                        a[0]
+                    }
+                }
             }
             Builtin::ArraySet => {
-                let is_ref = self.elem_is_ref(f, &args[0]);
-                let w = match args.get(2) {
-                    Some(value) => self.word(cx, value),
-                    None => cx.fb.i64(0),
-                };
-                match dst {
-                    Some(d) if !is_ref => {
-                        let owned = self.ext_word(cx, Rt::ArrayOwnedAt, vec![v(a[0]), v(a[1])]);
+                let array_ty = Self::operand_ty(f, &args[0]);
+                match self.array_element_form(array_ty) {
+                    ArrayElementForm::Inline(layout) => {
+                        let arr = self.operand_value(cx, &args[0]);
+                        let idx = a[1];
+                        let owned = self.ext_word(cx, Rt::ArrayOwnedAt, vec![v(arr), v(idx)]);
                         let zero = cx.fb.i32(0);
                         let cond = cx.fb.cmp(CmpOp::Ne, Scalar::I32, v(owned), v(zero));
                         let fast_b = cx.fb.block();
@@ -126,28 +186,67 @@ impl<'m> Lowerer<'m> {
                         let end_b = cx.fb.block();
                         cx.fb.br_if(v(cond), fast_b, slow_b);
                         cx.fb.at(fast_b);
-                        let idx = cx.fb.convert(Scalar::I64, v(a[1]));
-                        let p = self.array_elem_ptr(cx, v(a[0]), v(idx));
-                        cx.fb.store(Scalar::I64, v(p), 0, v(w));
-                        cx.fb.op(vec![cx.v(d)], Op::Copy(v(a[0])));
+                        let idx64 = cx.fb.convert(Scalar::I64, v(idx));
+                        let ptr = self.array_elem_ptr(cx, v(arr), idx64, layout.size as u32);
+                        self.store_operand_bytes(cx, &layout, &args[2], ptr);
+                        if let Some(d) = dst {
+                            self.copy_to(cx, d, v(arr));
+                        }
                         cx.fb.br(end_b);
-                        // `em_array_set` consumes the array; calling it before the branch would
-                        // free the array that the in-place fast path is about to write into.
                         cx.fb.at(slow_b);
-                        let slow = self.ext_word(cx, Rt::ArraySet, vec![v(a[0]), v(a[1]), v(w)]);
-                        cx.fb.op(vec![cx.v(d)], Op::Copy(v(slow)));
+                        let value_ptr = self.operand_bytes_pointer(cx, &args[2]);
+                        let slow =
+                            self.ext_word(cx, Rt::ArraySetAgg, vec![v(arr), v(idx), v(value_ptr)]);
+                        if let Some(d) = dst {
+                            self.copy_to(cx, d, v(slow));
+                        }
                         cx.fb.br(end_b);
                         cx.fb.at(end_b);
+                        return;
                     }
-                    Some(d) => {
-                        let slow = self.ext_word(cx, Rt::ArraySet, vec![v(a[0]), v(a[1]), v(w)]);
-                        cx.fb.op(vec![cx.v(d)], Op::Copy(v(slow)));
-                    }
-                    None => {
-                        self.ext_void(cx, Rt::ArraySet, vec![v(a[0]), v(a[1]), v(w)]);
+                    ArrayElementForm::Word { refs } => {
+                        let w = match args.get(2) {
+                            Some(value) => self.word(cx, value),
+                            None => cx.fb.i64(0),
+                        };
+                        match dst {
+                            Some(d) if !refs => {
+                                let owned =
+                                    self.ext_word(cx, Rt::ArrayOwnedAt, vec![v(a[0]), v(a[1])]);
+                                let zero = cx.fb.i32(0);
+                                let cond = cx.fb.cmp(CmpOp::Ne, Scalar::I32, v(owned), v(zero));
+                                let fast_b = cx.fb.block();
+                                let slow_b = cx.fb.block();
+                                let end_b = cx.fb.block();
+                                cx.fb.br_if(v(cond), fast_b, slow_b);
+                                cx.fb.at(fast_b);
+                                let idx = cx.fb.convert(Scalar::I64, v(a[1]));
+                                let p = self.array_elem_ptr(cx, v(a[0]), idx, 8);
+                                cx.fb.store(Scalar::I64, v(p), 0, v(w));
+                                cx.fb.op(vec![cx.v(d)], Op::Copy(v(a[0])));
+                                cx.fb.br(end_b);
+                                // `em_array_set` consumes the array; calling it before the branch
+                                // would free the array that the in-place fast path is about to
+                                // write into.
+                                cx.fb.at(slow_b);
+                                let slow =
+                                    self.ext_word(cx, Rt::ArraySet, vec![v(a[0]), v(a[1]), v(w)]);
+                                cx.fb.op(vec![cx.v(d)], Op::Copy(v(slow)));
+                                cx.fb.br(end_b);
+                                cx.fb.at(end_b);
+                            }
+                            Some(d) => {
+                                let slow =
+                                    self.ext_word(cx, Rt::ArraySet, vec![v(a[0]), v(a[1]), v(w)]);
+                                cx.fb.op(vec![cx.v(d)], Op::Copy(v(slow)));
+                            }
+                            None => {
+                                self.ext_void(cx, Rt::ArraySet, vec![v(a[0]), v(a[1]), v(w)]);
+                            }
+                        }
+                        return;
                     }
                 }
-                return;
             }
             Builtin::ArrayMapRange => {
                 let Some(d) = dst else {
@@ -159,6 +258,7 @@ impl<'m> Lowerer<'m> {
                     return;
                 };
                 let elem_repr = self.lir_repr(elem_ty);
+                let form = self.array_element_form(f.vars[d].ty);
                 let desc = self.array_desc_for(cx, Some(f.vars[d].ty));
                 let count = self.ext_word(cx, Rt::RangeSize, vec![v(a[0]), v(a[1])]);
                 let arr = self.ext_word(cx, Rt::ArrayNew, vec![v(count), desc]);
@@ -185,29 +285,47 @@ impl<'m> Lowerer<'m> {
                     call_sig,
                     vec![v(fun), v(arg)],
                 );
-                if elem_repr != Repr::Void {
-                    let w = self.repr_to_word(cx, elem_repr, r);
-                    let p = self.array_elem_ptr(cx, v(arr), v(i));
-                    cx.fb.store(Scalar::I64, v(p), 0, v(w));
+                match form {
+                    ArrayElementForm::Inline(layout) => {
+                        if let Some(Ty::Agg(id)) = cx.fb.func.local_ty(r) {
+                            let ptr = self.array_elem_ptr(cx, v(arr), i, layout.size as u32);
+                            self.store_agg_bytes(cx, id, r, ptr);
+                            self.array_map_range_after_store(cx, arr, i, head, end_b);
+                        } else {
+                            // A boxed element result: check the defect before touching it, copy
+                            // its slots into the inline element, and release the box.
+                            let g = self.global(cx, Rg::Defect);
+                            let def = cx.fb.load(Scalar::Ptr, v(g), 0);
+                            let null = cx.fb.null();
+                            let is_def = cx.fb.cmp(CmpOp::Ne, Scalar::Ptr, v(def), v(null));
+                            let defect_b = cx.fb.block();
+                            let next_b = cx.fb.block();
+                            cx.fb.br_if(v(is_def), defect_b, next_b);
+                            cx.fb.at(defect_b);
+                            cx.fb
+                                .store(Scalar::I64, v(arr), layout::slot_offset(0), v(i));
+                            self.ext_void(cx, Rt::Drop, vec![v(arr)]);
+                            cx.fb.br(end_b);
+                            cx.fb.at(next_b);
+                            let ptr = self.array_elem_ptr(cx, v(arr), i, layout.size as u32);
+                            let payload = self.box_payload(cx, r);
+                            self.copy_words(cx, payload, 0, ptr, 0, layout.slots());
+                            self.ext_void(cx, Rt::Drop, vec![v(r)]);
+                            let one = cx.fb.i64(1);
+                            let next = cx.fb.int_bin(IntBinOp::Add, Scalar::I64, v(i), v(one));
+                            cx.fb.op(vec![i], Op::Copy(v(next)));
+                            cx.fb.br(head);
+                        }
+                    }
+                    ArrayElementForm::Word { .. } => {
+                        if elem_repr != Repr::Void {
+                            let w = self.repr_to_word(cx, elem_repr, r);
+                            let p = self.array_elem_ptr(cx, v(arr), i, 8);
+                            cx.fb.store(Scalar::I64, v(p), 0, v(w));
+                        }
+                        self.array_map_range_after_store(cx, arr, i, head, end_b);
+                    }
                 }
-                let g = self.global(cx, Rg::Defect);
-                let def = cx.fb.load(Scalar::Ptr, v(g), 0);
-                let null = cx.fb.null();
-                let is_def = cx.fb.cmp(CmpOp::Ne, Scalar::Ptr, v(def), v(null));
-                let defect_b = cx.fb.block();
-                let next_b = cx.fb.block();
-                cx.fb.br_if(v(is_def), defect_b, next_b);
-                cx.fb.at(defect_b);
-                // `slots[0]` of the array holds its length; offset 0 is the object header's rc.
-                cx.fb
-                    .store(Scalar::I64, v(arr), layout::slot_offset(0), v(i));
-                self.ext_void(cx, Rt::Drop, vec![v(arr)]);
-                cx.fb.br(end_b);
-                cx.fb.at(next_b);
-                let one = cx.fb.i64(1);
-                let next = cx.fb.int_bin(IntBinOp::Add, Scalar::I64, v(i), v(one));
-                cx.fb.op(vec![i], Op::Copy(v(next)));
-                cx.fb.br(head);
                 cx.fb.at(end_b);
                 return;
             }
@@ -414,18 +532,6 @@ impl<'m> Lowerer<'m> {
         }
     }
 
-    /// Address of 0-based element `index` of an `em_word` array: `arr + slots[1 + index]`
-    /// (slot 0 holds the length).
-    fn array_elem_ptr(&mut self, cx: &mut Cx<'_>, arr: Value, index: Value) -> LocalId {
-        let one = cx.fb.i64(1);
-        let pos = cx.fb.int_bin(IntBinOp::Add, Scalar::I64, index, one);
-        let slot_size = cx.fb.i64(abi::SLOT_SIZE as i64);
-        let off = cx.fb.int_bin(IntBinOp::Mul, Scalar::I64, pos, slot_size);
-        let slots_base = cx.fb.i64(abi::SLOT_OFFSET as i64);
-        let off = cx.fb.int_bin(IntBinOp::Add, Scalar::I64, off, slots_base);
-        cx.fb.ptr_add(arr, off)
-    }
-
     fn bit_ty(&self, op: Builtin) -> (Scalar, bool) {
         let is_u8 = matches!(
             op,
@@ -450,12 +556,9 @@ impl<'m> Lowerer<'m> {
         }
     }
 
-    /// Whether an array's elements are references, from the element type.
+    /// Whether an array's elements are references, from the shared element form.
     fn elem_is_ref(&self, f: &emela_lir::Function, arr: &Operand) -> bool {
-        match self.core().ty(Self::operand_ty(f, arr)) {
-            Type::Array(elem) => self.lir_repr(*elem) == Repr::Ref,
-            _ => false,
-        }
+        self.array_element_form_of_operand(f, arr).refs()
     }
 
     /// The element-is-reference flag as an `i32` argument of the runtime helpers.

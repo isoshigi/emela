@@ -33,7 +33,7 @@ impl<'m> Lowerer<'m> {
     }
 
     /// Converts one scalar leaf to the 8-byte word stored in a box slot.
-    fn leaf_to_word(&mut self, cx: &mut Cx<'_>, v: Value, s: Scalar) -> LocalId {
+    pub(super) fn leaf_to_word(&mut self, cx: &mut Cx<'_>, v: Value, s: Scalar) -> LocalId {
         match s {
             Scalar::I32 => cx.fb.convert(Scalar::I64, v),
             Scalar::F64 | Scalar::Ptr => cx.fb.bitcast(Scalar::I64, v),
@@ -42,7 +42,7 @@ impl<'m> Lowerer<'m> {
     }
 
     /// Converts an 8-byte box slot word back to a scalar leaf.
-    fn word_to_leaf(&mut self, cx: &mut Cx<'_>, w: Value, s: Scalar) -> LocalId {
+    pub(super) fn word_to_leaf(&mut self, cx: &mut Cx<'_>, w: Value, s: Scalar) -> LocalId {
         match s {
             Scalar::I32 => cx.fb.convert(Scalar::I32, w),
             Scalar::F64 => cx.fb.bitcast(Scalar::F64, w),

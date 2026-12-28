@@ -1005,3 +1005,332 @@ fn measurement_build_reports_fast_path_and_concat_allocations() {
         "concat must not allocate a temp object"
     );
 }
+
+const ARRAY_E2_SAMPLE: &str = r##"
+import Std.Array.{Array}
+
+@external(c, "emela_test_print")
+pure fn print(s: String) -> ()
+
+type Point(x: Int, y: Int)
+type Mixed(n: Int, f: Float)
+type Pair(left: Point, right: Point)
+type Body(x: Float, y: Float, mass: Float)
+
+fn step(b: Body) -> Body { Body(x: b.x + 1.0, y: b.y, mass: b.mass) }
+
+fn point_at(points: Array[Point], i: Int) -> Point {
+  Array.get(points, i) |> Option.or(Point(x: -1, y: -1))
+}
+
+fn body_at(bodies: Array[Body], i: Int) -> Body {
+  Array.get(bodies, i) |> Option.or(Body(x: 0.0, y: 0.0, mass: 0.0))
+}
+
+fn dbg_int(n: Int) -> Int { n }
+
+fn get_point(points: Array[Point], i: Int) -> Option[Point] {
+  Array.get(points, i)
+}
+
+fn main() {
+  points = Array.from_list([Point(x: 1, y: 2), Point(x: 3, y: 4), Point(x: 5, y: 6)])
+  print("#{point_at(points, 1).x} #{point_at(points, 1).y}")
+  points = Array.set(points, 0, Point(x: 10, y: 20))
+  print("#{point_at(points, 0).x} #{point_at(points, 0).y}")
+  print("#{Option.or(Array.get(points, 2), Point(x: 0, y: 0)).x}")
+  print("#{Array.size(Array.slice(points, 1, 3))}")
+  print("#{Array.size(Array.concat([points, Array.from_list([Point(x: 7, y: 8)])]))}")
+  print("#{List.length(Array.to_list(points))}")
+  p = Array.get(points, 1) match {
+    Some(q) -> q
+    None -> Point(x: -1, y: -1)
+  }
+  print("#{p.x} #{p.y}")
+  g = Option.or(Array.get(points, 9), Point(x: 99, y: 100))
+  print("#{g.x} #{g.y}")
+  opt = get_point(points, 0)
+  p0 = opt match {
+    Some(q) -> q
+    None -> Point(x: 0, y: 0)
+  }
+  print("#{p0.x} #{p0.y}")
+
+  pairs = Array.from_list([(1, 2), (3, 4)])
+  (a, b) = Array.get(pairs, 1) |> Option.or((0, 0))
+  print("#{a} #{b}")
+
+  line = Array.from_list([Pair(left: Point(x: 1, y: 2), right: Point(x: 3, y: 4))])
+  l = Array.get(line, 0) |> Option.or(Pair(left: Point(x: 0, y: 0), right: Point(x: 0, y: 0)))
+  print("#{l.left.x + l.right.y}")
+
+  m = Array.from_list([Mixed(n: 7, f: 1.5), Mixed(n: 8, f: 2.5)])
+  mm = Option.or(Array.get(m, 1), Mixed(n: 0, f: 0.0))
+  print("#{mm.n} #{mm.f}")
+
+  one = dbg_int(1)
+  rep = Array.repeat(Body(x: 1.0, y: 2.0, mass: 3.0), one + 2)
+  print("#{Array.size(rep)} #{body_at(rep, 2).mass}")
+
+  made = Array.from_list(List.map(List.range(0, 4), |i| Point(x: i, y: i * 2)))
+  print("#{point_at(made, 3).x} #{point_at(made, 3).y}")
+
+  bodies = Array.from_list([Body(x: 0.0, y: 0.0, mass: 1.0), Body(x: 1.0, y: 1.0, mass: 2.0)])
+  bodies = List.fold(List.range(0, 10), from: bodies, f: |bs, i| Array.set(bs, i % 2, step(body_at(bs, i % 2))))
+  print("#{body_at(bodies, 0).x} #{body_at(bodies, 1).mass}")
+}
+"##;
+
+#[test]
+fn inline_array_elements_round_trip_and_agree_with_the_boxed_form() {
+    let core = to_core(ARRAY_E2_SAMPLE);
+    let out = compile_with(&core, &Entry::Main, true).unwrap();
+    let expected =
+        "3 4\n10 20\n5\n2\n4\n3\n3 4\n99 100\n10 20\n3 4\n5\n8 2.5\n3 3.0\n3 6\n5.0 2.0\n";
+    for opt in [OptLevel::None, OptLevel::Default] {
+        let out = match opt {
+            OptLevel::Default => out.clone(),
+            _ => {
+                let prepared = prepare(&core);
+                let base = compile_with(&core, &Entry::Main, true).unwrap();
+                let _ = &base;
+                output_for(&prepared, &out, opt)
+            }
+        };
+        let got = link_and_run(&format!("llvm-e2-{opt:?}"), &out);
+        assert_eq!(got.code, 0, "{opt:?}: stderr: {}", got.stderr);
+        assert_eq!(got.stdout, expected, "{opt:?}");
+        assert_eq!(got.stderr, "", "{opt:?}");
+    }
+}
+
+const ARRAY_E2_ALLOC_SAMPLE: &str = r##"
+import Std.Array.{Array}
+
+@external(c, "emela_test_print")
+pure fn print(s: String) -> ()
+
+@external(c, "emela_test_half32")
+pure fn half32(n: UInt) -> UInt
+
+type Body(x: Float, y: Float, mass: Float)
+
+fn step(b: Body) -> Body { Body(x: b.x + 1.0, y: b.y, mass: b.mass) }
+
+fn body_at(bodies: Array[Body], i: Int) -> Body {
+  Array.get(bodies, i) |> Option.or(Body(x: 0.0, y: 0.0, mass: 0.0))
+}
+
+fn main() {
+  n = Int64.to_int(UInt.to_int64(half32(200)))
+  made = Array.from_list(List.map(List.range(0, n), |i| Body(x: Float.from_int(i), y: 0.0, mass: 1.0)))
+  print("#{Array.size(made)}")
+  bodies = Array.from_list([Body(x: 0.0, y: 0.0, mass: 1.0), Body(x: 1.0, y: 1.0, mass: 2.0)])
+  m = Int64.to_int(UInt.to_int64(half32(2000)))
+  moved = List.fold(List.range(0, m), from: bodies, f: |bs, i| {
+    Array.set(bs, i % 2, step(body_at(bs, i % 2)))
+  })
+  print("#{Array.size(moved)} #{body_at(moved, 0).x} #{body_at(moved, 0).mass}")
+}
+"##;
+
+#[test]
+fn inline_array_elements_allocate_no_object_per_element() {
+    let core = to_core(ARRAY_E2_ALLOC_SAMPLE);
+    let out = compile_with(&core, &Entry::Main, true).unwrap();
+    let got = link_and_run_with_runtime("llvm-e2-alloc", &out, &[], shared_stats_object());
+    assert_eq!(
+        got.code, 0,
+        "stdout: {}\nstderr: {}",
+        got.stdout, got.stderr
+    );
+    assert_eq!(got.stdout, "100\n2 500.0 1.0\n");
+    let count = |name: &str| {
+        got.stderr
+            .lines()
+            .find(|line| line.starts_with(&format!("emela-alloc {name} ")))
+            .map(|line| line.rsplit_once(' ').unwrap().1.parse::<u64>().unwrap())
+    };
+    assert_eq!(
+        count("Body"),
+        Some(2),
+        "only the two list-literal elements box; map_range, reads and set stay inline:\n{}",
+        got.stderr
+    );
+    assert_eq!(count("tuple"), None, "no tuple is allocated");
+    assert!(
+        count("Array").is_some_and(|n| n <= 6),
+        "arrays and copy-on-write copies only:\n{}",
+        got.stderr
+    );
+}
+
+const ARRAY_E2_IR_SAMPLE: &str = r##"
+import Std.Array.{Array}
+
+@external(c, "emela_test_print")
+pure fn print(s: String) -> ()
+
+@external(c, "emela_test_half32")
+pure fn half32(n: UInt) -> UInt
+
+type Point(x: Int, y: Int)
+type Body(x: Float, y: Float, mass: Float)
+
+fn body_at(bodies: Array[Body], i: Int) -> Body {
+  Array.get(bodies, i) |> Option.or(Body(x: 0.0, y: 0.0, mass: 0.0))
+}
+
+fn over_x(opt: Option[Point], n: Int) -> Int {
+  if n == 0 {
+    p = opt match {
+      Some(q) -> q
+      None -> Point(x: -1, y: -1)
+    }
+    p.x * 100 + p.y
+  } else {
+    over_x(opt, n - 1)
+  }
+}
+
+fn main() {
+  n = Int64.to_int(UInt.to_int64(half32(20)))
+  a = Array.from_list([Point(x: n, y: n + 1), Point(x: n + 2, y: n + 3)])
+  print("#{over_x(Array.get(a, 1), 1)}")
+  rep = Array.repeat(Point(x: n, y: n + 5), n)
+  print("#{Array.size(rep)} #{Option.or(Array.get(rep, n - 1), Point(x: 0, y: 0)).x}")
+  print("#{List.length(Array.to_list(a))}")
+  a = Array.set(a, 0, Point(x: n + 1, y: n + 2))
+  print("#{Option.or(Array.get(a, 0), Point(x: 0, y: 0)).y}")
+  made = Array.from_list(List.map(List.range(0, n), |i| Point(x: i, y: i * 2)))
+  print("#{Option.or(Array.get(made, n - 1), Point(x: 0, y: 0)).y}")
+  bodies = Array.from_list([Body(x: 0.0, y: 0.0, mass: 1.0), Body(x: 1.0, y: 1.0, mass: 2.0)])
+  print("#{body_at(bodies, 1).mass}")
+}
+"##;
+
+#[test]
+fn inline_array_elements_runtime_operations_agree() {
+    let core = to_core(ARRAY_E2_IR_SAMPLE);
+    let out = compile_with(&core, &Entry::Main, true).unwrap();
+    let got = link_and_run("llvm-e2-ir-runtime", &out);
+    assert_eq!(got.code, 0, "stderr: {}", got.stderr);
+    assert_eq!(got.stdout, "1213\n10 10\n2\n12\n18\n2.0\n");
+    assert_eq!(got.stderr, "");
+}
+
+#[test]
+#[ignore = "invoked as a subprocess by inline_array_elements_use_the_shared_runtime_contract"]
+fn array_e2_ir_child() {
+    let core = to_core(ARRAY_E2_IR_SAMPLE);
+    let prepared = emela_lir::prepare::prepare_with_check(
+        &core,
+        &Entry::Main,
+        emela_lir::prepare::Options {
+            optimize: false,
+            ..Default::default()
+        },
+        emela_runtime_c::check::unsupported,
+    )
+    .unwrap();
+    emit(
+        &prepared.lir,
+        &prepared.entry,
+        &prepared.scheduler,
+        &EmitOptions {
+            opt: OptLevel::Default,
+        },
+    )
+    .expect("emit");
+    assert!(std::env::var_os("EMELA_LLVM_DUMP_PRE").is_some());
+}
+
+#[test]
+fn inline_array_elements_use_the_shared_runtime_contract() {
+    let dump = Command::new(std::env::current_exe().unwrap())
+        .arg("--exact")
+        .arg("array_e2_ir_child")
+        .arg("--ignored")
+        .arg("--nocapture")
+        .env("EMELA_LLVM_DUMP_PRE", "1")
+        .output()
+        .unwrap();
+    assert!(
+        dump.status.success(),
+        "{}",
+        String::from_utf8_lossy(&dump.stderr)
+    );
+    let ir = String::from_utf8_lossy(&dump.stderr);
+    for call in [
+        "call ptr @em_array_get_agg",
+        "call ptr @em_array_to_list_agg",
+        "call ptr @em_array_fill_agg",
+        "call ptr @em_array_set_agg",
+    ] {
+        assert!(ir.contains(call), "missing `{call}` in the E2 IR");
+    }
+    for helper in [
+        "@em_array_get_or_agg",
+        "@em_array_load_unchecked_agg",
+        "@em_box_value",
+    ] {
+        assert!(
+            !ir.contains(helper),
+            "a by-value E2 read must load or store leaves directly, not use `{helper}`:\n{}",
+            ir.lines()
+                .filter(|l| l.contains("array_"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+    }
+}
+
+const ARRAY_E2_BOXED_SAMPLE: &str = r##"
+import Std.Array.{Array}
+import Std.State.{State}
+
+@external(c, "emela_test_print")
+pure fn print(s: String) -> ()
+
+type Point(x: Int, y: Int)
+type Pair(left: Point, right: Point)
+
+fn main() {
+  with st = State(Point(x: 1, y: 2)) {
+    a = Array.from_list([Point(x: st.get().x, y: 3), Point(x: 4, y: st.get().y)])
+    print("#{Array.size(a)} #{Option.or(Array.get(a, 1), Point(x: 0, y: 0)).y}")
+    a = Array.set(a, 0, Point(x: 9, y: 8))
+    print("#{Option.or(Array.get(a, 0), Point(x: 0, y: 0)).x}")
+    print("#{List.length(Array.to_list(a))}")
+    r = Array.repeat(Point(x: st.get().x, y: 5), 2)
+    print("#{Array.size(r)} #{Option.or(Array.get(r, 1), Point(x: 0, y: 0)).x}")
+    made = Array.from_list(List.map(List.range(0, 3), |i| Point(x: i, y: i + st.get().x)))
+    print("#{Option.or(Array.get(made, 2), Point(x: 0, y: 0)).y}")
+    pairs = Array.from_list([Pair(left: Point(x: st.get().x, y: 2), right: Point(x: 3, y: st.get().y))])
+    pair = Option.or(Array.get(pairs, 0), Pair(left: Point(x: 0, y: 0), right: Point(x: 0, y: 0)))
+    print("#{Array.size(pairs)} #{pair.left.x} #{pair.right.y}")
+  }
+}
+"##;
+
+/// The element type is boxed because a cell holds it (LLVM excludes the cell subtree), while
+/// the array still stores the flat inline element. Reads and writes go through the boxed paths
+/// (`ArrayGetOrAgg`/`BoxValue`) and must agree with C and release every box.
+#[test]
+fn inline_array_elements_work_when_the_element_type_is_boxed_elsewhere() {
+    let core = to_core(ARRAY_E2_BOXED_SAMPLE);
+    let out = compile_with(&core, &Entry::Main, true).unwrap();
+    for opt in [OptLevel::None, OptLevel::Default] {
+        let out = match opt {
+            OptLevel::Default => out.clone(),
+            _ => {
+                let prepared = prepare(&core);
+                output_for(&prepared, &out, opt)
+            }
+        };
+        let got = link_and_run(&format!("llvm-e2-boxed-{opt:?}"), &out);
+        assert_eq!(got.code, 0, "{opt:?}: stderr: {}", got.stderr);
+        assert_eq!(got.stdout, "2 2\n9\n2\n2 1\n3\n1 1 2\n", "{opt:?}");
+        assert_eq!(got.stderr, "", "{opt:?}");
+    }
+}

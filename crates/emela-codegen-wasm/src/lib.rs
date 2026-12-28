@@ -97,8 +97,11 @@ pub struct WasmOptions {
     /// E2 step 2: store an array element that is an all-scalar record or tuple inline (one
     /// 8-byte slot per scalar leaf) instead of a reference to a separately allocated box.
     ///
-    /// Off by default. It changes the array descriptor's element stride and the array runtime,
-    /// but not the IR: an element is still represented as a reference. Construction (`from_list`,
+    /// Off by default. The eligibility and flattened element layout come from the shared
+    /// `emela_lir::ArrayElementForm`; the descriptor's stride and element box descriptor use the
+    /// same layout as the C runtime contract. Nested all-scalar records expand in place when
+    /// `values` is on (the by-value boxed form is the flat leaf span); with `values` off they stay
+    /// boxed because the boxed form stores nested fields as references. Construction (`from_list`,
     /// `fill`, `map_range`), `Array.set`, `slice`, `concat` and `copy` copy the element's slots and
     /// never allocate one box per element. Elements that contain a reference are rejected (there is
     /// no per-field drop map).

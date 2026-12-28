@@ -7,10 +7,12 @@
 //! which every other value keeps, is a heap object with a header and a count.
 //!
 //! Eligibility and the leaf layout are shared with the WASM and LLVM backends in
-//! `emela_lir::analysis::values` ([`Options::c`](emela_lir::analysis::values::Options::c)). This
-//! module adds only the C shape: `em_aN` typedefs, `fN` field names, the `pN` padding member after
-//! an `Int` (`pad32`), `_Static_assert` checks and the struct initializer. The Heap IR keeps
-//! saying `Repr::Ref` for these values and does not change.
+//! `emela_lir::analysis::values` ([`Options::c`](emela_lir::analysis::values::Options::c)), and
+//! arrays of these values take their element layout from the shared
+//! [`emela_lir::ArrayElementForm`] (`emit::ElemStorage`). This module adds only the C shape:
+//! `em_aN` typedefs, `fN` field names, the `pN` padding member after an `Int` (`pad32`),
+//! `_Static_assert` checks and the struct initializer. The Heap IR keeps saying `Repr::Ref` for
+//! these values and does not change.
 //!
 //! # The boxed form
 //!
@@ -138,6 +140,9 @@ impl Layout {
 pub(crate) struct Values<'m> {
     shared: SharedValues<'m>,
     layouts: Vec<Layout>,
+    /// Whether types are held by value at all (`compile_with_values(..., false)` keeps every
+    /// value boxed, including array elements).
+    enabled: bool,
 }
 
 impl<'m> Values<'m> {
@@ -154,7 +159,11 @@ impl<'m> Values<'m> {
                 Layout::from_shared(index, l, |at| shared.field_layout(index, at), pad32)
             })
             .collect();
-        Values { shared, layouts }
+        Values {
+            shared,
+            layouts,
+            enabled: true,
+        }
     }
 
     /// No layouts: every value keeps its boxed representation (a test compiles a program this way
@@ -163,12 +172,18 @@ impl<'m> Values<'m> {
         Values {
             shared: SharedValues::none(m),
             layouts: Vec::new(),
+            enabled: false,
         }
     }
 
     /// The index of the layout of `ty`, if it is held by value.
     pub(crate) fn index(&self, ty: TypeId) -> Option<usize> {
         self.shared.index(ty)
+    }
+
+    /// Whether the by-value representation is enabled (false for `Values::none`).
+    pub(crate) fn enabled(&self) -> bool {
+        self.enabled
     }
 
     pub(crate) fn get(&self, index: usize) -> &Layout {

@@ -690,15 +690,6 @@ impl<'m> Lowerer<'m> {
             .collect()
     }
 
-    /// The extern address of the descriptor of an array of `em_word` elements.
-    pub(super) fn array_desc_for(&mut self, cx: &mut Cx<'_>, dst_ty: Option<TypeId>) -> Value {
-        let refs = dst_ty.is_some_and(|t| match self.core().ty(t) {
-            Type::Array(elem) => self.lir_repr(*elem) == Repr::Ref,
-            _ => false,
-        });
-        Value::Local(self.array_desc(cx, refs))
-    }
-
     pub(super) fn lir_repr(&self, ty: TypeId) -> Repr {
         emela_lir::repr_of(self.core(), ty)
     }

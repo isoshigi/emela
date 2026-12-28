@@ -4,6 +4,7 @@
 //! and data objects) with the shared Layer 6 by-value representation. It is not shared with the C
 //! or WASM emitters: no C syntax, no C-specific by-value struct layout, no program-specific C glue.
 
+mod array;
 mod builtin;
 mod entry;
 mod expr;
@@ -1118,17 +1119,6 @@ impl<'m> Lowerer<'m> {
             dst: dst.map(|d| (cx.v(d), f.vars[d].repr, self.values.agg(f.vars[d].ty))),
         });
         cx.resume_blocks.push(resume_block);
-    }
-
-    /// The descriptor of an array of `em_word` elements.
-    fn array_desc(&mut self, cx: &mut Cx<'_>, refs: bool) -> LocalId {
-        let g = if refs {
-            RuntimeGlobal::DescArrayRef
-        } else {
-            RuntimeGlobal::DescArrayVal
-        };
-        let e = self.runtime_global(g);
-        cx.fb.ins(Ty::Ptr, Op::AddrOfExtern(e))
     }
 }
 

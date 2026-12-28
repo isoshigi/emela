@@ -37,7 +37,7 @@
 //! boundaries store (E1 step 5).
 
 use emela_core::TypeId;
-pub(crate) use emela_lir::analysis::values::{Layout, all_scalar};
+pub(crate) use emela_lir::analysis::values::Layout;
 use emela_lir::analysis::values::{Options, Values as SharedValues};
 use emela_lir::{FnId, Module};
 
@@ -80,7 +80,7 @@ impl<'m> Values<'m> {
 mod tests {
     use super::*;
     use emela_core::{EffectDef, EnumDef, OpDef, Type, VariantDef};
-    use emela_lir::analysis::values::FieldSpan;
+    use emela_lir::analysis::values::{FieldSpan, all_scalar};
     use emela_lir::{Callee, Const, FnBuilder, Operand, Repr, Term, Value};
 
     /// The layouts of a module with one function, whose body `build` writes. The module is
@@ -786,9 +786,10 @@ mod tests {
     }
 
     #[test]
-    fn a_nested_record_has_no_inline_array_layout_yet() {
-        // An inline array element has no per-field reference map, so it holds only scalar leaves.
-        // A nested record is still boxed (E1 step 5) and a wider element layout is E2 step 3.
+    fn a_nested_record_expands_into_the_inline_array_layout() {
+        // A nested record of scalar fields expands in place: it has no reference leaf, so the
+        // array element is still a flat span of 8-byte scalar slots when the record is held by
+        // value.
         let mut core = emela_core::Module::new();
         let inner = record(
             &mut core,
@@ -796,7 +797,10 @@ mod tests {
             vec![("x", TypeId::INT), ("y", TypeId::INT)],
         );
         let outer = record(&mut core, "Line", vec![("a", inner), ("b", inner)]);
-        assert!(all_scalar(&core, outer).is_none());
+        let layout = all_scalar(&core, outer).expect("a nested all-scalar record");
+        assert_eq!(layout.slots(), 4);
+        assert_eq!(layout.size, 32);
+        assert!(layout.nested);
     }
 
     #[test]

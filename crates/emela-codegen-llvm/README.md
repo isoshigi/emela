@@ -68,6 +68,12 @@ with `TargetMachine` (`initialize_native`, `RelocMode::PIC`, `CodeModel::Default
   `cold` but **not** `noreturn` (it records a pending defect and returns); only `em_unreachable` is
   `noreturn`. Layout offsets in `rt_shims.ll` are checked against `emela_runtime_c::abi` by a unit
   test.
+- Array elements use the shared `emela_lir::ArrayElementForm`: all-scalar records and tuples are
+  stored inline as one 8-byte slot per scalar leaf (`value_size = 8 * slots`, `refs[0] = false`),
+  with the descriptor contract from `emela_runtime_c::abi` and the runtime's `em_array_*_agg`
+  helpers for boxed boundaries. Reads into a by-value `Agg` destination load the leaves directly;
+  `Array.set` writes them on the unique in-place fast path. `ArrayMapRange` keeps the defect
+  shortening and drop, and releases a temporary element box after copying a boxed result.
 - Descriptors, static nullary objects, static closures, string literals and the scheduler function
   table are constant globals; mutable globals (`em_const` cells, export slots, `em_sched`) are not.
 - `DataObject` globals use a packed struct of `[k x i8]` byte chunks and `i64` `ptrtoint` slots
@@ -83,5 +89,7 @@ Additional tests cover `@export(c, ...)` across all boundary types and NULL fail
 `@external(c, ...)` NUL-byte strings, Bool/Bytes/Handle external round trips, `ArraySet`'s
 `emela_rt_array_owned_at` fast path, `RuntimeOp::Concat`'s entry-block stack slot, a
 `-DEMELA_ALLOC_STATS` measurement runtime (fast-path and concat allocation counts), `Entry::Tests`
-output, `compile_with_options`, and the `rt_shims.ll` layout constants and allocator guards
-against `emela_runtime_c::abi` / the runtime header.
+output, `compile_with_options`, the E2 inline array element programs (round trip, record/tuple/
+nested/mixed elements, allocation counts, pre-optimisation IR contract, and a boxed element type),
+and the `rt_shims.ll` layout constants and allocator guards against `emela_runtime_c::abi` / the
+runtime header.
