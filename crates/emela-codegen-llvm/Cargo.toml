@@ -1,13 +1,19 @@
 [package]
 name = "emela-codegen-llvm"
-description = "LLVM backend for the Emela native IR (NIR)"
+description = "Direct LIR -> LLVM IR native backend"
 edition.workspace = true
 version.workspace = true
 license.workspace = true
 
 [dependencies]
-emela-nir = { path = "../emela-nir" }
+emela-core.workspace = true
+emela-lir.workspace = true
+emela-runtime-c.workspace = true
 inkwell = { version = "0.11", features = ["llvm23-1"] }
+la-arena.workspace = true
+rustc-hash.workspace = true
 
 [dev-dependencies]
-emela-codegen-native = { path = "../emela-codegen-native" }
+emela-resolve.workspace = true
+emela-syntax.workspace = true
+emela-types.workspace = true

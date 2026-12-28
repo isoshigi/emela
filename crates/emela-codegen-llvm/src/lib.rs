@@ -1,10 +1,16 @@
-//! LLVM backend for Emela's verified native IR ([`emela_nir::Module`]).
+//! Direct LIR → LLVM IR native backend.
 //!
-//! [`emit`] lowers a verified NIR module to LLVM IR using `inkwell` and emits an x86-64 ELF
-//! object file carrying every defined function, data object and external symbol reference of the
-//! module. The generated LLVM module is verified before object emission.
+//! [`emit`] lowers a verified [`emela_lir::Module`] (`Stage::RefCounted`) straight to LLVM IR,
+//! defines the fixed runtime's hot paths as private functions in the emitted module, runs the
+//! selected LLVM optimisation pipeline and writes an ELF object file. The generated module is
+//! verified by LLVM before and after the pass pipeline.
+//!
+//! [`compile`] runs the shared Core → `RefCounted` LIR pipeline and returns the object together
+//! with the bundled and host C files the external functions of the program refer to.
 
 mod lower;
+mod nir;
+mod rt_shims;
 
 use std::sync::Once;
 
@@ -12,6 +18,8 @@ use inkwell::OptimizationLevel;
 use inkwell::targets::{
     CodeModel, FileType, InitializationConfig, RelocMode, Target, TargetMachine,
 };
+
+pub use emela_lir::prepare::{Entry, Error, ErrorKind, Run, TestEntry};
 
 /// LLVM optimisation level applied before object emission.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
@@ -49,10 +57,10 @@ pub struct EmitOptions {
     pub opt: OptLevel,
 }
 
-/// Why a NIR module could not be emitted as a native object file.
+/// Why a module could not be emitted as a native object file.
 #[derive(Debug)]
 pub enum EmitError {
-    /// A NIR construct or invariant that the backend cannot lower.
+    /// A construct or invariant that the backend cannot lower.
     Unsupported(String),
     /// An LLVM verification, pass-pipeline or object emission failure.
     Internal(String),
@@ -61,13 +69,26 @@ pub enum EmitError {
 impl std::fmt::Display for EmitError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            EmitError::Unsupported(detail) => write!(f, "unsupported NIR construct: {detail}"),
+            EmitError::Unsupported(detail) => write!(f, "unsupported construct: {detail}"),
             EmitError::Internal(detail) => write!(f, "internal LLVM backend error: {detail}"),
         }
     }
 }
 
 impl std::error::Error for EmitError {}
+
+/// The ELF object of a compiled program and the C files its external functions need.
+#[derive(Debug, Clone)]
+pub struct LlvmOutput {
+    /// The ELF object file containing every defined function, data object and external reference.
+    pub object: Vec<u8>,
+    /// Bundled host files the program's external functions point to (`HostModule::Bundled`), as
+    /// (path relative to `lib/`, contents).
+    pub bundled: Vec<(String, String)>,
+    /// C sources of the project that external functions point to (`HostModule::File`, absolute
+    /// paths).
+    pub host_files: Vec<String>,
+}
 
 fn internal(detail: impl Into<String>) -> EmitError {
     EmitError::Internal(detail.into())
@@ -95,19 +116,43 @@ fn target_machine(opt: OptLevel) -> Result<TargetMachine, EmitError> {
         .ok_or_else(|| internal("could not create the native TargetMachine"))
 }
 
-/// Emits an x86-64 Linux ELF object file for `module`.
-///
-/// Every NIR function, data object and external symbol is declared in the LLVM module; `mem2reg`
-/// and the standard optimisation pipeline run at [`OptLevel::Less`] and above so that the
-/// entry-block `alloca`s for NIR locals become SSA registers.
-pub fn emit(module: &emela_nir::Module, options: &EmitOptions) -> Result<Vec<u8>, EmitError> {
+/// Emits an ELF object file for `lir` and its entry points.
+pub fn emit(
+    lir: &emela_lir::Module,
+    entry: &Run,
+    scheduler: &[emela_lir::FnId],
+    options: &EmitOptions,
+) -> Result<Vec<u8>, EmitError> {
+    emit_inner(lir, entry, scheduler, options).map(|(object, _)| object)
+}
+
+fn emit_inner(
+    lir: &emela_lir::Module,
+    entry: &Run,
+    scheduler: &[emela_lir::FnId],
+    options: &EmitOptions,
+) -> Result<(Vec<u8>, nir::Output), EmitError> {
+    let nir_run = match entry {
+        Run::Main(main, exports) => nir::lower::Run::Main(*main, exports.clone()),
+        Run::Tests(tests) => nir::lower::Run::Tests(tests.clone()),
+    };
+    let output = nir::lower(lir, &nir_run, scheduler).map_err(|errors| {
+        EmitError::Unsupported(
+            errors
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )
+    })?;
+    let nir = &output.nir;
     let machine = target_machine(options.opt)?;
     let context = inkwell::context::Context::create();
     let llvm_module = context.create_module("emela");
     llvm_module.set_triple(&TargetMachine::get_default_triple());
     llvm_module.set_data_layout(&machine.get_target_data().get_data_layout());
 
-    lower::lower_module(&context, &llvm_module, module)?;
+    lower::lower_module(&context, &llvm_module, nir)?;
 
     llvm_module
         .verify()
@@ -137,5 +182,50 @@ pub fn emit(module: &emela_nir::Module, options: &EmitOptions) -> Result<Vec<u8>
     let buffer = machine
         .write_to_memory_buffer(&llvm_module, FileType::Object)
         .map_err(|e| internal(format!("LLVM object emission failed: {e}")))?;
-    Ok(buffer.as_slice().to_vec())
+    Ok((buffer.as_slice().to_vec(), output))
+}
+
+/// Compiles lowered Core IR (self tail calls loopified, as `emela_core::lower` leaves it) to an
+/// ELF object ([`LlvmOutput`]).
+pub fn compile(core: &emela_core::Module, entry: &Entry) -> Result<LlvmOutput, Vec<Error>> {
+    compile_with(core, entry, true)
+}
+
+/// [`compile`] with the LIR optimisation passes switched on or off.
+pub fn compile_with(
+    core: &emela_core::Module,
+    entry: &Entry,
+    optimize: bool,
+) -> Result<LlvmOutput, Vec<Error>> {
+    compile_with_lir(core, entry, optimize, emela_lir::opt::Options::default())
+}
+
+/// [`compile_with`] with the LIR pass flags chosen by `lir_options`.
+pub fn compile_with_lir(
+    core: &emela_core::Module,
+    entry: &Entry,
+    optimize: bool,
+    lir_options: emela_lir::opt::Options,
+) -> Result<LlvmOutput, Vec<Error>> {
+    let prepared = emela_lir::prepare::prepare_with_check(
+        core,
+        entry,
+        emela_lir::prepare::Options {
+            optimize,
+            lir_options,
+        },
+        emela_runtime_c::check::unsupported,
+    )?;
+    let (object, output) = emit_inner(
+        &prepared.lir,
+        &prepared.entry,
+        &prepared.scheduler,
+        &EmitOptions::default(),
+    )
+    .map_err(|e| vec![Error::new(ErrorKind::Internal, e.to_string())])?;
+    Ok(LlvmOutput {
+        object,
+        bundled: output.bundled,
+        host_files: output.host_files,
+    })
 }
