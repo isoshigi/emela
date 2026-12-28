@@ -1,7 +1,7 @@
 //! The shared pipeline from lowered Core IR to the `RefCounted` Heap IR.
 //!
-//! This is the part of `emela-codegen-c::compile_with_values_and_lir` and
-//! `emela-codegen-native::prepare` that does not belong to any emitter: resolve the entry roots,
+//! This is the part of `emela-codegen-c::compile_with_values_and_lir` and the native backends'
+//! `compile*` entry points that does not belong to any emitter: resolve the entry roots,
 //! monomorphise, convert to the Flow IR, run the backend's Flow IR check (before the Heap IR
 //! passes, so the diagnostics are about what the entry reaches), lower to the Heap IR, verify and
 //! prune. Backends own only their emitter and the mapping of [`ErrorKind`] to their own diagnostic

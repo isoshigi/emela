@@ -1,6 +1,6 @@
 [package]
 name = "emela-backend-bench"
-description = "Evaluation harness comparing the LLVM and Cranelift NIR backends"
+description = "Evaluation harness comparing the C (cc -O2) and LLVM (O0/O1/O2/O3) native backends"
 edition.workspace = true
 version.workspace = true
 license.workspace = true
@@ -9,9 +9,12 @@ publish = false
 [dependencies]
 emela-core.workspace = true
 emela-lir.workspace = true
-emela-nir = { path = "../emela-nir" }
-emela-codegen-native = { path = "../emela-codegen-native" }
+emela-runtime-c.workspace = true
+# Lowering real `.emel` sources to Core IR shares emela-core's test support.
+emela-syntax.workspace = true
+emela-resolve.workspace = true
+emela-types.workspace = true
+la-arena.workspace = true
 emela-codegen-c = { path = "../emela-codegen-c" }
 emela-codegen-llvm = { path = "../emela-codegen-llvm" }
-emela-codegen-cranelift = { path = "../emela-codegen-cranelift" }
 tempfile.workspace = true
