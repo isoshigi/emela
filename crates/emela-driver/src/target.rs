@@ -7,8 +7,9 @@ pub enum Target {
     /// JS run on the JS host (Tier 1).
     #[default]
     Js,
-    /// An executable for the machine that builds, made by emitting C and compiling it with the C
-    /// compiler of that machine (Tier 2, `[target.native]`).
+    /// An executable for the machine that builds, made by emitting an LLVM object and linking it
+    /// with the fixed C runtime and host C files through the C compiler of that machine (Tier 2,
+    /// `[target.native]`).
     Native,
     /// WebAssembly (WASI) run with `wasmtime` (Tier 1).
     Wasm,

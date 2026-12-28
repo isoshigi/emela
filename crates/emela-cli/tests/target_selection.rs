@@ -190,6 +190,8 @@ fn the_native_target() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "{stderr}");
     assert!(root.join("target/emela/native/main").is_file());
+    assert!(root.join("target/emela/native/main.o").is_file());
+    assert!(root.join("target/emela/native/main.bc").is_file());
     assert!(root.join("target/emela/native/emela.h").is_file());
 }
 
@@ -236,6 +238,85 @@ fn native_tests_build_into_test_native() {
     assert!(root.join("target/emela/test-native/main").is_file());
 }
 
+/// `[target.native.output]`: a profiling build writes the same files plus its symbols table and
+/// profile files, whose rows name the paths of the Emela functions.
+#[test]
+fn native_profile_build_writes_a_symbols_table() {
+    let have_cc = Command::new("cc")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if !have_cc {
+        eprintln!("skipping: cannot start the C compiler `cc`");
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    write(root, "Pome.toml", "");
+    write(root, "src/main.emel", "fn main() {}\n");
+    let output = emela(root, &["build", "--target", "native", "--profile"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    for file in ["main", "emela.h", "main.o", "main.bc", "symbols.tsv"] {
+        assert!(
+            root.join("target/emela/native").join(file).is_file(),
+            "{file}"
+        );
+    }
+    let table = std::fs::read_to_string(root.join("target/emela/native/symbols.tsv")).unwrap();
+    for line in table.lines() {
+        let row: Vec<&str> = line.split('\t').collect();
+        assert_eq!(row.len(), 4, "{row:?}");
+        assert!(row[0].starts_with(row[2]), "{row:?}");
+    }
+    assert!(
+        table.lines().any(|l| l.starts_with("Main.main\t")),
+        "{table}"
+    );
+    assert!(
+        table.lines().any(|l| l.starts_with("Main.main$entry\t")),
+        "{table}"
+    );
+}
+
+/// `--no-opt` keeps the behaviour of `run` and `test` with the LLVM native backend.
+#[test]
+fn native_no_opt_run_and_test_keep_behaviour() {
+    let have_cc = Command::new("cc")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if !have_cc {
+        eprintln!("skipping: cannot start the C compiler `cc`");
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    write(root, "Pome.toml", "");
+    write(
+        root,
+        "src/main.emel",
+        "fn main() {\n  dbg(6 * 7)\n  ()\n}\n\n@test\nfn works() {\n  assert 1 + 1 == 2\n}\n",
+    );
+    let default = emela(root, &["run", "--target", "native"]);
+    let no_opt = emela(root, &["run", "--target", "native", "--no-opt"]);
+    assert_eq!(
+        (
+            default.status.code(),
+            String::from_utf8_lossy(&default.stderr).into_owned()
+        ),
+        (
+            no_opt.status.code(),
+            String::from_utf8_lossy(&no_opt.stderr).into_owned()
+        ),
+        "default vs --no-opt"
+    );
+    assert!(default.status.success(), "{:?}", default);
+    assert!(String::from_utf8_lossy(&default.stderr).contains("42"));
+    let test = emela(root, &["test", "--target", "native", "--no-opt"]);
+    assert!(test.status.success(), "{:?}", test);
+}
+
 /// `[cmd.profile]`: `--profile` with a target other than `native`, given or by default, is an error
 /// in the command-line arguments, as an unknown value of `--target` is, and nothing is built.
 /// `check` does not take the flag.
@@ -262,4 +343,67 @@ fn profile_needs_the_native_target() {
     }
     let output = emela(root, &["check", "--profile"]);
     assert_eq!(output.status.code(), unknown);
+}
+
+/// `[target.native.cc]`: `EMELA_CC` names the selected compiler. A Clang-compatible `cc` earlier on
+/// `PATH` is never substituted for an explicit non-Clang `EMELA_CC`, and the selected compiler
+/// takes the object link path without `-flto=thin`.
+#[cfg(unix)]
+#[test]
+fn emela_cc_gcc_does_not_switch_to_clang_on_path() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    write(root, "Pome.toml", "");
+    write(root, "src/main.emel", "fn main() {}\n");
+
+    let bin = tempfile::tempdir().unwrap();
+    let write_script = |dir: &Path, name: &str, body: &str| -> std::path::PathBuf {
+        let path = dir.join(name);
+        std::fs::write(&path, body).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    };
+    let clang_log = root.join("path-clang.args");
+    let gcc_log = root.join("selected-gcc.args");
+    write_script(
+        bin.path(),
+        "cc",
+        &format!(
+            "#!/bin/sh\nif [ \"$1\" = --version ]; then echo 'clang version 23.0.0'; exit 0; fi\nprintf '%s\\n' \"$@\" >> '{}'\nexit 1\n",
+            clang_log.display()
+        ),
+    );
+    write_script(
+        bin.path(),
+        "fake-gcc",
+        &format!(
+            "#!/bin/sh\nif [ \"$1\" = --version ]; then echo 'gcc (GCC) 16.0.0'; exit 0; fi\nprintf '%s\\n' \"$@\" >> '{}'\n: > main\n",
+            gcc_log.display()
+        ),
+    );
+    let output = Command::new(env!("CARGO_BIN_EXE_emela"))
+        .args(["build", "--target", "native"])
+        .current_dir(root)
+        .env("PATH", bin.path())
+        .env("EMELA_CC", "fake-gcc")
+        .env_remove("EMELA_CC_ARGS")
+        .env("NO_COLOR", "1")
+        .env("EMELA_POMEPROXY", "off")
+        .env("EMELA_POME_CACHE", root.join(".cache"))
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(
+        !clang_log.exists(),
+        "the PATH `cc` (Clang-compatible) was invoked instead of EMELA_CC"
+    );
+    let args = std::fs::read_to_string(&gcc_log).unwrap();
+    let args: Vec<&str> = args.lines().collect();
+    assert!(args.contains(&"main.o"), "{args:?}");
+    assert!(!args.contains(&"main.bc"), "{args:?}");
+    assert!(!args.contains(&"-flto=thin"), "{args:?}");
+    assert!(root.join("target/emela/native/main").is_file());
+    assert!(root.join("target/emela/native/main.bc").is_file());
 }

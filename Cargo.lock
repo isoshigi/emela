@@ -506,6 +506,7 @@ dependencies = [
  "ariadne",
  "emela-codegen-c",
  "emela-codegen-js",
+ "emela-codegen-llvm",
  "emela-codegen-wasm",
  "emela-core",
  "emela-fmt",

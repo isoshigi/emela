@@ -5,7 +5,7 @@ use std::fmt::Write as _;
 use std::path::Path;
 use std::time::Duration;
 
-use emela_codegen_c::Symbol;
+use emela_lir::Symbol;
 
 use super::{FREQUENCY, Frame, Sample};
 

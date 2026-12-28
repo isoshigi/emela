@@ -4,6 +4,7 @@
 mod backends;
 mod c;
 mod http_service;
+mod native;
 mod profile;
 mod suspend_parity;
 mod wasm;

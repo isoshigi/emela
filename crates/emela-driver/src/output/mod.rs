@@ -1,5 +1,5 @@
-//! What a [`crate::Backend`] outputs (JS or C), and writing it out. The files that `@external`
-//! points to are copied into the output by [`host_files`].
+//! What a [`crate::Backend`] outputs (JS, a native object or WASM), and writing it out. The files
+//! that `@external` points to are copied into the output by [`host_files`].
 
 use std::path::{Component, Path, PathBuf};
 
@@ -13,7 +13,8 @@ pub(crate) mod imports;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OutputFile {
     pub path: PathBuf,
-    /// The contents, as bytes (text for JS and C, the encoded module for WASM).
+    /// The contents, as bytes (text for JS and C, the ELF object for native, the encoded module
+    /// for WASM).
     pub contents: Vec<u8>,
 }
 
@@ -25,13 +26,15 @@ impl OutputFile {
         }
     }
 
-    /// The contents as text (JS and C output); empty if they are not valid UTF-8.
+    /// The contents as text (JS and C output); empty if they are not valid UTF-8 (the native
+    /// object is binary).
     pub fn text(&self) -> &str {
         std::str::from_utf8(&self.contents).unwrap_or("")
     }
 }
 
-/// `entry` is one of `files`: the `.mjs` run on node for JS, `main.c` for C (see [`crate::Backend::finish`]).
+/// `entry` is one of `files`: the `.mjs` run on node for JS, `main.o` for the native object, and
+/// `main.wasm` for WASM (see [`crate::Backend::finish`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BuildOutput {
     pub files: Vec<OutputFile>,

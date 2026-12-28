@@ -11,8 +11,9 @@ use std::path::{Path, PathBuf};
 use emela_codegen_js::{SERVE_FILE, TEST_EVENT_PREFIX};
 use serde_json::{Value, json};
 
-use crate::backend::c::{C_EXECUTABLE, CC_FLAGS, CC_LIBS, CoreC};
+use crate::backend::c::{C_EXECUTABLE, CC_FLAGS, CC_LIBS};
 use crate::backend::js::CoreJs;
+use crate::backend::llvm::{CoreNative, NATIVE_BITCODE_FILE, NATIVE_OBJECT_FILE};
 use crate::backend::testing::{LowerTests, TestBackend, TestModule, emit_selected};
 use crate::backend::wasm::CoreWasm;
 use crate::check::analysis::Analysis;
@@ -69,10 +70,12 @@ impl CompilerRequest<'_> {
 
     /// `emela compiler emit`: writes the output that `request` asks for.
     pub fn emit(&self, input: &Input, request: &EmitRequest) -> (String, bool) {
-        let mut c = CoreC::default();
+        // `emela compiler` reads neither `EMELA_CC` nor `EMELA_CC_ARGS` (`[cmd.compiler]`): the
+        // emitted object is always the normal-build object.
+        let mut native = CoreNative::default().with_normal_alloc_guard();
         let (analysis, emitted) = match request.target {
             Target::Js => emit(self.fs, input, request, &mut CoreJs),
-            Target::Native => emit(self.fs, input, request, &mut c),
+            Target::Native => emit(self.fs, input, request, &mut native),
             Target::Wasm => emit(self.fs, input, request, &mut CoreWasm::default()),
         };
         if analysis
@@ -83,7 +86,7 @@ impl CompilerRequest<'_> {
             // Permissions or a file in the way, which are not inputs.
             self.fs.depends_on_more();
         }
-        let output = emitted.map(|emitted| output_json(request, &emitted, c.sources()));
+        let output = emitted.map(|emitted| output_json(request, &emitted, native.sources()));
         self.analysis(input, &analysis, output)
     }
 
@@ -278,6 +281,12 @@ fn output_json(request: &EmitRequest, emitted: &Emitted, c_sources: &[PathBuf]) 
             "executable": C_EXECUTABLE,
         })
     });
+    let llvm = (request.target == Target::Native).then(|| {
+        json!({
+            "object": NATIVE_OBJECT_FILE,
+            "bitcode": NATIVE_BITCODE_FILE,
+        })
+    });
     let wasmtime = (request.target == Target::Wasm).then(|| {
         let args = if emitted.http_service {
             wasmtime_serve_args()
@@ -295,6 +304,7 @@ fn output_json(request: &EmitRequest, emitted: &Emitted, c_sources: &[PathBuf]) 
         "packages": packages,
         "http_service": emitted.http_service,
         "cc": cc,
+        "llvm": llvm,
         "wasmtime": wasmtime,
         "tests": emitted.tests.as_ref().map(|(names, filtered_out)| json!({
             "names": names,

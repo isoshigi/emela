@@ -1,7 +1,7 @@
 //! The pipeline from syntax to codegen.
 //!
 //! Holds the source table, collects and renders each stage's diagnostics, and runs the emitted JS
-//! on node (or builds the emitted C with cc and runs the executable).
+//! on node (or builds the LLVM object and fixed C runtime with cc and runs the executable).
 
 pub use command::compiler::{API_VERSION, CompilerRequest, EmitRequest, TestSelection};
 pub use command::doctor::{DoctorFormat, doctor};
@@ -31,6 +31,7 @@ pub use backend::c::{
     compile_runtime_object, run_native,
 };
 pub use backend::js::{CoreJs, JS_ENTRY_FILE};
+pub use backend::llvm::{CoreNative, NATIVE_BITCODE_FILE, NATIVE_OBJECT_FILE};
 pub use command::doc::{
     DocChild, DocItem, DocKind, DocModule, collect_docs, render_html, render_markdown,
 };

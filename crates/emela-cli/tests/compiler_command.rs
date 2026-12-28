@@ -151,6 +151,31 @@ fn emit_writes_what_build_and_test_write() {
             let mut named: Vec<PathBuf> = serde_json::from_value(output["files"].clone()).unwrap();
             named.sort();
             assert_eq!(named, files.keys().cloned().collect::<Vec<_>>());
+            if target == "native" {
+                let main_o = PathBuf::from("main.o");
+                assert!(
+                    files
+                        .get(&main_o)
+                        .is_some_and(|b| b.starts_with(b"\x7fELF"))
+                );
+                let main_bc = PathBuf::from("main.bc");
+                assert!(
+                    files
+                        .get(&main_bc)
+                        .is_some_and(|b| b.starts_with(b"BC\xc0\xde")),
+                    "main.bc is missing or is not LLVM bitcode"
+                );
+                assert!(!files.contains_key(Path::new("main.c")));
+                let sources: Vec<String> =
+                    serde_json::from_value(output["cc"]["sources"].clone()).unwrap();
+                assert_eq!(&sources[..2], ["main.o", "emela_runtime.c"]);
+                assert_eq!(
+                    output["llvm"],
+                    json!({ "object": "main.o", "bitcode": "main.bc" })
+                );
+            } else {
+                assert!(output["llvm"].is_null());
+            }
             let entry = match (target, tests) {
                 ("js", false) => json!("main.mjs"),
                 ("js", true) => json!("emela_test.mjs"),
@@ -168,6 +193,43 @@ fn emit_writes_what_build_and_test_write() {
             }
         }
     }
+}
+
+/// `emela compiler emit` reads neither `EMELA_CC` nor `EMELA_CC_ARGS`: the emitted files are the
+/// normal-build files whichever C compiler environment is set, and no compiler is started.
+#[test]
+fn emit_ignores_the_c_compiler_environment() {
+    let dir = project(&[("Pome.toml", ""), ("src/main.emel", MAIN)]);
+    let run = |out: &str, cc_args: &str| {
+        let output = Command::new(env!("CARGO_BIN_EXE_emela"))
+            .args(["compiler", "emit", "--target", "native", "--out-dir", out])
+            .current_dir(dir.path())
+            .env("PATH", "")
+            .env("EMELA_CC", "/nonexistent/emela-test-cc")
+            .env("EMELA_CC_ARGS", cc_args)
+            .env("EMELA_POMEPROXY", "off")
+            .env("EMELA_POME_CACHE", dir.path().join("no-cache"))
+            .env("NO_COLOR", "1")
+            .output()
+            .unwrap();
+        assert_eq!(text(&output.stderr), "");
+        let answer: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(answer["ok"], true, "{}", answer["rendered"]);
+        assert_eq!(
+            answer["output"]["llvm"],
+            json!({ "object": "main.o", "bitcode": "main.bc" })
+        );
+    };
+    run("plain", "");
+    run("measurement", "-DEMELA_ALLOC_STATS");
+    let plain = tree(&dir.path().join("plain"));
+    let measurement = tree(&dir.path().join("measurement"));
+    assert_eq!(plain, measurement);
+    assert!(
+        plain
+            .get(Path::new("main.bc"))
+            .is_some_and(|b| b.starts_with(b"BC\xc0\xde"))
+    );
 }
 
 /// The default output directories are those of `build` and `test`.
@@ -816,6 +878,10 @@ fn writes_results(target: &str) {
     }
     assert_eq!(written, "no newline");
     assert_eq!(events.pop(), Some(json!({ "event": "done" })));
+    assert!(
+        events.iter().all(|e| e["event"] != "start"),
+        "an ordinary test run must not write a start event: {events:?}"
+    );
     let names: Vec<_> = events.iter().map(|e| e["name"].clone()).collect();
     assert_eq!(Value::from(names), output["tests"]["names"]);
     let ok = |name: &str| json!({ "event": "result", "name": name, "outcome": "ok" });
@@ -888,14 +954,11 @@ fn an_early_exit_has_no_done(target: &str) {
         return;
     };
     assert_eq!(ran.status.code(), Some(0));
-    assert_eq!(
-        text(&ran.stdout),
-        format!(
-            "{}{{\"event\":\"result\",\"name\":\"first\",\"outcome\":\"ok\"}}\n",
-            output["tests"]["event_prefix"].as_str().unwrap()
-        ),
-        "{target}"
-    );
+    let prefix = output["tests"]["event_prefix"].as_str().unwrap();
+    let result = format!("{prefix}{{\"event\":\"result\",\"name\":\"first\",\"outcome\":\"ok\"}}");
+    let stdout = text(&ran.stdout);
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(lines, [result.as_str()], "{target}");
 }
 
 #[test]

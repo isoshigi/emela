@@ -171,7 +171,8 @@ pub struct TestCase {
     pub function: FnId,
 }
 
-/// The plug-in point for test emission (JS, or C with [`crate::CoreC`]). Called only when there are no errors.
+/// The plug-in point for test emission (JS, native with [`crate::CoreNative`], or WASM with
+/// [`crate::CoreWasm`]). Called only when there are no errors.
 pub trait TestBackend<P> {
     /// In declaration order.
     fn test_names(&self, program: &P) -> Vec<String>;

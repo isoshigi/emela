@@ -77,6 +77,25 @@ struct TargetReport {
     target: Target,
     required: bool,
     programs: Vec<ProgramCheck>,
+    /// Optional capability of the target, never part of the required status or exit code. For
+    /// `native`, whether the selected C compiler is Clang-compatible and can link ThinLTO.
+    thin_lto: Option<ThinLtoCheck>,
+}
+
+/// The optional ThinLTO capability of the native target. Native builds without it fall back to
+/// the object link path, so it never makes the target fail (`[cmd.doctor]`).
+struct ThinLtoCheck {
+    available: bool,
+    /// The selected C compiler, resolved on PATH when it was found.
+    compiler: PathBuf,
+}
+
+impl ThinLtoCheck {
+    fn message(&self) -> Option<&'static str> {
+        (!self.available).then_some(
+            "ThinLTO requires a Clang-compatible C compiler; native builds use the object link path",
+        )
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -521,10 +540,22 @@ fn report(required: Option<Target>, env: &dyn Fn(&str) -> Option<OsString>) -> R
                     check_cc_links(p, env);
                 }
             }
+            let thin_lto = (target == Target::Native).then(|| {
+                let (program, _) = crate::backend::c::cc_command_in(env);
+                let resolved = find_executable(&program, env);
+                let available = resolved
+                    .as_deref()
+                    .is_some_and(crate::backend::c::is_clang_compatible);
+                ThinLtoCheck {
+                    available,
+                    compiler: resolved.unwrap_or(program),
+                }
+            });
             TargetReport {
                 target,
                 required: required == Some(target),
                 programs,
+                thin_lto,
             }
         })
         .collect();
@@ -616,6 +647,23 @@ fn program_result(out: &mut String, color: bool, p: &ProgramCheck) {
     }
 }
 
+/// The optional ThinLTO line under the native target. It is labelled `optional` and never has a
+/// result mark, because it cannot fail the target (`[cmd.doctor]`).
+fn thin_lto(out: &mut String, check: &ThinLtoCheck) {
+    let text = if check.available {
+        format!(
+            "ThinLTO available (Clang-compatible C compiler `{}`)",
+            check.compiler.display()
+        )
+    } else {
+        format!(
+            "ThinLTO unavailable (the selected C compiler `{}` is not Clang-compatible; native builds use the object link path)",
+            check.compiler.display()
+        )
+    };
+    item(out, false, "", None, "optional", &text);
+}
+
 /// The report for a person at a terminal (`[cmd.doctor]`).
 fn render_text(report: &Report, version: &str, color: bool) -> String {
     let mut out = String::new();
@@ -624,6 +672,9 @@ fn render_text(report: &Report, version: &str, color: bool) -> String {
         heading(&mut out, color, target.target.name(), target.required);
         for p in &target.programs {
             program(&mut out, color, p);
+        }
+        if let Some(check) = &target.thin_lto {
+            thin_lto(&mut out, check);
         }
     }
 
@@ -667,6 +718,10 @@ fn program_json(p: &ProgramCheck) -> serde_json::Value {
 ///
 /// When the Pome settings cannot be read, `proxy`, `sumdb` and `private` are `null`: the
 /// specification shows no key for the error yet.
+///
+/// Each target has an `optional` key: for `native` it reports the optional ThinLTO capability of
+/// the selected C compiler as `thin_lto` (`available`, `compiler` and `message`), and it is `null`
+/// for the other targets. It never affects the statuses of `programs` or the exit code.
 fn render_json(report: &Report, version: &str) -> String {
     let targets: Vec<_> = report
         .targets
@@ -676,6 +731,15 @@ fn render_json(report: &Report, version: &str) -> String {
                 "target": t.target.name(),
                 "required": t.required,
                 "programs": t.programs.iter().map(program_json).collect::<Vec<_>>(),
+                "optional": t.thin_lto.as_ref().map(|check| {
+                    serde_json::json!({
+                        "thin_lto": {
+                            "available": check.available,
+                            "compiler": check.compiler.display().to_string(),
+                            "message": check.message(),
+                        }
+                    })
+                }),
             })
         })
         .collect();
@@ -1547,6 +1611,66 @@ mod process_tests {
         assert_eq!(exit_code(&report(None, &env)), 0);
     }
 
+    /// `[cmd.doctor]`: ThinLTO is reported as an optional capability of the selected C compiler
+    /// and never changes the exit code of a required `native` target.
+    #[test]
+    fn optional_thinlto_follows_the_selected_compiler_and_never_fails_native() {
+        let dir = tempfile::tempdir().unwrap();
+        fake(
+            dir.path(),
+            "clangcc",
+            "#!/bin/sh\nif [ \"$1\" = --version ]; then echo 'clang version 23.0.0'; fi\nexit 0\n",
+            0o755,
+        );
+        fake(
+            dir.path(),
+            "gcc",
+            "#!/bin/sh\nif [ \"$1\" = --version ]; then echo 'gcc (GCC) 16.0.0'; fi\nexit 0\n",
+            0o755,
+        );
+        // A Clang-compatible selected compiler reports ThinLTO as available and passes native.
+        let clang = dir.path().join("clangcc");
+        let env = on_path(dir.path(), &[("EMELA_CC", clang.to_str().unwrap())]);
+        let report_clang = report(Some(Target::Native), &env);
+        let thin = report_clang.targets[1].thin_lto.as_ref().unwrap();
+        assert!(thin.available);
+        assert_eq!(thin.compiler, clang);
+        assert_eq!(exit_code(&report_clang), 0);
+
+        // A GCC-like selected compiler reports ThinLTO as unavailable, but native still passes.
+        let gcc = dir.path().join("gcc");
+        let env = on_path(dir.path(), &[("EMELA_CC", gcc.to_str().unwrap())]);
+        let report_gcc = report(Some(Target::Native), &env);
+        let thin = report_gcc.targets[1].thin_lto.as_ref().unwrap();
+        assert!(!thin.available);
+        assert_eq!(thin.compiler, gcc);
+        assert!(thin.message().is_some());
+        assert_eq!(exit_code(&report_gcc), 0);
+
+        // A missing compiler is reported as unavailable and still fails the required target.
+        let empty = tempfile::tempdir().unwrap();
+        let env = on_path(empty.path(), &[]);
+        let report_missing = report(Some(Target::Native), &env);
+        let thin = report_missing.targets[1].thin_lto.as_ref().unwrap();
+        assert!(!thin.available);
+        assert_eq!(thin.compiler, PathBuf::from("cc"));
+        assert_eq!(exit_code(&report_missing), 1);
+
+        // PATH containing a Clang-compatible `cc` does not replace an explicit `EMELA_CC`.
+        let path_dir = tempfile::tempdir().unwrap();
+        fake(
+            path_dir.path(),
+            "cc",
+            "#!/bin/sh\nif [ \"$1\" = --version ]; then echo 'clang version 23.0.0'; fi\nexit 0\n",
+            0o755,
+        );
+        let env = on_path(path_dir.path(), &[("EMELA_CC", gcc.to_str().unwrap())]);
+        let report_env = report(Some(Target::Native), &env);
+        let thin = report_env.targets[1].thin_lto.as_ref().unwrap();
+        assert!(!thin.available);
+        assert_eq!(thin.compiler, gcc);
+    }
+
     // Output
 
     const EMELA: &str = "0.28.0+4e84642";
@@ -1603,6 +1727,7 @@ mod process_tests {
         native
           missing  target `native` needs a C compiler, but `cc` is not on PATH
                    install a C11 compiler and add it to PATH as `cc`, or set EMELA_CC to the compiler
+          optional ThinLTO unavailable (the selected C compiler `cc` is not Clang-compatible; native builds use the object link path)
         wasm (required)
           missing  target `wasm` needs wasmtime 49 or later, but `wasmtime` is not on PATH
                    install Wasmtime 49 or later and add it to PATH, or set EMELA_WASMTIME to the wasmtime executable
@@ -1646,6 +1771,7 @@ mod process_tests {
           ok       node 24.11.0 ([DIR]/node)
         native
           ok       cc Apple clang version 17.0.0 (clang-1700) ([DIR]/cc)
+          optional ThinLTO available (Clang-compatible C compiler `[DIR]/cc`)
         wasm
           too-old  target `wasm` needs wasmtime 49 or later, but `[DIR]/wasmtime` is 20.0.0
                    install Wasmtime 49 or later, or set EMELA_WASMTIME to a newer wasmtime executable
@@ -1732,6 +1858,7 @@ mod process_tests {
         ✓ ok       node 24.11.0 ([DIR]/node)
         native
         ✓ ok       cc Apple clang version 17.0.0 (clang-1700) ([DIR]/cc)
+          optional ThinLTO available (Clang-compatible C compiler `[DIR]/cc`)
         wasm
         ✗ too-old  target `wasm` needs wasmtime 49 or later, but `[DIR]/wasmtime` is 20.0.0
                    install Wasmtime 49 or later, or set EMELA_WASMTIME to a newer wasmtime executable
@@ -1777,6 +1904,7 @@ mod process_tests {
                             "target `js` needs Node 22 or later or Bun 1.4.3 or later, but `node` is not on PATH",
                             "install Node.js 22 or later or Bun 1.4.3 or later and add it to PATH, or set EMELA_JS_HOST to the JS host",
                         )],
+                        "optional": null,
                     },
                     {
                         "target": "native",
@@ -1786,6 +1914,13 @@ mod process_tests {
                             "target `native` needs a C compiler, but `cc` is not on PATH",
                             "install a C11 compiler and add it to PATH as `cc`, or set EMELA_CC to the compiler",
                         )],
+                        "optional": {
+                            "thin_lto": {
+                                "available": false,
+                                "compiler": "cc",
+                                "message": "ThinLTO requires a Clang-compatible C compiler; native builds use the object link path",
+                            },
+                        },
                     },
                     {
                         "target": "wasm",
@@ -1795,6 +1930,7 @@ mod process_tests {
                             "target `wasm` needs wasmtime 49 or later, but `wasmtime` is not on PATH",
                             "install Wasmtime 49 or later and add it to PATH, or set EMELA_WASMTIME to the wasmtime executable",
                         )],
+                        "optional": null,
                     },
                 ],
                 "pome": {
@@ -1827,6 +1963,16 @@ mod process_tests {
                 "version": "24.11.0",
                 "message": null,
                 "help": null,
+            })
+        );
+        assert_eq!(
+            json["targets"][1]["optional"],
+            serde_json::json!({
+                "thin_lto": {
+                    "available": true,
+                    "compiler": "[DIR]/cc",
+                    "message": null,
+                },
             })
         );
         assert_eq!(json["targets"][2]["programs"][0]["status"], "too-old");

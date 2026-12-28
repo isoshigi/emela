@@ -311,8 +311,8 @@ pub struct Checked<P> {
     pub diagnostics: Vec<Diagnostic>,
 }
 
-/// The plug-in point for the output stage (JS, or C with [`crate::CoreC`]). Called only when
-/// there are no errors.
+/// The plug-in point for the output stage (JS, native with [`crate::CoreNative`], or WASM with
+/// [`crate::CoreWasm`]). Called only when there are no errors.
 ///
 /// The trait and its output ([`BuildOutput`]) are shared by every target, so their names do not
 /// say JS (they were `JsBackend` and `JsOutput`). What only JS uses keeps the JS name
@@ -321,7 +321,7 @@ pub trait Backend<P> {
     fn emit(&mut self, program: &P, analysis: &Analysis) -> Result<BuildOutput, Vec<Diagnostic>>;
 
     /// Called after the output is written under `out_dir`, with the path of its entry. Returns the
-    /// path of what runs: the entry itself for JS, the executable cc made for C.
+    /// path of what runs: the entry itself for JS, the executable cc made for the native target.
     fn finish(&mut self, _out_dir: &Path, entry: PathBuf) -> Result<PathBuf, Vec<Diagnostic>> {
         Ok(entry)
     }

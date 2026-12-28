@@ -170,3 +170,58 @@ fn nothing_is_written_to_standard_error() {
     let output = emela(dir.path(), &["doctor"]);
     assert_eq!(String::from_utf8_lossy(&output.stderr), "");
 }
+
+#[cfg(unix)]
+#[test]
+fn optional_thinlto_reports_clang_and_gcc() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = tempfile::tempdir().unwrap();
+    let bin = temp.path();
+    let cc = |name: &str, version: &str| {
+        let path = bin.join(name);
+        std::fs::write(
+            &path,
+            format!("#!/bin/sh\nif [ \"$1\" = --version ]; then echo '{version}'; fi\nexit 0\n"),
+        )
+        .unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    };
+    let clang = cc("clang", "clang version 23.0.0");
+    let gcc = cc("gcc", "gcc (GCC) 16.0.0");
+    let cwd = dir_with(&[]);
+    let run = |compiler: &Path| {
+        Command::new(env!("CARGO_BIN_EXE_emela"))
+            .args(["doctor", "--target", "native", "--format", "json"])
+            .current_dir(cwd.path())
+            .env_clear()
+            .env("PATH", bin)
+            .env("EMELA_CC", compiler)
+            .output()
+            .unwrap()
+    };
+    let clang_json: serde_json::Value = serde_json::from_slice(&run(&clang).stdout).unwrap();
+    assert_eq!(
+        clang_json["targets"][1]["optional"]["thin_lto"]["available"],
+        true
+    );
+    assert_eq!(
+        clang_json["targets"][1]["optional"]["thin_lto"]["message"],
+        serde_json::Value::Null
+    );
+    let gcc_json: serde_json::Value = serde_json::from_slice(&run(&gcc).stdout).unwrap();
+    assert_eq!(
+        gcc_json["targets"][1]["optional"]["thin_lto"]["available"],
+        false
+    );
+    assert!(
+        gcc_json["targets"][1]["optional"]["thin_lto"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("object link path")
+    );
+    for json in [&clang_json, &gcc_json] {
+        assert_eq!(json["targets"][1]["programs"][0]["status"], "ok");
+    }
+}

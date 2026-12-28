@@ -7,9 +7,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use emela_driver::{
-    Analysis, C_ENTRY_FILE, C_EXECUTABLE, CoreC, Input, Lower, LowerTests, MemoryFiles, Output,
-    PROFILE_FILE, Reporter, RunOptions, RunOutput, SYMBOLS_FILE, Target, TestOptions, TestReport,
-    build, cc_command, run, test,
+    Analysis, C_ENTRY_FILE, C_EXECUTABLE, CoreC, CoreModule, CoreNative, Input, Lower, LowerTests,
+    MemoryFiles, Output, PROFILE_FILE, Reporter, RunOptions, RunOutput, SYMBOLS_FILE, Target,
+    TestBackend, TestModule, TestOptions, TestReport, build, cc_command, run, test,
 };
 
 const MAIN: &str = "\
@@ -95,10 +95,28 @@ fn two_samples(executable: &Path) -> String {
     }
 }
 
-fn run_profiled(
+/// Like [`two_samples`], with the entry thunk of `Main.main` in the stack, so the report must
+/// fold the wrapper frame.
+fn two_samples_with_entry(executable: &Path) -> String {
+    if cfg!(target_os = "macos") {
+        let report = "Call graph:\n    2 Thread_1: main\n    + 2 main  (in main) + 4  [0x1]\n    \
+                      +   2 Main.main$entry  (in main) + 4  [0x1]\n    \
+                      +     2 Main.main  (in main) + 4  [0x1]\n    \
+                      +       2 Main.fib  (in main) + 4  [0x1]\n\n";
+        format!("[ -n \"$out\" ] && printf '{report}' > \"$out\"\nexit 0")
+    } else {
+        let exe = executable.display();
+        let stack = format!(
+            "   1 Main.fib+0xffffff ({exe})\\n   2 Main.main+0xffffff ({exe})\\n   3 Main.main$entry+0xffffff ({exe})\\n   4 main+0x1 ({exe})\\n\\n"
+        );
+        format!("[ \"$1\" = script ] && printf '{stack}{stack}'\nexit 0")
+    }
+}
+
+fn run_profiled<B: emela_driver::Backend<CoreModule>>(
     dir: &Path,
     args: &[&str],
-    backend: CoreC,
+    mut backend: B,
 ) -> (Analysis, Option<RunOutput>, Option<String>) {
     let (fs, input) = project(MAIN);
     let options = RunOptions {
@@ -112,7 +130,7 @@ fn run_profiled(
         &fs,
         &input,
         &mut Lower::default().with_target(Target::Native),
-        &mut backend.with_profiling(true),
+        &mut backend,
         &options,
         |_, command| started = command.map(|c| c.command_line()),
     );
@@ -192,7 +210,9 @@ fn the_program_runs_as_without_the_profiler() {
     let temp = tempfile::tempdir().unwrap();
     let dir = canonical_dir(&temp);
     let script = two_samples(&dir.join("out").join(C_EXECUTABLE));
-    let backend = CoreC::default().with_profiler_command(profiler(&dir, &script));
+    let backend = CoreC::default()
+        .with_profiling(true)
+        .with_profiler_command(profiler(&dir, &script));
     let (analysis, output, started) = run_profiled(&dir, &["x", "y"], backend);
     let output = output.unwrap_or_else(|| panic!("{:?}", analysis.diagnostics));
     assert_eq!(output.code, 3);
@@ -224,7 +244,9 @@ fn a_profiler_that_cannot_be_started_is_e9101() {
         return;
     }
     let temp = tempfile::tempdir().unwrap();
-    let backend = CoreC::default().with_profiler_command("/nonexistent/profiler");
+    let backend = CoreC::default()
+        .with_profiling(true)
+        .with_profiler_command("/nonexistent/profiler");
     let (analysis, output, started) = run_profiled(temp.path(), &[], backend);
     assert_eq!(output, None);
     assert_eq!(started, None);
@@ -249,7 +271,9 @@ fn a_profiler_that_fails_is_e9104() {
     let script = "case \"$*\" in *true) exit 0;; esac\n\
                   echo 'not allowed' >&2\nprintf '%05000d' 0 >&2\nexit 1";
     let profiler = profiler(&dir, script);
-    let backend = CoreC::default().with_profiler_command(&profiler);
+    let backend = CoreC::default()
+        .with_profiling(true)
+        .with_profiler_command(&profiler);
     // Without an argument `outer(0)` of `MAIN` never ends when the C is optimised.
     let (analysis, output, _) = run_profiled(&dir, &["x"], backend);
     assert_eq!(output, None);
@@ -281,7 +305,10 @@ fn second() {
 }
 ";
 
-fn test_with(dir: &Path, backend: &mut CoreC) -> (Analysis, Option<TestReport>, String) {
+fn test_with<B: TestBackend<TestModule>>(
+    dir: &Path,
+    backend: &mut B,
+) -> (Analysis, Option<TestReport>, String) {
     let (fs, input) = project(TESTS);
     let options = TestOptions {
         out_dir: dir.join("out"),
@@ -353,7 +380,7 @@ fn the_profiler_of_the_system_samples_the_program() {
     let dir = canonical_dir(&temp);
     // `fib` of 20 plus the number of arguments: long enough to be sampled.
     let args = ["x"; 20];
-    let (analysis, output, _) = run_profiled(&dir, &args, CoreC::default());
+    let (analysis, output, _) = run_profiled(&dir, &args, CoreC::default().with_profiling(true));
     let Some(output) = output else {
         let last = analysis.diagnostics.last().unwrap();
         assert!(matches!(last.code, Some("E9101" | "E9104")), "{last:?}");
@@ -367,4 +394,188 @@ fn the_profiler_of_the_system_samples_the_program() {
         return;
     }
     assert!(folded.contains("Main.main@src/main.emel:22"), "{folded}");
+}
+
+/// A profiling build of the LLVM native backend has the same symbols as the C backend, with the
+/// paths and locations of the Emela functions, and `nm` finds them in the executable. Without
+/// `--profile` no symbols table is written.
+#[test]
+fn native_symbols_are_the_paths_of_the_functions_and_match_c() {
+    if !have_cc() {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let (fs, input) = project(MAIN);
+    let out_c = temp.path().join("out-c");
+    let out_native = temp.path().join("out-native");
+    let out_plain = temp.path().join("out-native-plain");
+    std::fs::create_dir_all(&out_c).unwrap();
+    std::fs::create_dir_all(&out_native).unwrap();
+    std::fs::create_dir_all(&out_plain).unwrap();
+
+    let (analysis, entry) = build(
+        &fs,
+        &input,
+        &mut Lower::default()
+            .with_target(Target::Native)
+            .with_optimize(false),
+        &mut CoreC::default().with_optimize(false).with_profiling(true),
+        &out_c,
+    );
+    assert_eq!(entry.is_some(), true, "{:?}", analysis.diagnostics);
+    let c_table = std::fs::read_to_string(out_c.join(SYMBOLS_FILE)).unwrap();
+
+    let (analysis, entry) = build(
+        &fs,
+        &input,
+        &mut Lower::default()
+            .with_target(Target::Native)
+            .with_optimize(false),
+        &mut CoreNative::default()
+            .with_optimize(false)
+            .with_profiling(true),
+        &out_native,
+    );
+    assert_eq!(entry.is_some(), true, "{:?}", analysis.diagnostics);
+    let table = std::fs::read_to_string(out_native.join(SYMBOLS_FILE)).unwrap();
+    assert_eq!(table, c_table, "the LLVM symbols table differs from C");
+
+    let rows: Vec<Vec<&str>> = table.lines().map(|l| l.split('\t').collect()).collect();
+    for row in &rows {
+        assert!(row[0].starts_with(row[2]), "{row:?}");
+        let plain = |c: char| c.is_ascii_alphanumeric() || "_.$".contains(c);
+        assert!(row[0].chars().all(plain), "{row:?}");
+    }
+    let location = |path: &str| {
+        let row = rows.iter().find(|row| row[2] == path);
+        row.unwrap_or_else(|| panic!("no {path} in\n{table}"))[3]
+    };
+    assert_eq!(location("Main.fib"), "src/main.emel:11");
+    assert_eq!(location("Main.outer"), "src/main.emel:15");
+    assert_eq!(location("Main.outer.inner"), "src/main.emel:16");
+    assert_eq!(location("Main.User.Show.show"), "src/main.emel:6");
+    assert_eq!(location("Main.main"), "src/main.emel:22");
+    assert!(
+        location("List.map").contains("<core>/list.emel:"),
+        "{table}"
+    );
+    assert!(table.contains("Main.main$entry\t"), "{table}");
+
+    match Command::new("nm")
+        .arg(out_native.join(C_EXECUTABLE))
+        .output()
+    {
+        Ok(nm) => {
+            let nm = String::from_utf8_lossy(&nm.stdout).into_owned();
+            for symbol in ["Main.fib", "Main.outer", "Main.main", "Main.main$entry"] {
+                assert!(nm.contains(&format!(" {symbol}")), "{symbol}: {nm}");
+            }
+        }
+        Err(err) => eprintln!("skipping the symbols of the executable: nm: {err}"),
+    }
+
+    let (analysis, entry) = build(
+        &fs,
+        &input,
+        &mut Lower::default()
+            .with_target(Target::Native)
+            .with_optimize(false),
+        &mut CoreNative::default().with_optimize(false),
+        &out_plain,
+    );
+    assert_eq!(entry.is_some(), true, "{:?}", analysis.diagnostics);
+    assert!(!out_plain.join(SYMBOLS_FILE).exists());
+}
+
+/// The LLVM native backend behaves as without the profiler and folds the entry wrapper in the
+/// report, like the C backend.
+#[test]
+fn native_program_is_profiled_and_folds_wrappers() {
+    if !have_cc() {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let dir = canonical_dir(&temp);
+    let script = two_samples_with_entry(&dir.join("out").join(C_EXECUTABLE));
+    let backend = CoreNative::default()
+        .with_profiling(true)
+        .with_profiler_command(profiler(&dir, &script));
+    let (analysis, output, started) = run_profiled(&dir, &["x", "y"], backend);
+    let output = output.unwrap_or_else(|| panic!("{:?}", analysis.diagnostics));
+    assert_eq!(output.code, 3);
+    assert_eq!(output.stdout, b"");
+    assert_eq!(
+        String::from_utf8(output.stderr).unwrap(),
+        "17711\n131\n[2, 3]\n\"a\"\n"
+    );
+    let command = started.unwrap();
+    assert!(command.ends_with("/out/main x y"), "{command}");
+    let summary = output.profile.unwrap();
+    assert!(summary.contains("\nprofile: 2 samples "), "{summary}");
+    assert!(
+        summary.contains("        2  100.0%  Main.fib  src/main.emel:11\n"),
+        "{summary}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.join("out").join(PROFILE_FILE)).unwrap(),
+        "<runtime>;Main.main@src/main.emel:22;Main.fib@src/main.emel:11 2\n"
+    );
+}
+
+/// Profiling tests of the LLVM native backend report the same results and times under the
+/// profiler, and keep the reporter output when the profiler fails.
+#[test]
+fn native_tests_are_profiled_as_one_run() {
+    if !have_cc() {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let dir = canonical_dir(&temp);
+    let (_, plain, expected) = test_with(&dir, &mut CoreNative::default());
+    assert_eq!(plain.unwrap().profile, None);
+
+    let exe = dir.join("out").join(C_EXECUTABLE);
+    let script = if cfg!(target_os = "macos") {
+        let report = "Call graph:\n    2 Thread_1: main\n    + 2 main  (in main) + 4  [0x1]\n    \
+                      +   2 Main.first$entry  (in main) + 4  [0x1]\n    \
+                      +     2 Main.first  (in main) + 4  [0x1]\n\n";
+        format!("[ -n \"$out\" ] && printf '{report}' > \"$out\"\nexit 0")
+    } else {
+        let stack = format!(
+            "   1 Main.first+0xffffff ({})\\n   2 Main.first$entry+0xffffff ({})\\n   3 main+0x1 ({})\\n\\n",
+            exe.display(),
+            exe.display(),
+            exe.display()
+        );
+        format!("[ \"$1\" = script ] && printf '{stack}{stack}'\nexit 0")
+    };
+    let mut backend = CoreNative::default()
+        .with_profiling(true)
+        .with_profiler_command(profiler(&dir, &script));
+    let (analysis, report, out) = test_with(&dir, &mut backend);
+    let report = report.unwrap_or_else(|| panic!("{:?}", analysis.diagnostics));
+    assert_eq!(out, expected);
+    assert_eq!((report.passed(), report.failed()), (1, 1));
+    let summary = report.profile.unwrap();
+    assert!(summary.contains("\nprofile: 2 samples "), "{summary}");
+    assert!(
+        summary.contains("        2  100.0%  Main.first  src/main.emel:"),
+        "{summary}"
+    );
+    let (_, times) = summary.split_once("elapsed  test\n").unwrap();
+    let mut names: Vec<&str> = times
+        .lines()
+        .map(|l| l.split_once(" ms  ").unwrap().1)
+        .collect();
+    names.sort_unstable();
+    assert_eq!(names, ["first", "second"]);
+
+    let fails = "case \"$*\" in *true) exit 0;; esac\nexit 1";
+    let mut backend = CoreNative::default()
+        .with_profiling(true)
+        .with_profiler_command(profiler(&dir, fails));
+    let (analysis, report, out) = test_with(&dir, &mut backend);
+    assert_eq!(report, None);
+    assert_eq!(out, expected);
+    assert_eq!(analysis.diagnostics.last().unwrap().code, Some("E9104"));
 }

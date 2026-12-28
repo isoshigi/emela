@@ -1,5 +1,8 @@
-//! The native target (`[target.native]`): the output stage that turns the Core IR into C with
-//! emela-codegen-c, compiles it with the C compiler of the machine and runs the executable.
+//! The C-source output stage of the native target (`[target.native]`): it turns the Core IR into C
+//! with emela-codegen-c, compiles it with the C compiler of the machine and runs the executable.
+//! The CLI and `emela compiler` use [`crate::CoreNative`] (LLVM object plus the fixed C runtime);
+//! `CoreC` remains for the C backend regression tests. Both share the C compiler selection, flags,
+//! diagnostics and profiling conventions defined here.
 
 use std::ffi::OsString;
 use std::io;
@@ -8,9 +11,9 @@ use std::process::{Command, Stdio};
 
 use emela_codegen_c::{
     BUNDLED_DIR, CError, CErrorKind, COutput, EMELA_H, EMELA_H_FILE, Entry, RUNTIME_C,
-    RUNTIME_C_FILE, RUNTIME_H, RUNTIME_H_FILE, Symbol, TestEntry, compile_profiling,
-    compile_with_lir,
+    RUNTIME_C_FILE, RUNTIME_H, RUNTIME_H_FILE, TestEntry, compile_profiling, compile_with_lir,
 };
+use emela_lir::Symbol;
 
 use crate::backend::testing::{TestBackend, TestModule};
 use crate::check::analysis::Analysis;
@@ -51,7 +54,7 @@ pub const CC_FLAGS: [&str; 6] = [
 ];
 
 /// The flags a profiling build adds (`[target.native.cc]`).
-const PROFILING_CC_FLAGS: [&str; 2] = ["-g", "-fno-omit-frame-pointer"];
+pub(crate) const PROFILING_CC_FLAGS: [&str; 2] = ["-g", "-fno-omit-frame-pointer"];
 
 /// The libraries every native build links with, after the sources.
 pub(crate) const CC_LIBS: [&str; 1] = ["-lm"];
@@ -124,6 +127,8 @@ impl CoreC {
     }
 
     /// The C sources to compile after `emit`, relative to the output directory or absolute.
+    /// `emela compiler` uses [`crate::CoreNative::sources`] now; kept for C backend tests.
+    #[allow(dead_code)]
     pub(crate) fn sources(&self) -> &[PathBuf] {
         &self.sources
     }
@@ -210,10 +215,11 @@ impl CoreC {
         }
         self.sources
             .extend(out.host_files.into_iter().map(PathBuf::from));
+        let symbols: Vec<Symbol> = out.symbols.into_iter().map(shared_symbol).collect();
         if self.profiling {
-            files.push(OutputFile::new(SYMBOLS_FILE, symbols_table(&out.symbols)));
+            files.push(OutputFile::new(SYMBOLS_FILE, symbols_table(&symbols)));
         }
-        self.symbols = out.symbols;
+        self.symbols = symbols;
         BuildOutput {
             files,
             entry: C_ENTRY_FILE.into(),
@@ -279,6 +285,18 @@ impl TestBackend<TestModule> for CoreC {
     }
 }
 
+/// The C backend's symbol as the shared profiling symbol. It can be removed once
+/// emela-codegen-c re-exports `emela_lir::symbols::Symbol`.
+fn shared_symbol(symbol: emela_codegen_c::Symbol) -> Symbol {
+    Symbol {
+        symbol: symbol.symbol,
+        c_name: symbol.c_name,
+        path: symbol.path,
+        location: symbol.location,
+        wrapper: symbol.wrapper,
+    }
+}
+
 /// emela-codegen-c's errors as diagnostics (spec `[target.native.unsupported]`). They have no location:
 /// the Heap IR that codegen reads carries no source positions.
 fn diagnostics(errors: Vec<CError>) -> Vec<Diagnostic> {
@@ -330,9 +348,25 @@ pub(crate) fn cc_invocation(
     dir: &Path,
     sources: &[PathBuf],
 ) -> Command {
+    cc_invocation_with_lto(cc, false, extra, args, dir, sources)
+}
+
+/// [`cc_invocation`] with `-flto=thin` after the fixed flags for a Clang-compatible compiler that
+/// links the LLVM bitcode of the program with the runtime and host C sources.
+pub(crate) fn cc_invocation_with_lto(
+    cc: &Path,
+    thin_lto: bool,
+    extra: &[&str],
+    args: &[String],
+    dir: &Path,
+    sources: &[PathBuf],
+) -> Command {
     let mut command = Command::new(cc);
+    command.args(CC_FLAGS);
+    if thin_lto {
+        command.arg("-flto=thin");
+    }
     command
-        .args(CC_FLAGS)
         .args(extra)
         .arg("-o")
         .arg(C_EXECUTABLE)
@@ -342,6 +376,26 @@ pub(crate) fn cc_invocation(
         .current_dir(dir)
         .stdin(Stdio::null());
     command
+}
+
+/// Whether `cc` reports itself as Clang-compatible from `--version` (standard output or standard
+/// error, case-insensitive). A compiler that cannot be started is not Clang-compatible, so the
+/// normal build path reports E9101.
+pub(crate) fn is_clang_compatible(cc: &Path) -> bool {
+    let output = match Command::new(cc)
+        .arg("--version")
+        .stdin(Stdio::null())
+        .output()
+    {
+        Ok(output) => output,
+        Err(_) => return false,
+    };
+    let text = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    text.to_ascii_lowercase().contains("clang")
 }
 
 /// Compiles `sources` (relative to `out_dir`, or absolute) with `cc` into the executable
@@ -354,7 +408,20 @@ pub fn build_executable(
     out_dir: &Path,
     sources: &[PathBuf],
 ) -> Result<PathBuf, Diagnostic> {
-    let output = cc_invocation(cc, extra, args, out_dir, sources)
+    build_executable_with_lto(cc, false, extra, args, out_dir, sources)
+}
+
+/// [`build_executable`] with `-flto=thin` when `thin_lto` is set. The same E9101 and E9103
+/// diagnostics apply to both link paths.
+pub(crate) fn build_executable_with_lto(
+    cc: &Path,
+    thin_lto: bool,
+    extra: &[&str],
+    args: &[String],
+    out_dir: &Path,
+    sources: &[PathBuf],
+) -> Result<PathBuf, Diagnostic> {
+    let output = cc_invocation_with_lto(cc, thin_lto, extra, args, out_dir, sources)
         .output()
         .map_err(|err| cc_spawn_error(cc, &err))?;
     if !output.status.success() {

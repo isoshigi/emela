@@ -19,7 +19,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 
-use emela_codegen_c::Symbol;
+use emela_lir::Symbol;
 
 use crate::diagnostic::code;
 use crate::diagnostic::{Diagnostic, Location};

@@ -8,10 +8,10 @@
 
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use emela_driver::{
-    Analysis, Backend, BuildOutput, CoreC, CoreJs, CoreWasm, Diagnostic, DoctorFormat, EmitRequest,
-    FileSystem, Input, Lower, LowerTests, MemoryFiles, OsFs, Output, Profiler, Reporter,
-    RunOptions, Runner, SourceDb, Target, TestBackend, TestModule, TestOptions, TestSelection,
-    Typecheck,
+    Analysis, Backend, BuildOutput, CoreJs, CoreNative, CoreWasm, Diagnostic, DoctorFormat,
+    EmitRequest, FileSystem, Input, Lower, LowerTests, MemoryFiles, OsFs, Output, Profiler,
+    Reporter, RunOptions, Runner, SourceDb, Target, TestBackend, TestModule, TestOptions,
+    TestSelection, Typecheck,
 };
 use std::ffi::OsString;
 use std::io::{IsTerminal, Read, Write};
@@ -521,8 +521,8 @@ fn check_profile_target(name: &str, target: Target) {
         .exit();
 }
 
-fn native(optimize: bool, profile: bool) -> CoreC {
-    CoreC::default()
+fn native(optimize: bool, profile: bool) -> CoreNative {
+    CoreNative::default()
         .with_optimize(optimize)
         .with_profiling(profile)
 }
@@ -1045,16 +1045,16 @@ fn try_resolve_input(
     Ok(input)
 }
 
-/// [`CoreC`] with progress while the C compiler runs: the only slow step of a native build.
-/// The status line lives inside `finish`, so it is gone before the diagnostics and the program
-/// write anything.
+/// [`CoreNative`] with progress while the C compiler compiles the runtime and links the
+/// executable: the only slow step of a native build. The status line lives inside `finish`, so it
+/// is gone before the diagnostics and the program write anything.
 #[derive(Default)]
-struct Native(CoreC);
+struct Native(CoreNative);
 
 impl Native {
     fn compile(
         &mut self,
-        finish: impl FnOnce(&mut CoreC) -> Result<PathBuf, Vec<Diagnostic>>,
+        finish: impl FnOnce(&mut CoreNative) -> Result<PathBuf, Vec<Diagnostic>>,
     ) -> Result<PathBuf, Vec<Diagnostic>> {
         let cc = emela_driver::cc_command().0;
         let cc = cc.display();
@@ -1074,7 +1074,7 @@ impl Native {
 
 impl<P> Backend<P> for Native
 where
-    CoreC: Backend<P>,
+    CoreNative: Backend<P>,
 {
     fn emit(&mut self, program: &P, analysis: &Analysis) -> Result<BuildOutput, Vec<Diagnostic>> {
         self.0.emit(program, analysis)
@@ -1095,7 +1095,7 @@ where
 
 impl<P> TestBackend<P> for Native
 where
-    CoreC: TestBackend<P>,
+    CoreNative: TestBackend<P>,
 {
     fn test_names(&self, program: &P) -> Vec<String> {
         self.0.test_names(program)
