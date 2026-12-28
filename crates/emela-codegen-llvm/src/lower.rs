@@ -1,4 +1,4 @@
-//! Lowers a verified SSA [`emela_nir::Module`] to LLVM IR.
+//! Lowers a verified SSA [`crate::nir::Module`] to LLVM IR.
 //!
 //! Each NIR SSA local maps directly to an LLVM SSA value: parameters to function parameters,
 //! each instruction result to its emitted value, and each `Op::Phi` to an LLVM `phi` at the start
@@ -6,7 +6,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use emela_nir::{
+use crate::nir::{
     BlockId, Callee, Const, DataId, ExternId, FuncId, Function, Inst, Linkage, Module, Op, Scalar,
     Sig, Symbol, Term, Ty, Value,
 };
@@ -23,7 +23,7 @@ use inkwell::values::{
     PhiValue, PointerValue, ValueKind,
 };
 
-use crate::EmitError;
+use crate::{EmitError, rt_shims};
 
 fn internal(detail: impl Into<String>) -> EmitError {
     EmitError::Internal(detail.into())
@@ -31,7 +31,7 @@ fn internal(detail: impl Into<String>) -> EmitError {
 
 enum DataSegment<'a> {
     Raw(&'a [u8]),
-    Reloc(&'a emela_nir::Reloc),
+    Reloc(&'a crate::nir::Reloc),
 }
 
 #[derive(Clone, Copy)]
@@ -67,6 +67,7 @@ pub(super) fn lower_module<'ctx>(
         phi_nodes: Vec::new(),
         pending_incoming: Vec::new(),
     };
+    rt_shims::link_shims(context, module)?;
     lower.declare_all()?;
     lower.emit_functions()?;
     Ok(())
@@ -128,6 +129,15 @@ impl<'ctx, 'm, 'a> Lowerer<'ctx, 'm, 'a> {
         }
     }
 
+    /// The ABI alignment of a scalar: 4 bytes for `i32`, 8 for 64-bit integers, floats and
+    /// pointers. Runtime headers and `em_word` slots are at least 8-byte aligned.
+    fn scalar_align(&self, ty: Scalar) -> u32 {
+        match ty {
+            Scalar::I32 => 4,
+            Scalar::I64 | Scalar::F64 | Scalar::Ptr => 8,
+        }
+    }
+
     fn value_basic_type(&self, ty: Ty) -> Option<BasicTypeEnum<'ctx>> {
         match ty {
             Ty::I32 => Some(self.i32_type().into()),
@@ -186,6 +196,59 @@ impl<'ctx, 'm, 'a> Lowerer<'ctx, 'm, 'a> {
         }
     }
 
+    fn add_attr(
+        context: &Context,
+        func: FunctionValue<'ctx>,
+        loc: inkwell::attributes::AttributeLoc,
+        name: &str,
+    ) {
+        let id = inkwell::attributes::Attribute::get_named_enum_kind_id(name);
+        if id != 0 {
+            func.add_attribute(loc, context.create_enum_attribute(id, 0));
+        }
+    }
+
+    /// Every generated definition and runtime declaration is `nounwind`. Slow or diverging paths
+    /// that leave the program (defects, unreachable) are `cold` / `noreturn`.
+    fn common_fn_attrs(context: &Context, func: FunctionValue<'ctx>, name: &str) {
+        use inkwell::attributes::AttributeLoc;
+        Self::add_attr(context, func, AttributeLoc::Function, "nounwind");
+        if name == "em_unreachable" {
+            Self::add_attr(context, func, AttributeLoc::Function, "noreturn");
+            Self::add_attr(context, func, AttributeLoc::Function, "cold");
+        } else if name.starts_with("em_raise") {
+            // `em_raise*` records a pending defect and returns to the caller, so they are cold but
+            // must not be marked `noreturn`.
+            Self::add_attr(context, func, AttributeLoc::Function, "cold");
+        }
+    }
+
+    fn extern_fn_attrs(context: &Context, func: FunctionValue<'ctx>, name: &str) {
+        use inkwell::attributes::AttributeLoc;
+        Self::common_fn_attrs(context, func, name);
+        if matches!(
+            name,
+            "em_alloc_slow"
+                | "em_frame_new"
+                | "em_ev_new"
+                | "em_box"
+                | "em_host_box"
+                | "em_array_new"
+                | "em_array_fill"
+                | "em_array_fill_agg"
+                | "em_task_new"
+        ) {
+            Self::add_attr(context, func, AttributeLoc::Return, "noalias");
+            Self::add_attr(context, func, AttributeLoc::Return, "nonnull");
+        }
+        if matches!(
+            name,
+            "em_float_to_int_defect" | "em_alloc_slow" | "em_free_block"
+        ) {
+            Self::add_attr(context, func, AttributeLoc::Function, "cold");
+        }
+    }
+
     /// Declares every symbol before any initializer or body is emitted, so that forward
     /// references between data objects, functions and externs resolve to a single LLVM symbol.
     fn declare_all(&mut self) -> Result<(), EmitError> {
@@ -194,6 +257,7 @@ impl<'ctx, 'm, 'a> Lowerer<'ctx, 'm, 'a> {
             let value = self
                 .module
                 .add_function(&f.name, ty, Some(Self::llvm_linkage(f.linkage)));
+            Self::common_fn_attrs(self.context, value, &f.name);
             self.functions.push(value);
         }
         // The LLVM type of a data global need not be `[N x i8]`: a packed struct of byte chunks
@@ -206,6 +270,7 @@ impl<'ctx, 'm, 'a> Lowerer<'ctx, 'm, 'a> {
                 .add_global(ty, Some(inkwell::AddressSpace::default()), &d.name);
             g.set_linkage(Self::llvm_linkage(d.linkage));
             g.set_alignment(d.align);
+            g.set_constant(d.constant);
             self.data.push(g);
         }
 
@@ -240,19 +305,34 @@ impl<'ctx, 'm, 'a> Lowerer<'ctx, 'm, 'a> {
         }
         for (i, ext) in self.nir.externs.iter().enumerate() {
             let e = i as ExternId;
-            let symbol = if let Some(&d) = data_by_name.get(ext.name.as_str()) {
+            let symbol = if let Some(shim) = ext
+                .name
+                .strip_prefix("em_nrt_")
+                .and_then(|n| self.module.get_function(&format!("emela_rt_{n}")))
+            {
+                // Hot paths are private functions defined in this LLVM module, never extern calls.
+                ExternSymbol::Function(shim)
+            } else if let Some(&d) = data_by_name.get(ext.name.as_str()) {
                 // The module defines this symbol itself (for example `em_sched`): use that
                 // definition rather than emitting a second LLVM symbol with the same name.
                 ExternSymbol::Global(self.data[d])
             } else if let Some(&f) = func_by_name.get(ext.name.as_str()) {
                 ExternSymbol::Function(self.functions[f])
             } else if called.contains(&e) {
-                let ty = self.fn_type(&ext.sig)?;
-                ExternSymbol::Function(self.module.add_function(
-                    &ext.name,
-                    ty,
-                    Some(LlvmLinkage::External),
-                ))
+                let func = if let Some(f) = self.module.get_function(&ext.name) {
+                    f
+                } else {
+                    let ty = self.fn_type(&ext.sig)?;
+                    let f = self
+                        .module
+                        .add_function(&ext.name, ty, Some(LlvmLinkage::External));
+                    Self::extern_fn_attrs(self.context, f, &ext.name);
+                    f
+                };
+                ExternSymbol::Function(func)
+            } else if let Some(g) = self.module.get_global(&ext.name) {
+                // A C global declared by the runtime shims (for example `em_desc_cons_ref`).
+                ExternSymbol::Global(g)
             } else {
                 // A C global variable of which only the address is taken (`em_defect`,
                 // `em_desc_*`, ...). Declaring it as an opaque external `i8` global produces
@@ -286,8 +366,8 @@ impl<'ctx, 'm, 'a> Lowerer<'ctx, 'm, 'a> {
     }
 
     /// Splits a data object into raw byte runs and 8-byte relocation slots in offset order.
-    fn data_segments<'d>(d: &'d emela_nir::DataObject) -> Result<Vec<DataSegment<'d>>, EmitError> {
-        let mut relocs: Vec<&emela_nir::Reloc> = d.relocs.iter().collect();
+    fn data_segments<'d>(d: &'d crate::nir::DataObject) -> Result<Vec<DataSegment<'d>>, EmitError> {
+        let mut relocs: Vec<&crate::nir::Reloc> = d.relocs.iter().collect();
         relocs.sort_by_key(|r| r.offset);
         let mut segments = Vec::new();
         let mut cursor = 0usize;
@@ -319,7 +399,7 @@ impl<'ctx, 'm, 'a> Lowerer<'ctx, 'm, 'a> {
         self.i8_type().const_array(&elems).into()
     }
 
-    fn data_type(&self, d: &emela_nir::DataObject) -> Result<BasicTypeEnum<'ctx>, EmitError> {
+    fn data_type(&self, d: &crate::nir::DataObject) -> Result<BasicTypeEnum<'ctx>, EmitError> {
         let segments = Self::data_segments(d)?;
         if d.relocs.is_empty() {
             return Ok(self.i8_type().array_type(d.bytes.len() as u32).into());
@@ -336,7 +416,7 @@ impl<'ctx, 'm, 'a> Lowerer<'ctx, 'm, 'a> {
 
     fn data_initializer(
         &self,
-        d: &emela_nir::DataObject,
+        d: &crate::nir::DataObject,
     ) -> Result<BasicValueEnum<'ctx>, EmitError> {
         let segments = Self::data_segments(d)?;
         if d.relocs.is_empty() {
@@ -390,7 +470,7 @@ impl<'ctx, 'm, 'a> Lowerer<'ctx, 'm, 'a> {
 
         // Append LLVM blocks in dominator order so `f.entry` is the function's first LLVM block
         // (LLVM's entry) even when its NIR block index is not 0.
-        let order = emela_nir::dom_preorder(f);
+        let order = crate::nir::ssa::dom_preorder(f);
         let mut slots: Vec<Option<BasicBlock<'ctx>>> = vec![None; f.blocks.len()];
         for &bi in &order {
             slots[bi as usize] = Some(self.context.append_basic_block(fn_value, &format!("b{bi}")));
@@ -535,7 +615,7 @@ impl<'ctx, 'm, 'a> Lowerer<'ctx, 'm, 'a> {
         // LLVM GEP requires the pointee type for opaque pointers; `i8` selects byte offsets.
         Ok(unsafe {
             self.builder
-                .build_gep(self.i8_type(), base, &[off], "ptr.off")
+                .build_in_bounds_gep(self.i8_type(), base, &[off], "ptr.off")
                 .map_err(|e| internal(format!("byte GEP: {e}")))?
         })
     }
@@ -626,7 +706,7 @@ impl<'ctx, 'm, 'a> Lowerer<'ctx, 'm, 'a> {
                 let off = self.as_int(self.value(*offset)?)?;
                 let ptr = unsafe {
                     self.builder
-                        .build_gep(self.i8_type(), base, &[off], "ptradd")
+                        .build_in_bounds_gep(self.i8_type(), base, &[off], "ptradd")
                         .map_err(|e| internal(format!("ptradd: {e}")))?
                 };
                 one(ptr.into())
@@ -641,10 +721,13 @@ impl<'ctx, 'm, 'a> Lowerer<'ctx, 'm, 'a> {
                     .builder
                     .build_load(self.scalar_basic_type(*ty), addr, "load")
                     .map_err(|e| internal(format!("load: {e}")))?;
+                if let Some(inst) = val.as_instruction_value() {
+                    let _ = inst.set_alignment(self.scalar_align(*ty));
+                }
                 one(val)
             }
             Op::Store {
-                ty: _,
+                ty,
                 base,
                 offset,
                 value,
@@ -655,7 +738,7 @@ impl<'ctx, 'm, 'a> Lowerer<'ctx, 'm, 'a> {
                     .builder
                     .build_store(addr, val)
                     .map_err(|e| internal(format!("store: {e}")))?;
-                let _ = inst.set_alignment(1);
+                let _ = inst.set_alignment(self.scalar_align(*ty));
                 Ok(Vec::new())
             }
             Op::Call { callee, sig, args } => self.emit_call(*callee, sig, args),
@@ -776,12 +859,12 @@ impl<'ctx, 'm, 'a> Lowerer<'ctx, 'm, 'a> {
 
     fn emit_int_bin(
         &self,
-        op: emela_nir::IntBinOp,
+        op: crate::nir::IntBinOp,
         ty: Scalar,
         a: Value,
         b: Value,
     ) -> Result<BasicValueEnum<'ctx>, EmitError> {
-        use emela_nir::IntBinOp;
+        use crate::nir::IntBinOp;
         let lhs = self.value(a)?;
         let rhs = self.value(b)?;
         // Pointer arithmetic is performed on i64 words, then cast back to a pointer.
@@ -873,11 +956,11 @@ impl<'ctx, 'm, 'a> Lowerer<'ctx, 'm, 'a> {
 
     fn emit_f64_bin(
         &self,
-        op: emela_nir::F64BinOp,
+        op: crate::nir::F64BinOp,
         a: Value,
         b: Value,
     ) -> Result<BasicValueEnum<'ctx>, EmitError> {
-        use emela_nir::F64BinOp;
+        use crate::nir::F64BinOp;
         let lhs = self.as_float(self.value(a)?)?;
         let rhs = self.as_float(self.value(b)?)?;
         Ok(match op {
@@ -907,11 +990,11 @@ impl<'ctx, 'm, 'a> Lowerer<'ctx, 'm, 'a> {
 
     fn emit_un(
         &self,
-        op: emela_nir::UnOp,
+        op: crate::nir::UnOp,
         ty: Scalar,
         a: Value,
     ) -> Result<BasicValueEnum<'ctx>, EmitError> {
-        use emela_nir::UnOp;
+        use crate::nir::UnOp;
         let v = self.value(a)?;
         Ok(match op {
             UnOp::Neg => match ty {
@@ -949,16 +1032,9 @@ impl<'ctx, 'm, 'a> Lowerer<'ctx, 'm, 'a> {
                         .builder
                         .build_int_compare(inkwell::IntPredicate::EQ, i, z, "lognot")
                         .map_err(|e| internal(format!("lognot: {e}")))?,
-                    (BasicValueEnum::PointerValue(p), BasicValueEnum::PointerValue(_z)) => self
+                    (BasicValueEnum::PointerValue(p), BasicValueEnum::PointerValue(z)) => self
                         .builder
-                        .build_int_compare(
-                            inkwell::IntPredicate::EQ,
-                            self.builder
-                                .build_ptr_to_int(p, self.i64_type(), "p")
-                                .map_err(|e| internal(format!("ptrtoint: {e}")))?,
-                            self.i64_type().const_zero(),
-                            "lognot",
-                        )
+                        .build_int_compare(inkwell::IntPredicate::EQ, p, z, "lognot")
                         .map_err(|e| internal(format!("lognot: {e}")))?,
                     _ => return Err(internal("lognot operand mismatch")),
                 };
@@ -972,12 +1048,12 @@ impl<'ctx, 'm, 'a> Lowerer<'ctx, 'm, 'a> {
 
     fn emit_cmp(
         &self,
-        op: emela_nir::CmpOp,
+        op: crate::nir::CmpOp,
         ty: Scalar,
         a: Value,
         b: Value,
     ) -> Result<BasicValueEnum<'ctx>, EmitError> {
-        use emela_nir::CmpOp;
+        use crate::nir::CmpOp;
         let lhs = self.value(a)?;
         let rhs = self.value(b)?;
         let cmp = match (ty, lhs, rhs) {
@@ -1005,14 +1081,6 @@ impl<'ctx, 'm, 'a> Lowerer<'ctx, 'm, 'a> {
                     .map_err(|e| internal(format!("icmp: {e}")))?
             }
             (Scalar::Ptr, BasicValueEnum::PointerValue(l), BasicValueEnum::PointerValue(r)) => {
-                let l = self
-                    .builder
-                    .build_ptr_to_int(l, self.i64_type(), "l")
-                    .map_err(|e| internal(format!("ptrtoint: {e}")))?;
-                let r = self
-                    .builder
-                    .build_ptr_to_int(r, self.i64_type(), "r")
-                    .map_err(|e| internal(format!("ptrtoint: {e}")))?;
                 let pred = int_predicate(op, false);
                 self.builder
                     .build_int_compare(pred, l, r, "icmp.ptr")
@@ -1250,8 +1318,8 @@ impl<'ctx, 'm, 'a> Lowerer<'ctx, 'm, 'a> {
     }
 }
 
-fn int_predicate(op: emela_nir::CmpOp, signed: bool) -> inkwell::IntPredicate {
-    use emela_nir::CmpOp;
+fn int_predicate(op: crate::nir::CmpOp, signed: bool) -> inkwell::IntPredicate {
+    use crate::nir::CmpOp;
     use inkwell::IntPredicate;
     match (op, signed) {
         (CmpOp::Eq, _) => IntPredicate::EQ,

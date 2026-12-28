@@ -654,9 +654,15 @@ dependencies = [
 name = "emela-codegen-llvm"
 version = "0.29.3"
 dependencies = [
- "emela-codegen-native",
- "emela-nir",
+ "emela-core",
+ "emela-lir",
+ "emela-resolve",
+ "emela-runtime-c",
+ "emela-syntax",
+ "emela-types",
  "inkwell",
+ "la-arena",
+ "rustc-hash 2.1.3",
 ]
 
 [[package]]
