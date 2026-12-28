@@ -5,6 +5,7 @@ use emela_core::{Builtin, Type};
 use emela_lir::{Const, Operand, Repr};
 
 use super::*;
+use crate::nir::abi::{RuntimeFn as Rt, RuntimeGlobal as Rg};
 use emela_runtime_c::abi;
 
 impl<'m> Lowerer<'m> {
@@ -33,49 +34,49 @@ impl<'m> Lowerer<'m> {
             }
         }
         let v = |x: LocalId| Value::Local(x);
-        let named = |lower: &mut Self, cx: &mut Cx<'_>, name: &str| {
-            lower.ext_word(cx, name, a.iter().copied().map(v).collect())
+        let named = |lower: &mut Self, cx: &mut Cx<'_>, f: Rt| {
+            lower.ext_word(cx, f, a.iter().copied().map(v).collect())
         };
         let out: LocalId = match op {
-            Builtin::StringLength => named(self, cx, "em_string_length"),
-            Builtin::StringByteSize | Builtin::BytesSize => named(self, cx, "em_string_byte_size"),
+            Builtin::StringLength => named(self, cx, Rt::StringLength),
+            Builtin::StringByteSize | Builtin::BytesSize => named(self, cx, Rt::StringByteSize),
             Builtin::StringAppend => {
-                let name = if cx.owned_append {
+                let f = if cx.owned_append {
                     cx.owned_append = false;
-                    "em_string_append_owned"
+                    Rt::StringAppendOwned
                 } else {
-                    "em_string_append"
+                    Rt::StringAppend
                 };
-                named(self, cx, name)
+                named(self, cx, f)
             }
-            Builtin::StringContains => named(self, cx, "em_string_contains"),
-            Builtin::StringStartsWith => named(self, cx, "em_string_starts_with"),
-            Builtin::StringEndsWith => named(self, cx, "em_string_ends_with"),
-            Builtin::StringSplit => named(self, cx, "em_string_split"),
-            Builtin::StringChars => named(self, cx, "em_string_chars"),
-            Builtin::StringJoin => named(self, cx, "em_string_join"),
-            Builtin::StringTrim => named(self, cx, "em_string_trim"),
-            Builtin::StringCodePoints => named(self, cx, "em_string_code_points"),
-            Builtin::StringFromCodePoint => named(self, cx, "em_string_from_code_point"),
-            Builtin::StringAsciiLower => named(self, cx, "em_string_ascii_lower"),
-            Builtin::StringAsciiUpper => named(self, cx, "em_string_ascii_upper"),
-            Builtin::BytesFromList => named(self, cx, "em_bytes_from_list"),
-            Builtin::BytesToList => named(self, cx, "em_bytes_to_list"),
-            Builtin::BytesGet => named(self, cx, "em_bytes_get"),
-            Builtin::BytesGetOr => named(self, cx, "em_nrt_bytes_get_or"),
-            Builtin::BytesSlice => named(self, cx, "em_bytes_slice"),
-            Builtin::BytesConcat => named(self, cx, "em_bytes_concat"),
+            Builtin::StringContains => named(self, cx, Rt::StringContains),
+            Builtin::StringStartsWith => named(self, cx, Rt::StringStartsWith),
+            Builtin::StringEndsWith => named(self, cx, Rt::StringEndsWith),
+            Builtin::StringSplit => named(self, cx, Rt::StringSplit),
+            Builtin::StringChars => named(self, cx, Rt::StringChars),
+            Builtin::StringJoin => named(self, cx, Rt::StringJoin),
+            Builtin::StringTrim => named(self, cx, Rt::StringTrim),
+            Builtin::StringCodePoints => named(self, cx, Rt::StringCodePoints),
+            Builtin::StringFromCodePoint => named(self, cx, Rt::StringFromCodePoint),
+            Builtin::StringAsciiLower => named(self, cx, Rt::StringAsciiLower),
+            Builtin::StringAsciiUpper => named(self, cx, Rt::StringAsciiUpper),
+            Builtin::BytesFromList => named(self, cx, Rt::BytesFromList),
+            Builtin::BytesToList => named(self, cx, Rt::BytesToList),
+            Builtin::BytesGet => named(self, cx, Rt::BytesGet),
+            Builtin::BytesGetOr => named(self, cx, Rt::BytesGetOr),
+            Builtin::BytesSlice => named(self, cx, Rt::BytesSlice),
+            Builtin::BytesConcat => named(self, cx, Rt::BytesConcat),
             Builtin::BytesEncodeUtf8 | Builtin::BytesDecodeValidUtf8 => {
-                named(self, cx, "em_bytes_same")
+                named(self, cx, Rt::BytesSame)
             }
             Builtin::ArrayFromList | Builtin::ArrayConcat => {
-                let name = if op == Builtin::ArrayFromList {
-                    "em_array_from_list"
+                let rtfn = if op == Builtin::ArrayFromList {
+                    Rt::ArrayFromList
                 } else {
-                    "em_array_concat"
+                    Rt::ArrayConcat
                 };
                 let desc = self.array_desc_for(cx, dst.map(|d| f.vars[d].ty));
-                self.ext_word(cx, name, vec![v(a[0]), desc])
+                self.ext_word(cx, rtfn, vec![v(a[0]), desc])
             }
             Builtin::ArrayFill => {
                 let desc = self.array_desc_for(cx, dst.map(|d| f.vars[d].ty));
@@ -84,29 +85,21 @@ impl<'m> Lowerer<'m> {
                     _ => cx.fb.i64(0),
                 };
                 let count = if args.len() == 2 { a[1] } else { a[0] };
-                self.ext_word(cx, "em_array_fill", vec![v(w), v(count), desc])
+                self.ext_word(cx, Rt::ArrayFill, vec![v(w), v(count), desc])
             }
-            Builtin::ArrayToList => named(self, cx, "em_array_to_list"),
-            Builtin::ArraySize => named(self, cx, "em_nrt_array_size"),
-            Builtin::ArrayGet => named(self, cx, "em_array_get"),
+            Builtin::ArrayToList => named(self, cx, Rt::ArrayToList),
+            Builtin::ArraySize => named(self, cx, Rt::ArraySize),
+            Builtin::ArrayGet => named(self, cx, Rt::ArrayGet),
             Builtin::ArrayGetOr => {
                 let refs = self.elem_refs(cx, &args[0]);
                 let d = self.word(cx, &args[2]);
-                let r = self.ext_word(
-                    cx,
-                    "em_nrt_array_get_or",
-                    vec![v(a[0]), v(a[1]), v(refs), v(d)],
-                );
+                let r = self.ext_word(cx, Rt::ArrayGetOr, vec![v(a[0]), v(a[1]), v(refs), v(d)]);
                 let repr = dst.map(|d| f.vars[d].repr).unwrap_or(Repr::I64);
                 self.bits_to_repr(cx, repr, r)
             }
             Builtin::ArrayLoadUnchecked => {
                 let refs = self.elem_refs(cx, &args[0]);
-                let r = self.ext_word(
-                    cx,
-                    "em_nrt_array_load_unchecked",
-                    vec![v(a[0]), v(a[1]), v(refs)],
-                );
+                let r = self.ext_word(cx, Rt::ArrayLoadUnchecked, vec![v(a[0]), v(a[1]), v(refs)]);
                 let repr = dst.map(|d| f.vars[d].repr).unwrap_or(Repr::I64);
                 self.bits_to_repr(cx, repr, r)
             }
@@ -125,8 +118,7 @@ impl<'m> Lowerer<'m> {
                 };
                 match dst {
                     Some(d) if !is_ref => {
-                        let owned =
-                            self.ext_word(cx, "em_nrt_array_owned_at", vec![v(a[0]), v(a[1])]);
+                        let owned = self.ext_word(cx, Rt::ArrayOwnedAt, vec![v(a[0]), v(a[1])]);
                         let zero = cx.fb.i32(0);
                         let cond = cx.fb.cmp(CmpOp::Ne, Scalar::I32, v(owned), v(zero));
                         let fast_b = cx.fb.block();
@@ -142,17 +134,17 @@ impl<'m> Lowerer<'m> {
                         // `em_array_set` consumes the array; calling it before the branch would
                         // free the array that the in-place fast path is about to write into.
                         cx.fb.at(slow_b);
-                        let slow = self.ext_word(cx, "em_array_set", vec![v(a[0]), v(a[1]), v(w)]);
+                        let slow = self.ext_word(cx, Rt::ArraySet, vec![v(a[0]), v(a[1]), v(w)]);
                         cx.fb.op(vec![cx.v(d)], Op::Copy(v(slow)));
                         cx.fb.br(end_b);
                         cx.fb.at(end_b);
                     }
                     Some(d) => {
-                        let slow = self.ext_word(cx, "em_array_set", vec![v(a[0]), v(a[1]), v(w)]);
+                        let slow = self.ext_word(cx, Rt::ArraySet, vec![v(a[0]), v(a[1]), v(w)]);
                         cx.fb.op(vec![cx.v(d)], Op::Copy(v(slow)));
                     }
                     None => {
-                        self.ext_void(cx, "em_array_set", vec![v(a[0]), v(a[1]), v(w)]);
+                        self.ext_void(cx, Rt::ArraySet, vec![v(a[0]), v(a[1]), v(w)]);
                     }
                 }
                 return;
@@ -168,8 +160,8 @@ impl<'m> Lowerer<'m> {
                 };
                 let elem_repr = self.lir_repr(elem_ty);
                 let desc = self.array_desc_for(cx, Some(f.vars[d].ty));
-                let count = self.ext_word(cx, "em_nrt_range_size", vec![v(a[0]), v(a[1])]);
-                let arr = self.ext_word(cx, "em_array_new", vec![v(count), desc]);
+                let count = self.ext_word(cx, Rt::RangeSize, vec![v(a[0]), v(a[1])]);
+                let arr = self.ext_word(cx, Rt::ArrayNew, vec![v(count), desc]);
                 cx.fb.op(vec![cx.v(d)], Op::Copy(v(arr)));
                 let lo = cx.fb.copy(Ty::I32, v(a[0]));
                 let fun = cx.fb.copy(Ty::Ptr, v(a[2]));
@@ -184,7 +176,7 @@ impl<'m> Lowerer<'m> {
                 cx.fb.at(body);
                 let idx32 = cx.fb.convert(Scalar::I32, v(i));
                 let arg = cx.fb.int_bin(IntBinOp::Add, Scalar::I32, v(lo), v(idx32));
-                let fnptr = self.ext_word(cx, "em_nrt_closure_fn", vec![v(fun)]);
+                let fnptr = self.ext_word(cx, Rt::ClosureFn, vec![v(fun)]);
                 let call_sig = Sig::new([Ty::Ptr, Ty::I32], self.nir_ty(elem_ty));
                 let r = cx.fb.local(call_sig.ret);
                 cx.fb.call(
@@ -198,7 +190,7 @@ impl<'m> Lowerer<'m> {
                     let p = self.array_elem_ptr(cx, v(arr), v(i));
                     cx.fb.store(Scalar::I64, v(p), 0, v(w));
                 }
-                let g = self.global(cx, "em_defect");
+                let g = self.global(cx, Rg::Defect);
                 let def = cx.fb.load(Scalar::Ptr, v(g), 0);
                 let null = cx.fb.null();
                 let is_def = cx.fb.cmp(CmpOp::Ne, Scalar::Ptr, v(def), v(null));
@@ -209,7 +201,7 @@ impl<'m> Lowerer<'m> {
                 // `slots[0]` of the array holds its length; offset 0 is the object header's rc.
                 cx.fb
                     .store(Scalar::I64, v(arr), layout::slot_offset(0), v(i));
-                self.ext_void(cx, "em_nrt_drop", vec![v(arr)]);
+                self.ext_void(cx, Rt::Drop, vec![v(arr)]);
                 cx.fb.br(end_b);
                 cx.fb.at(next_b);
                 let one = cx.fb.i64(1);
@@ -219,11 +211,11 @@ impl<'m> Lowerer<'m> {
                 cx.fb.at(end_b);
                 return;
             }
-            Builtin::ArraySlice => named(self, cx, "em_array_slice"),
-            Builtin::IntToString => named(self, cx, "em_int_to_string"),
-            Builtin::IntParse => named(self, cx, "em_int_parse"),
-            Builtin::IntCheckedAdd => named(self, cx, "em_int_checked_add"),
-            Builtin::IntCheckedSub => named(self, cx, "em_int_checked_sub"),
+            Builtin::ArraySlice => named(self, cx, Rt::ArraySlice),
+            Builtin::IntToString => named(self, cx, Rt::IntToString),
+            Builtin::IntParse => named(self, cx, Rt::IntParse),
+            Builtin::IntCheckedAdd => named(self, cx, Rt::IntCheckedAdd),
+            Builtin::IntCheckedSub => named(self, cx, Rt::IntCheckedSub),
             Builtin::IntBitAnd
             | Builtin::Int64BitAnd
             | Builtin::UInt8BitAnd
@@ -285,25 +277,25 @@ impl<'m> Lowerer<'m> {
                 cx.fb.int_bin(IntBinOp::UShr, Scalar::I64, v(a[0]), v(by))
             }
             Builtin::UInt8ShiftLeft => {
-                let r = named(self, cx, "em_ishl");
+                let r = named(self, cx, Rt::Ishl);
                 self.mask_u8(cx, r, true)
             }
-            Builtin::IntShiftLeft | Builtin::UIntShiftLeft => named(self, cx, "em_ishl"),
-            Builtin::IntShiftRight => named(self, cx, "em_ishr"),
+            Builtin::IntShiftLeft | Builtin::UIntShiftLeft => named(self, cx, Rt::Ishl),
+            Builtin::IntShiftRight => named(self, cx, Rt::Ishr),
             Builtin::IntShiftRightUnsigned | Builtin::UIntShiftRight | Builtin::UInt8ShiftRight => {
-                named(self, cx, "em_iushr")
+                named(self, cx, Rt::Iushr)
             }
-            Builtin::Int64ShiftLeft | Builtin::UInt64ShiftLeft => named(self, cx, "em_lshl"),
-            Builtin::Int64ShiftRight => named(self, cx, "em_lshr"),
+            Builtin::Int64ShiftLeft | Builtin::UInt64ShiftLeft => named(self, cx, Rt::Lshl),
+            Builtin::Int64ShiftRight => named(self, cx, Rt::Lshr),
             Builtin::Int64ShiftRightUnsigned | Builtin::UInt64ShiftRight => {
-                named(self, cx, "em_lushr")
+                named(self, cx, Rt::Lushr)
             }
             // NIR `Convert` zero-extends, so sign extension goes through the fixed runtime shim.
-            Builtin::Int64FromInt => self.ext_word(cx, "em_nrt_i32_to_i64", vec![v(a[0])]),
-            Builtin::Int64ToString => named(self, cx, "em_int64_to_string"),
+            Builtin::Int64FromInt => self.ext_word(cx, Rt::I32ToI64, vec![v(a[0])]),
+            Builtin::Int64ToString => named(self, cx, Rt::Int64ToString),
             Builtin::Int64ToInt => cx.fb.convert(Scalar::I32, v(a[0])),
-            Builtin::Int64CheckedAdd => named(self, cx, "em_int64_checked_add"),
-            Builtin::Int64CheckedSub => named(self, cx, "em_int64_checked_sub"),
+            Builtin::Int64CheckedAdd => named(self, cx, Rt::Int64CheckedAdd),
+            Builtin::Int64CheckedSub => named(self, cx, Rt::Int64CheckedSub),
             Builtin::UInt8ToInt
             | Builtin::UIntFromIntBits
             | Builtin::UIntToIntBits
@@ -312,49 +304,49 @@ impl<'m> Lowerer<'m> {
             Builtin::UInt8FromInt => {
                 let z = cx.fb.i32(0);
                 let max = cx.fb.i32(255);
-                self.ext_word(cx, "em_int_in_range", vec![v(a[0]), v(z), v(max)])
+                self.ext_word(cx, Rt::IntInRange, vec![v(a[0]), v(z), v(max)])
             }
             Builtin::UInt8FromIntBits => {
                 let mask = cx.fb.i32(0xFF);
                 cx.fb
                     .int_bin(IntBinOp::BitAnd, Scalar::I32, v(a[0]), v(mask))
             }
-            Builtin::UInt8ToString => named(self, cx, "em_int_to_string"),
+            Builtin::UInt8ToString => named(self, cx, Rt::IntToString),
             Builtin::UInt8Parse => {
                 let max = cx.fb.i32(255);
-                self.ext_word(cx, "em_uint_parse", vec![v(a[0]), v(max)])
+                self.ext_word(cx, Rt::UintParse, vec![v(a[0]), v(max)])
             }
-            Builtin::UInt8CheckedAdd => named(self, cx, "em_uint8_checked_add"),
+            Builtin::UInt8CheckedAdd => named(self, cx, Rt::Uint8CheckedAdd),
             Builtin::UInt8CheckedSub | Builtin::UIntCheckedSub => {
-                named(self, cx, "em_uint_checked_sub")
+                named(self, cx, Rt::UintCheckedSub)
             }
             Builtin::UIntToInt64 | Builtin::UInt64FromUInt => cx.fb.convert(Scalar::I64, v(a[0])),
             Builtin::UIntFromInt64 => {
                 let z = cx.fb.i64(0);
                 let max = cx.fb.i64(4294967295);
-                self.ext_word(cx, "em_int64_to_uint_in_range", vec![v(a[0]), v(z), v(max)])
+                self.ext_word(cx, Rt::Int64ToUintInRange, vec![v(a[0]), v(z), v(max)])
             }
-            Builtin::UIntToString => named(self, cx, "em_uint_to_string"),
+            Builtin::UIntToString => named(self, cx, Rt::UintToString),
             Builtin::UIntParse => {
                 let max = cx.fb.i32(-1);
-                self.ext_word(cx, "em_uint_parse", vec![v(a[0]), v(max)])
+                self.ext_word(cx, Rt::UintParse, vec![v(a[0]), v(max)])
             }
-            Builtin::UIntCheckedAdd => named(self, cx, "em_uint_checked_add"),
-            Builtin::UInt64ToUInt => named(self, cx, "em_uint64_to_uint"),
+            Builtin::UIntCheckedAdd => named(self, cx, Rt::UintCheckedAdd),
+            Builtin::UInt64ToUInt => named(self, cx, Rt::Uint64ToUint),
             Builtin::UInt64FromInt64 | Builtin::UInt64ToInt64 => {
-                named(self, cx, "em_int64_if_nonnegative")
+                named(self, cx, Rt::Int64IfNonnegative)
             }
-            Builtin::UInt64ToString => named(self, cx, "em_uint64_to_string"),
-            Builtin::UInt64Parse => named(self, cx, "em_uint64_parse"),
-            Builtin::UInt64CheckedAdd => named(self, cx, "em_uint64_checked_add"),
-            Builtin::UInt64CheckedSub => named(self, cx, "em_uint64_checked_sub"),
-            Builtin::FloatToString => named(self, cx, "em_float_to_string"),
+            Builtin::UInt64ToString => named(self, cx, Rt::Uint64ToString),
+            Builtin::UInt64Parse => named(self, cx, Rt::Uint64Parse),
+            Builtin::UInt64CheckedAdd => named(self, cx, Rt::Uint64CheckedAdd),
+            Builtin::UInt64CheckedSub => named(self, cx, Rt::Uint64CheckedSub),
+            Builtin::FloatToString => named(self, cx, Rt::FloatToString),
             Builtin::FloatFromInt => cx.fb.convert(Scalar::F64, v(a[0])),
-            Builtin::FloatParse => named(self, cx, "em_float_parse"),
-            Builtin::FloatFloor => named(self, cx, "em_nrt_float_floor"),
-            Builtin::FloatCeil => named(self, cx, "em_float_ceil"),
-            Builtin::FloatRound => named(self, cx, "em_float_round"),
-            Builtin::FloatTruncate => named(self, cx, "em_float_truncate"),
+            Builtin::FloatParse => named(self, cx, Rt::FloatParse),
+            Builtin::FloatFloor => named(self, cx, Rt::FloatFloor),
+            Builtin::FloatCeil => named(self, cx, Rt::FloatCeil),
+            Builtin::FloatRound => named(self, cx, Rt::FloatRound),
+            Builtin::FloatTruncate => named(self, cx, Rt::FloatTruncate),
             Builtin::CellNew => {
                 let Some(d) = dst else { return };
                 let content = args
@@ -364,14 +356,14 @@ impl<'m> Lowerer<'m> {
                     Some(o) => self.word(cx, o),
                     None => cx.fb.i64(0),
                 };
-                let desc_id = self.ext(if content == Repr::Ref {
-                    "em_desc_cell_ref"
+                let desc_id = self.runtime_global(if content == Repr::Ref {
+                    Rg::DescCellRef
                 } else {
-                    "em_desc_cell_val"
+                    Rg::DescCellVal
                 });
                 let desc_v = Value::Local(cx.fb.ins(Ty::Ptr, Op::AddrOfExtern(desc_id)));
                 let one = cx.fb.i64(1);
-                let cell = self.ext_word(cx, "em_nrt_alloc", vec![desc_v, v(one)]);
+                let cell = self.ext_word(cx, Rt::Alloc, vec![desc_v, v(one)]);
                 cx.fb
                     .store(Scalar::I64, v(cell), layout::slot_offset(0), v(w));
                 cx.fb.op(vec![cx.v(d)], Op::Copy(v(cell)));
@@ -382,7 +374,7 @@ impl<'m> Lowerer<'m> {
                 let repr = f.vars[d].repr;
                 let l = self.load(cx, repr, v(a[0]), layout::slot_offset(0));
                 if repr == Repr::Ref {
-                    self.ext_void(cx, "em_nrt_dup", vec![v(l)]);
+                    self.ext_void(cx, Rt::Dup, vec![v(l)]);
                 }
                 l
             }
@@ -394,7 +386,7 @@ impl<'m> Lowerer<'m> {
                         let w = self.word(cx, value);
                         cx.fb
                             .store(Scalar::I64, v(a[0]), layout::slot_offset(0), v(w));
-                        self.ext_void(cx, "em_nrt_drop", vec![v(old)]);
+                        self.ext_void(cx, Rt::Drop, vec![v(old)]);
                     }
                     Repr::Void => {}
                     _ => {

@@ -138,6 +138,12 @@ void __asan_unpoison_memory_region(void const volatile *addr, size_t size);
 
 em_ref em_bins[EM_BIN_MAX + 1];
 
+/* The guards read by the LLVM allocator shims (`rt_shims.ll`). Their values are fixed by the
+ * flags this translation unit is compiled with, so the shims take the same slow/fast path as
+ * the inline helpers of `emela_runtime.h`. */
+const uint8_t emela_rt_alloc_guarded = EMELA_RT_ALLOC_GUARDED;
+const uint8_t emela_rt_cell_guarded = EMELA_RT_CELL_GUARDED;
+
 /* Whether the objects of the descriptor come from a bin. */
 static bool em_binned(const em_desc *d) {
   return (d->kind == EM_KIND_FIELDS || d->kind == EM_KIND_RUNTIME) && d->nfields <= EM_BIN_MAX;

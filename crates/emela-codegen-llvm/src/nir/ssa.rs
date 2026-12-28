@@ -20,45 +20,48 @@ pub fn dom_preorder(f: &Function) -> Vec<BlockId> {
     }
     let mut preds: Vec<Vec<BlockId>> = vec![Vec::new(); n];
     for (bi, b) in f.blocks.iter().enumerate() {
+        let bi = BlockId::new(bi as u32);
         for s in successors(&b.term) {
-            if (s as usize) < n && !preds[s as usize].contains(&(bi as BlockId)) {
-                preds[s as usize].push(bi as BlockId);
+            if s.index() < n && !preds[s.index()].contains(&bi) {
+                preds[s.index()].push(bi);
             }
         }
     }
     let mut reachable = vec![false; n];
     let mut stack = vec![f.entry];
-    reachable[f.entry as usize] = true;
+    reachable[f.entry.index()] = true;
     while let Some(b) = stack.pop() {
-        for s in successors(&f.blocks[b as usize].term) {
-            if (s as usize) < n && !reachable[s as usize] {
-                reachable[s as usize] = true;
+        for s in successors(&f.blocks[b.index()].term) {
+            if s.index() < n && !reachable[s.index()] {
+                reachable[s.index()] = true;
                 stack.push(s);
             }
         }
     }
     // Augment with fake entry edges so every block has a place in the dominator tree.
     for b in 0..n {
-        if !reachable[b] && b != f.entry as usize {
-            preds[b].push(f.entry);
+        let b = BlockId::new(b as u32);
+        if !reachable[b.index()] && b != f.entry {
+            preds[b.index()].push(f.entry);
         }
     }
     let idom = idom(&preds, f.entry, n);
     let mut children: Vec<Vec<BlockId>> = vec![Vec::new(); n];
     for b in 0..n {
-        if b != f.entry as usize {
-            children[idom[b] as usize].push(b as BlockId);
+        let b = BlockId::new(b as u32);
+        if b != f.entry {
+            children[idom[b.index()].index()].push(b);
         }
     }
     // The verifier does not check uses in unreachable blocks, but the lowering still emits them.
     // Visit the reachable dominator tree before the unreachable blocks attached by the fake entry
     // edges, so a definition in reachable code is always lowered before an unreachable use.
-    children[f.entry as usize].sort_by_key(|&b| !reachable[b as usize]);
+    children[f.entry.index()].sort_by_key(|&b| !reachable[b.index()]);
     let mut order = Vec::with_capacity(n);
     let mut todo = vec![f.entry];
     while let Some(b) = todo.pop() {
         order.push(b);
-        for &c in children[b as usize].iter().rev() {
+        for &c in children[b.index()].iter().rev() {
             todo.push(c);
         }
     }
@@ -75,20 +78,21 @@ pub(crate) fn construct(f: Function) -> Function {
     let mut real_succs: Vec<Vec<BlockId>> = vec![Vec::new(); n];
     let mut real_preds: Vec<Vec<BlockId>> = vec![Vec::new(); n];
     for (bi, b) in f.blocks.iter().enumerate() {
+        let bi = BlockId::new(bi as u32);
         for s in successors(&b.term) {
-            if (s as usize) < n && !real_succs[bi].contains(&s) {
-                real_succs[bi].push(s);
-                real_preds[s as usize].push(bi as BlockId);
+            if s.index() < n && !real_succs[bi.index()].contains(&s) {
+                real_succs[bi.index()].push(s);
+                real_preds[s.index()].push(bi);
             }
         }
     }
     let mut reachable = vec![false; n];
     let mut stack = vec![f.entry];
-    reachable[f.entry as usize] = true;
+    reachable[f.entry.index()] = true;
     while let Some(b) = stack.pop() {
-        for &s in &real_succs[b as usize] {
-            if !reachable[s as usize] {
-                reachable[s as usize] = true;
+        for &s in &real_succs[b.index()] {
+            if !reachable[s.index()] {
+                reachable[s.index()] = true;
                 stack.push(s);
             }
         }
@@ -101,17 +105,19 @@ pub(crate) fn construct(f: Function) -> Function {
     let mut succs = real_succs.clone();
     let mut preds = real_preds.clone();
     for b in 0..n {
-        if !reachable[b] && b != f.entry as usize {
-            succs[f.entry as usize].push(b as BlockId);
-            preds[b].push(f.entry);
+        let b = BlockId::new(b as u32);
+        if !reachable[b.index()] && b != f.entry {
+            succs[f.entry.index()].push(b);
+            preds[b.index()].push(f.entry);
         }
     }
 
     let idom = idom(&preds, f.entry, n);
     let mut children: Vec<Vec<BlockId>> = vec![Vec::new(); n];
     for b in 0..n {
-        if b != f.entry as usize {
-            children[idom[b] as usize].push(b as BlockId);
+        let b = BlockId::new(b as u32);
+        if b != f.entry {
+            children[idom[b.index()].index()].push(b);
         }
     }
     let df = dominance_frontiers(&preds, &idom, n);
@@ -119,24 +125,24 @@ pub(crate) fn construct(f: Function) -> Function {
 
     let mut new_locals: Vec<Ty> = f.sig.params.clone();
     let mut alloc = |ty: Ty| {
-        let id = new_locals.len() as LocalId;
+        let id = LocalId::new(new_locals.len() as u32);
         new_locals.push(ty);
         id
     };
 
     // (block -> variable -> phi destination)
     let mut phis: Vec<FxHashMap<LocalId, LocalId>> = vec![FxHashMap::default(); n];
-    for v in 0..nvar as LocalId {
+    for v in (0..nvar).map(|v| LocalId::new(v as u32)) {
         let mut seen = FxHashSet::default();
-        let mut worklist: Vec<BlockId> = defsites[v as usize].clone();
+        let mut worklist: Vec<BlockId> = defsites[v.index()].clone();
         while let Some(b) = worklist.pop() {
-            for &y in &df[b as usize] {
-                if reachable[y as usize]
-                    && test_bit(&live_in[y as usize], v)
-                    && !phis[y as usize].contains_key(&v)
+            for &y in &df[b.index()] {
+                if reachable[y.index()]
+                    && test_bit(&live_in[y.index()], v)
+                    && !phis[y.index()].contains_key(&v)
                 {
-                    let dst = alloc(f.locals[v as usize]);
-                    phis[y as usize].insert(v, dst);
+                    let dst = alloc(f.locals[v.index()]);
+                    phis[y.index()].insert(v, dst);
                     if seen.insert(y) {
                         worklist.push(y);
                     }
@@ -166,7 +172,7 @@ pub(crate) fn construct(f: Function) -> Function {
     // The previous mutable-local representation zero-initialises every slot. Give each variable
     // that can be read before its first definition (including through unreachable blocks, which
     // the rename pass visits as children of the entry) an explicit zero value at the entry.
-    let mut needs_init = live_in[f.entry as usize].clone();
+    let mut needs_init = live_in[f.entry.index()].clone();
     for b in 0..n {
         if !reachable[b] {
             for (k, &w) in live_in[b].iter().enumerate() {
@@ -176,8 +182,9 @@ pub(crate) fn construct(f: Function) -> Function {
     }
     let mut stacks: Vec<Vec<LocalId>> = Vec::with_capacity(nvar);
     for v in 0..nvar {
-        if v < f.sig.params.len() || !test_bit(&needs_init, v as LocalId) {
-            stacks.push(vec![v as LocalId]);
+        let vid = LocalId::new(v as u32);
+        if v < f.sig.params.len() || !test_bit(&needs_init, vid) {
+            stacks.push(vec![vid]);
         } else {
             let zero = alloc(f.locals[v]);
             let op = match f.locals[v] {
@@ -188,7 +195,7 @@ pub(crate) fn construct(f: Function) -> Function {
                 Ty::Agg(id) => Op::AggZero(id),
                 ty => unreachable!("SSA local #{v} has type {}", ty.name()),
             };
-            out_blocks[f.entry as usize].insts.push(Inst::Assign {
+            out_blocks[f.entry.index()].insts.push(Inst::Assign {
                 dst: vec![zero],
                 op,
             });
@@ -243,22 +250,22 @@ fn idom(preds: &[Vec<BlockId>], entry: BlockId, n: usize) -> Vec<BlockId> {
     for b in 0..n {
         dom[b].fill(!0u64);
     }
-    dom[entry as usize].fill(0);
-    set(&mut dom[entry as usize], entry as usize);
+    dom[entry.index()].fill(0);
+    set(&mut dom[entry.index()], entry.index());
     loop {
         let mut changed = false;
         for b in 0..n {
-            if b == entry as usize {
+            if b == entry.index() {
                 continue;
             }
             let mut next = vec![!0u64; words];
             let mut first = true;
             for &p in &preds[b] {
                 if first {
-                    next.copy_from_slice(&dom[p as usize]);
+                    next.copy_from_slice(&dom[p.index()]);
                     first = false;
                 } else {
-                    for (k, &w) in dom[p as usize].iter().enumerate() {
+                    for (k, &w) in dom[p.index()].iter().enumerate() {
                         next[k] &= w;
                     }
                 }
@@ -284,12 +291,12 @@ fn idom(preds: &[Vec<BlockId>], entry: BlockId, n: usize) -> Vec<BlockId> {
         .collect();
     let mut idom = vec![entry; n];
     for b in 0..n {
-        if b == entry as usize {
+        if b == entry.index() {
             continue;
         }
         for d in 0..n {
-            if d != b && get(&dom[b], d) && sizes[d] > sizes[idom[b] as usize] {
-                idom[b] = d as BlockId;
+            if d != b && get(&dom[b], d) && sizes[d] > sizes[idom[b].index()] {
+                idom[b] = BlockId::new(d as u32);
             }
         }
     }
@@ -304,11 +311,12 @@ fn dominance_frontiers(
 ) -> Vec<FxHashSet<BlockId>> {
     let mut df: Vec<FxHashSet<BlockId>> = vec![FxHashSet::default(); n];
     for b in 0..n {
-        for &p in &preds[b] {
+        let b = BlockId::new(b as u32);
+        for &p in &preds[b.index()] {
             let mut runner = p;
-            while runner != idom[b] {
-                df[runner as usize].insert(b as BlockId);
-                runner = idom[runner as usize];
+            while runner != idom[b.index()] {
+                df[runner.index()].insert(b);
+                runner = idom[runner.index()];
             }
         }
     }
@@ -330,9 +338,9 @@ fn liveness(
             let Inst::Assign { dst, op } = inst;
             collect_uses(op, &mut uses[bi]);
             for &v in dst {
-                if (v as usize) < nvar && !test_bit(&defs[bi], v) {
+                if v.index() < nvar && !test_bit(&defs[bi], v) {
                     set_bit(&mut defs[bi], v);
-                    defsites[v as usize].push(bi as BlockId);
+                    defsites[v.index()].push(BlockId::new(bi as u32));
                 }
             }
         }
@@ -345,7 +353,7 @@ fn liveness(
         for bi in (0..f.blocks.len()).rev() {
             let mut out = vec![0; words];
             for &s in &succs[bi] {
-                for (k, &w) in live_in[s as usize].iter().enumerate() {
+                for (k, &w) in live_in[s.index()].iter().enumerate() {
                     out[k] |= w;
                 }
             }
@@ -367,12 +375,12 @@ fn liveness(
 }
 
 fn set_bit(bits: &mut [u64], v: LocalId) {
-    let i = v as usize;
+    let i = v.index();
     bits[i / 64] |= 1u64 << (i % 64);
 }
 
 fn test_bit(bits: &[u64], v: LocalId) -> bool {
-    let i = v as usize;
+    let i = v.index();
     bits[i / 64] & (1u64 << (i % 64)) != 0
 }
 
@@ -383,11 +391,6 @@ fn collect_uses(op: &Op, out: &mut [u64]) {
         | Op::Bitcast { value: v, .. }
         | Op::Load { base: v, .. }
         | Op::Un { a: v, .. } => push_use(*v, out),
-        Op::Select { cond, then_, else_ } => {
-            push_use(*cond, out);
-            push_use(*then_, out);
-            push_use(*else_, out);
-        }
         Op::PtrAdd { base, offset } => {
             push_use(*base, out);
             push_use(*offset, out);
@@ -428,6 +431,7 @@ fn collect_uses(op: &Op, out: &mut [u64]) {
         Op::AggGet { base, .. } => push_use(*base, out),
         Op::Const(_)
         | Op::Null
+        | Op::StackSlot { .. }
         | Op::AggZero(_)
         | Op::AddrOfData(_)
         | Op::AddrOfFunc(_)
@@ -466,11 +470,11 @@ fn rename(
     out: &mut [Block],
 ) {
     let snapshot: Vec<usize> = stacks.iter().map(|s| s.len()).collect();
-    let current = |v: LocalId, stacks: &[Vec<LocalId>]| *stacks[v as usize].last().unwrap();
-    for &(var, dst) in &phi_order[b as usize] {
-        stacks[var as usize].push(dst);
+    let current = |v: LocalId, stacks: &[Vec<LocalId>]| *stacks[v.index()].last().unwrap();
+    for &(var, dst) in &phi_order[b.index()] {
+        stacks[var.index()].push(dst);
     }
-    for inst in &f.blocks[b as usize].insts {
+    for inst in &f.blocks[b.index()].insts {
         let Inst::Assign { dst, op } = inst;
         let mut new_op = op.clone();
         match &mut new_op {
@@ -480,11 +484,6 @@ fn rename(
             | Op::Bitcast { value: v, .. }
             | Op::Load { base: v, .. }
             | Op::Un { a: v, .. } => rewrite_value(v, stacks),
-            Op::Select { cond, then_, else_ } => {
-                rewrite_value(cond, stacks);
-                rewrite_value(then_, stacks);
-                rewrite_value(else_, stacks);
-            }
             Op::PtrAdd { base, offset } => {
                 rewrite_value(base, stacks);
                 rewrite_value(offset, stacks);
@@ -520,6 +519,7 @@ fn rename(
             Op::AggGet { base, .. } => rewrite_value(base, stacks),
             Op::Const(_)
             | Op::Null
+            | Op::StackSlot { .. }
             | Op::AggZero(_)
             | Op::AddrOfData(_)
             | Op::AddrOfFunc(_)
@@ -527,16 +527,16 @@ fn rename(
         }
         let mut new_dst = Vec::with_capacity(dst.len());
         for &var in dst {
-            let id = alloc(f.locals[var as usize]);
-            stacks[var as usize].push(id);
+            let id = alloc(f.locals[var.index()]);
+            stacks[var.index()].push(id);
             new_dst.push(id);
         }
-        out[b as usize].insts.push(Inst::Assign {
+        out[b.index()].insts.push(Inst::Assign {
             dst: new_dst,
             op: new_op,
         });
     }
-    let mut new_term = f.blocks[b as usize].term.clone();
+    let mut new_term = f.blocks[b.index()].term.clone();
     match &mut new_term {
         Term::BrIf { cond, .. } => rewrite_value(cond, stacks),
         Term::Switch { on, .. } => rewrite_value(on, stacks),
@@ -547,13 +547,13 @@ fn rename(
         }
         Term::Br(_) | Term::Unreachable => {}
     }
-    out[b as usize].term = new_term;
+    out[b.index()].term = new_term;
 
     // Fill the phi incoming values of each successor for the edge from `b`.
-    for &s in &succs[b as usize] {
-        for &(var, phi_dst) in &phi_order[s as usize] {
+    for &s in &succs[b.index()] {
+        for &(var, phi_dst) in &phi_order[s.index()] {
             let val = Value::Local(current(var, stacks));
-            let phi = out[s as usize]
+            let phi = out[s.index()]
                 .insts
                 .iter_mut()
                 .find(|i| matches!(i, Inst::Assign { op: Op::Phi(_), dst } if *dst == [phi_dst]))
@@ -568,7 +568,7 @@ fn rename(
             incoming.push((b, val));
         }
     }
-    for &c in &children[b as usize] {
+    for &c in &children[b.index()] {
         rename(f, c, children, succs, phi_order, stacks, alloc, out);
     }
     for (i, &len) in snapshot.iter().enumerate() {
@@ -578,6 +578,6 @@ fn rename(
 
 fn rewrite_value(v: &mut Value, stacks: &[Vec<LocalId>]) {
     if let Value::Local(l) = *v {
-        *v = Value::Local(*stacks[l as usize].last().unwrap());
+        *v = Value::Local(*stacks[l.index()].last().unwrap());
     }
 }

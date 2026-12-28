@@ -15,7 +15,6 @@ use crate::nir::{Agg, AggId, FieldSpan, Scalar, Ty, abi};
 #[derive(Debug)]
 pub(crate) struct Values<'m> {
     core: &'m emela_core::Module,
-    inner: emela_lir::analysis::values::Values<'m>,
     layouts: Vec<Agg>,
     of: FxHashMap<TypeId, Option<AggId>>,
 }
@@ -68,18 +67,13 @@ impl<'m> Values<'m> {
                         })
                         .collect(),
                 };
-                let id = layouts.len() as AggId;
+                let id = AggId::new(layouts.len() as u32);
                 layouts.push(agg);
                 Some(id)
             });
             of.insert(ty, id);
         }
-        Values {
-            core,
-            inner,
-            layouts,
-            of,
-        }
+        Values { core, layouts, of }
     }
 
     pub(crate) fn agg(&self, ty: TypeId) -> Option<AggId> {
@@ -87,7 +81,7 @@ impl<'m> Values<'m> {
     }
 
     pub(crate) fn get(&self, id: AggId) -> &Agg {
-        &self.layouts[id as usize]
+        &self.layouts[id.index()]
     }
 
     pub(crate) fn all_aggs(&self) -> &[Agg] {
@@ -100,11 +94,6 @@ impl<'m> Values<'m> {
             Some(id) => Ty::Agg(id),
             None => abi::nir_ty(self.core, ty),
         }
-    }
-
-    #[allow(dead_code)]
-    pub(crate) fn shared(&self) -> &emela_lir::analysis::values::Values<'m> {
-        &self.inner
     }
 }
 

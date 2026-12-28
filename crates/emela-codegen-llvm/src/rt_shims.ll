@@ -11,6 +11,9 @@
 @em_desc_array_ref = external global i8
 @em_desc_cons_val = external global i8
 @em_desc_cons_ref = external global i8
+; Guards exported by emela_runtime.c for measurement builds (EM_ASAN, EMELA_ALLOC_STATS).
+@emela_rt_alloc_guarded = external constant i8, align 1
+@emela_rt_cell_guarded = external constant i8, align 1
 
 declare ptr @em_alloc_slow(ptr, i64) nounwind
 declare void @em_free(ptr) nounwind cold
@@ -103,6 +106,12 @@ done:
 
 define noalias ptr @emela_rt_alloc(ptr %desc, i64 %nslots) alwaysinline nounwind {
 entry:
+  ; Under ASan or -DEMELA_ALLOC_STATS the runtime counts every allocation in em_alloc_slow
+  ; and bypasses the inline bin pop, so the shim takes the same slow path.
+  %g8 = load i8, ptr @emela_rt_alloc_guarded, align 1
+  %guarded = icmp ne i8 %g8, 0
+  br i1 %guarded, label %slow, label %fast, !prof !{!"branch_weights", i32 1, i32 256}
+fast:
   %le = icmp ule i64 %nslots, 30
   br i1 %le, label %kind_check, label %slow, !prof !{!"branch_weights", i32 16, i32 1}
 kind_check:
@@ -161,6 +170,11 @@ define i32 @emela_rt_unique(ptr %o) willreturn alwaysinline nounwind readonly {
 
 define void @emela_rt_cell_free(ptr %o, i64 %nslots) nounwind alwaysinline {
 entry:
+  ; Under ASan the runtime keeps released slots poisoned and frees through em_free_block.
+  %g8 = load i8, ptr @emela_rt_cell_guarded, align 1
+  %guarded = icmp ne i8 %g8, 0
+  br i1 %guarded, label %slow, label %fast, !prof !{!"branch_weights", i32 1, i32 256}
+fast:
   %le = icmp ule i64 %nslots, 30
   br i1 %le, label %push, label %slow, !prof !{!"branch_weights", i32 16, i32 1}
 push:

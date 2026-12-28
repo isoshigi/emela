@@ -7,7 +7,7 @@ use emela_core::{HostModule, Scheduler, Type, TypeId};
 use emela_lir::{Function as LirFunction, Repr};
 
 use super::*;
-use crate::nir::abi::{self, Bits, CHostTy};
+use crate::nir::abi::{self, Bits, CHostTy, RuntimeFn as Rt, RuntimeGlobal as Rg};
 use emela_runtime_c::abi::EM_HOST_UNIT;
 
 impl<'m> Lowerer<'m> {
@@ -53,7 +53,7 @@ impl<'m> Lowerer<'m> {
             default_b,
         );
         fb.at(default_b);
-        let e = self.ext("em_unreachable");
+        let e = self.ext(Rt::Unreachable);
         fb.call(
             Vec::new(),
             Callee::Extern(e),
@@ -73,7 +73,7 @@ impl<'m> Lowerer<'m> {
                 };
                 fb.op(vec![v], Op::Copy(Value::Local(restored)));
             }
-            let e = self.ext("em_frame_free");
+            let e = self.ext(Rt::FrameFree);
             fb.call(
                 Vec::new(),
                 Callee::Extern(e),
@@ -100,7 +100,7 @@ impl<'m> Lowerer<'m> {
         let sig = self.lir_sig(f);
         let sm = self.machines[&lid];
         let mut fb = FunctionBuilder::new(
-            self.statics.module().functions[fid as usize].name.clone(),
+            self.statics.module().functions[fid.index()].name.clone(),
             Linkage::Internal,
             sig.clone(),
         );
@@ -108,7 +108,7 @@ impl<'m> Lowerer<'m> {
         for i in 0..sig.params.len() {
             args.push(Value::Local(fb.param(i)));
         }
-        let sm_sig = self.statics.module().functions[sm as usize].sig.clone();
+        let sm_sig = self.statics.module().functions[sm.index()].sig.clone();
         let rets = sm_sig.ret_count();
         let d: Vec<_> = (0..rets).map(|_| fb.local(sm_sig.ret)).collect();
         fb.call(d.clone(), Callee::Direct(sm), sm_sig, args);
@@ -119,9 +119,9 @@ impl<'m> Lowerer<'m> {
     pub(super) fn resume_wrapper(&mut self, lid: LirFnId, resumes: &[ResumePoint]) {
         let resume_id = self.resumes[&lid];
         let sm = self.machines[&lid];
-        let sm_sig = self.statics.module().functions[sm as usize].sig.clone();
+        let sm_sig = self.statics.module().functions[sm.index()].sig.clone();
         let mut fb = FunctionBuilder::new(
-            self.statics.module().functions[resume_id as usize]
+            self.statics.module().functions[resume_id.index()]
                 .name
                 .clone(),
             Linkage::Internal,
@@ -160,11 +160,11 @@ impl<'m> Lowerer<'m> {
         let cell = self.const_cell(id, &f.name);
         let init = self.inits[&self.find_lir_id(id)];
         let sig = self.lir_sig(f);
-        let name = self.statics.module().functions[id as usize].name.clone();
+        let name = self.statics.module().functions[id.index()].name.clone();
         let mut fb = FunctionBuilder::new(name, Linkage::Internal, sig.clone());
         let cell_p = fb.data(cell);
-        let enter = self.ext("em_nrt_const_enter_pair");
-        let enter_sig = self.statics.module().externs[enter as usize].sig.clone();
+        let enter = self.ext(Rt::ConstEnterPair);
+        let enter_sig = self.statics.module().externs[enter.index()].sig.clone();
         let entered = [fb.local(Ty::I64), fb.local(Ty::I64)];
         fb.call(
             entered.to_vec(),
@@ -185,13 +185,13 @@ impl<'m> Lowerer<'m> {
         );
         fb.br_if(Value::Local(must_eval), eval_b, end_b);
         fb.at(eval_b);
-        let init_sig = self.statics.module().functions[init as usize].sig.clone();
+        let init_sig = self.statics.module().functions[init.index()].sig.clone();
         let rets = init_sig.ret_count();
         let d: Vec<_> = (0..rets).map(|_| fb.local(init_sig.ret)).collect();
         fb.call(d.clone(), Callee::Direct(init), init_sig, Vec::new());
         let w = word_from_ret(&mut fb, ret, &d);
-        let leave = self.ext("em_const_leave");
-        let leave_sig = self.statics.module().externs[leave as usize].sig.clone();
+        let leave = self.ext(Rt::ConstLeave);
+        let leave_sig = self.statics.module().externs[leave.index()].sig.clone();
         fb.call(
             Vec::new(),
             Callee::Extern(leave),
@@ -245,7 +245,7 @@ impl<'m> Lowerer<'m> {
     pub(super) fn external(&mut self, id: FuncId, f: &LirFunction, ext: &emela_core::External) {
         let sig = self.lir_sig(f);
         let mut fb = FunctionBuilder::new(
-            self.statics.module().functions[id as usize].name.clone(),
+            self.statics.module().functions[id.index()].name.clone(),
             Linkage::Internal,
             sig.clone(),
         );
@@ -256,7 +256,7 @@ impl<'m> Lowerer<'m> {
             );
             let s = self.statics.cstr(msg.as_bytes());
             let p = fb.data(s);
-            let e = self.ext("em_raise_cstr");
+            let e = self.ext(Rt::RaiseCstr);
             fb.call(
                 Vec::new(),
                 Callee::Extern(e),
@@ -353,7 +353,7 @@ impl<'m> Lowerer<'m> {
             let v = Value::Local(fb.param(i));
             match t.bits {
                 Bits::String => {
-                    let c = self.ext_word_fb(&mut fb, "em_cstr", vec![v]);
+                    let c = self.ext_word_fb(&mut fb, Rt::Cstr, vec![v]);
                     let null = fb.null();
                     let is_null = fb.cmp(
                         crate::nir::CmpOp::Eq,
@@ -367,8 +367,8 @@ impl<'m> Lowerer<'m> {
                     args.push(Value::Local(c));
                 }
                 Bits::Bytes => {
-                    let data = self.ext_word_fb(&mut fb, "em_bytes_data", vec![v]);
-                    let len = self.ext_word_fb(&mut fb, "em_bytes_len", vec![v]);
+                    let data = self.ext_word_fb(&mut fb, Rt::BytesData, vec![v]);
+                    let len = self.ext_word_fb(&mut fb, Rt::BytesLen, vec![v]);
                     args.push(Value::Local(data));
                     args.push(Value::Local(len));
                 }
@@ -383,7 +383,7 @@ impl<'m> Lowerer<'m> {
                     args.push(Value::Local(b));
                 }
                 Bits::Handle => {
-                    let h = self.ext_word_fb(&mut fb, "em_nrt_host_get", vec![v]);
+                    let h = self.ext_word_fb(&mut fb, Rt::HostGet, vec![v]);
                     args.push(Value::Local(h));
                 }
                 Bits::Direct => {
@@ -405,7 +405,7 @@ impl<'m> Lowerer<'m> {
         let name_p = Value::Local(fb.data(name_lit));
         if f.suspends {
             let kind = fb.i32(ret_ty.task_kind);
-            let task = self.ext_word_fb(&mut fb, "em_task_new", vec![Value::Local(kind), name_p]);
+            let task = self.ext_word_fb(&mut fb, Rt::TaskNew, vec![Value::Local(kind), name_p]);
             let keep: Vec<_> = host_params
                 .iter()
                 .enumerate()
@@ -415,13 +415,13 @@ impl<'m> Lowerer<'m> {
             for p in keep {
                 self.ext_void_fb(
                     &mut fb,
-                    "em_task_keep",
+                    Rt::TaskKeep,
                     vec![Value::Local(task), Value::Local(p)],
                 );
             }
             args.push(Value::Local(task));
             fb.call(Vec::new(), Callee::Extern(he), host_sig, args);
-            let w = self.ext_word_fb(&mut fb, "em_task_end", vec![Value::Local(task)]);
+            let w = self.ext_word_fb(&mut fb, Rt::TaskEnd, vec![Value::Local(task)]);
             self.ret_word(&mut fb, ret, Value::Local(w));
             if let Some(eb) = err_b {
                 fb.at(eb);
@@ -436,7 +436,7 @@ impl<'m> Lowerer<'m> {
             Bits::String => {
                 let r = self.ext_word_fb(
                     &mut fb,
-                    "em_from_host_string",
+                    Rt::FromHostString,
                     vec![Value::Local(d[0]), name_p],
                 );
                 self.ret_word(&mut fb, ret, Value::Local(r));
@@ -444,7 +444,7 @@ impl<'m> Lowerer<'m> {
             Bits::Bytes => {
                 let r = self.ext_word_fb(
                     &mut fb,
-                    "em_from_host_bytes",
+                    Rt::FromHostBytes,
                     vec![Value::Local(d[0]), Value::Local(d[1]), name_p],
                 );
                 self.ret_word(&mut fb, ret, Value::Local(r));
@@ -460,7 +460,7 @@ impl<'m> Lowerer<'m> {
                 fb.ret(vec![Value::Local(b)]);
             }
             Bits::Handle => {
-                let r = self.ext_word_fb(&mut fb, "em_host_box", vec![Value::Local(d[0])]);
+                let r = self.ext_word_fb(&mut fb, Rt::HostBox, vec![Value::Local(d[0])]);
                 self.ret_word(&mut fb, ret, Value::Local(r));
             }
             _ => match ret {
@@ -533,7 +533,7 @@ impl<'m> Lowerer<'m> {
         let functions = self.scheduler;
         if functions.is_empty() {
             let d = self.statics.global_word("em_sched", None);
-            self.statics.module().data[d as usize].linkage = Linkage::External;
+            self.statics.module().data[d.index()].linkage = Linkage::External;
             return;
         }
         let mut adapters = Vec::new();
@@ -565,7 +565,7 @@ impl<'m> Lowerer<'m> {
                         let n = fb.i64(0);
                         let ev = self.ext_word_fb(
                             &mut fb,
-                            "em_ev_new",
+                            Rt::EvNew,
                             vec![Value::Null, Value::Local(n)],
                         );
                         call_args.push(Value::Local(ev));
@@ -592,15 +592,15 @@ impl<'m> Lowerer<'m> {
         let d = self
             .statics
             .global_word("em_sched", Some(Symbol::Data(table_d)));
-        self.statics.module().data[d as usize].linkage = Linkage::External;
+        self.statics.module().data[d.index()].linkage = Linkage::External;
     }
 
     /// `em_cleanup`: releases every constant cell.
     pub(super) fn cleanup(&mut self) {
         let cells: Vec<DataId> = self.const_cells.values().copied().collect();
         let mut fb = FunctionBuilder::new("em_cleanup", Linkage::Internal, Sig::new([], Ty::Void));
-        let e = self.ext("em_const_release");
-        let sig = self.statics.module().externs[e as usize].sig.clone();
+        let e = self.ext(Rt::ConstRelease);
+        let sig = self.statics.module().externs[e.index()].sig.clone();
         for cell in cells {
             let p = fb.data(cell);
             fb.call(
@@ -629,7 +629,7 @@ impl<'m> Lowerer<'m> {
         let ret = emela_lir::repr_of(self.core(), f.ret);
         let name = format!(
             "{}_entry",
-            self.statics.module().functions[fid as usize].name
+            self.statics.module().functions[fid.index()].name
         );
         let mut fb = FunctionBuilder::new(name, Linkage::Internal, Sig::new([], Ty::I64));
         let rets = sig.ret_count();
@@ -648,7 +648,7 @@ impl<'m> Lowerer<'m> {
         for &(lid, ref names) in exports {
             let f = &self.lir().functions[lid];
             let fid = self.funcs[ix(lid)];
-            let fname = self.statics.module().functions[fid as usize].name.clone();
+            let fname = self.statics.module().functions[fid.index()].name.clone();
             let shown = crate::nir::names::display_name(&f.name).to_owned();
             let mut params = Vec::new();
             let mut ok = true;
@@ -731,12 +731,12 @@ impl<'m> Lowerer<'m> {
                             a.push(Value::Local(len));
                         }
                         a.push(name_val);
-                        let fn_name = if is_string {
-                            "em_from_export_string"
+                        let f = if is_string {
+                            Rt::FromExportString
                         } else {
-                            "em_from_export_bytes"
+                            Rt::FromExportBytes
                         };
-                        let s = self.ext_word_fb(&mut tb, fn_name, a);
+                        let s = self.ext_word_fb(&mut tb, f, a);
                         let null = tb.null();
                         let is_null = tb.cmp(
                             crate::nir::CmpOp::Eq,
@@ -751,7 +751,7 @@ impl<'m> Lowerer<'m> {
                         // thunk without calling the Emela function.
                         tb.at(fail_b);
                         for &earlier in &strings {
-                            self.ext_void_fb(&mut tb, "em_nrt_drop", vec![Value::Local(earlier)]);
+                            self.ext_void_fb(&mut tb, Rt::Drop, vec![Value::Local(earlier)]);
                         }
                         tb.br(done_b);
                         tb.at(cont);
@@ -773,7 +773,7 @@ impl<'m> Lowerer<'m> {
                     Bits::Handle => {
                         let slot = Value::Local(tb.data(arg_slots[i][0]));
                         let raw = tb.load(crate::nir::Scalar::Ptr, slot, 0);
-                        let h = self.ext_word_fb(&mut tb, "em_host_box", vec![Value::Local(raw)]);
+                        let h = self.ext_word_fb(&mut tb, Rt::HostBox, vec![Value::Local(raw)]);
                         call_args.push(Value::Local(h));
                     }
                     Bits::Direct => {
@@ -794,7 +794,7 @@ impl<'m> Lowerer<'m> {
             let r: Vec<_> = (0..rets).map(|_| tb.local(sig.ret)).collect();
             tb.call(r.clone(), Callee::Direct(fid), sig, call_args);
             let after_b = tb.block();
-            let g = self.global_fb(&mut tb, "em_defect");
+            let g = self.global_fb(&mut tb, Rg::Defect);
             let d = tb.load(crate::nir::Scalar::Ptr, Value::Local(g), 0);
             let null = tb.null();
             let has_defect = tb.cmp(
@@ -811,11 +811,11 @@ impl<'m> Lowerer<'m> {
                 let rs1 = result_slots.get(1).map(|&d| Value::Local(tb.data(d)));
                 match ret_ty.bits {
                     Bits::String => {
-                        let s = self.ext_word_fb(&mut tb, "em_to_export_string", vec![result]);
+                        let s = self.ext_word_fb(&mut tb, Rt::ToExportString, vec![result]);
                         tb.store(crate::nir::Scalar::Ptr, rs0, 0, Value::Local(s));
                     }
                     Bits::Bytes => {
-                        let pair = self.ext_call_fb(&mut tb, "em_to_export_bytes", vec![result]);
+                        let pair = self.ext_call_fb(&mut tb, Rt::ToExportBytes, vec![result]);
                         tb.store(crate::nir::Scalar::I64, rs0, 0, Value::Local(pair[0]));
                         tb.store(
                             crate::nir::Scalar::I64,
@@ -835,9 +835,9 @@ impl<'m> Lowerer<'m> {
                         tb.store(crate::nir::Scalar::I32, rs0, 0, Value::Local(b));
                     }
                     Bits::Handle => {
-                        let h = self.ext_word_fb(&mut tb, "em_nrt_host_get", vec![result]);
+                        let h = self.ext_word_fb(&mut tb, Rt::HostGet, vec![result]);
                         tb.store(crate::nir::Scalar::Ptr, rs0, 0, Value::Local(h));
-                        self.ext_void_fb(&mut tb, "em_nrt_drop", vec![result]);
+                        self.ext_void_fb(&mut tb, Rt::Drop, vec![result]);
                     }
                     _ => {
                         let scalar = match self.nir_ty(f.ret) {
@@ -880,7 +880,7 @@ impl<'m> Lowerer<'m> {
                     ),
                 );
                 let name_p = Value::Local(eb.data(name_lit));
-                self.ext_void_fb(&mut eb, "em_export_enter", vec![name_p]);
+                self.ext_void_fb(&mut eb, Rt::ExportEnter, vec![name_p]);
                 for (i, slot_group) in arg_slots.iter().enumerate() {
                     for (j, &slot) in slot_group.iter().enumerate() {
                         let idx: usize = params
@@ -894,7 +894,7 @@ impl<'m> Lowerer<'m> {
                         eb.store(ty_scalar(c_params[idx].0), dst, 0, val);
                     }
                 }
-                let e = self.ext("em_run");
+                let e = self.ext(Rt::Run);
                 let repr = eb.i32(repr_code(emela_lir::repr_of(core, f.ret)));
                 let suspends = eb.i32(i32::from(f.suspends));
                 let thunk_p = eb.func(thunk);
@@ -908,7 +908,7 @@ impl<'m> Lowerer<'m> {
                         Value::Local(suspends),
                     ],
                 );
-                self.ext_void_fb(&mut eb, "em_export_leave", vec![]);
+                self.ext_void_fb(&mut eb, Rt::ExportLeave, vec![]);
                 if ret_ty.ret == Ty::Pair {
                     let p0 = Value::Local(eb.data(result_slots[0]));
                     let p1 = Value::Local(eb.data(result_slots[1]));
@@ -951,7 +951,7 @@ impl<'m> Lowerer<'m> {
             Linkage::External,
             Sig::new([Ty::I32, Ty::Ptr], Ty::I32),
         );
-        let start = self.ext("em_start");
+        let start = self.ext(Rt::Start);
         if main.is_some() {
             fb.call(
                 Vec::new(),
@@ -974,7 +974,7 @@ impl<'m> Lowerer<'m> {
         }
         let cleanup = self.cleanup.unwrap();
         let cp = fb.func(cleanup);
-        let r = self.ext_word_fb(&mut fb, "em_exit", vec![Value::Local(cp)]);
+        let r = self.ext_word_fb(&mut fb, Rt::Exit, vec![Value::Local(cp)]);
         fb.ret(vec![Value::Local(r)]);
         self.statics.module().add_function(fb.finish());
     }
@@ -986,7 +986,7 @@ impl<'m> Lowerer<'m> {
             Linkage::External,
             Sig::new([Ty::I32, Ty::Ptr], Ty::I32),
         );
-        let start = self.ext("em_start");
+        let start = self.ext(Rt::Start);
         let z = fb.i32(0);
         let null = fb.null();
         fb.call(
@@ -995,24 +995,24 @@ impl<'m> Lowerer<'m> {
             Sig::new([Ty::I32, Ty::Ptr], Ty::Void),
             vec![Value::Local(z), Value::Local(null)],
         );
-        self.ext_void_fb(&mut fb, "em_test_start", vec![]);
+        self.ext_void_fb(&mut fb, Rt::TestStart, vec![]);
         for (name, lid) in tests {
             self.run_call(&mut fb, *lid);
             let s = self.statics.cstr(name.as_bytes());
             let p = fb.data(s);
-            self.ext_void_fb(&mut fb, "em_test_result", vec![Value::Local(p)]);
+            self.ext_void_fb(&mut fb, Rt::TestResult, vec![Value::Local(p)]);
         }
-        self.ext_void_fb(&mut fb, "em_test_done", vec![]);
+        self.ext_void_fb(&mut fb, Rt::TestDone, vec![]);
         let cleanup = self.cleanup.unwrap();
         let cp = fb.func(cleanup);
-        let r = self.ext_word_fb(&mut fb, "em_exit", vec![Value::Local(cp)]);
+        let r = self.ext_word_fb(&mut fb, Rt::Exit, vec![Value::Local(cp)]);
         fb.ret(vec![Value::Local(r)]);
         self.statics.module().add_function(fb.finish());
     }
 
     fn run_call(&mut self, fb: &mut FunctionBuilder, lid: LirFnId) {
         let thunk = self.entry_thunk(lid);
-        let e = self.ext("em_run");
+        let e = self.ext(Rt::Run);
         let repr = fb.i32(repr_code(emela_lir::repr_of(
             self.core(),
             self.lir().functions[lid].ret,

@@ -7,6 +7,7 @@ use emela_core::{FiberOp, KernelOp, Type, TypeId};
 use emela_lir::{Callee, Const, PrimOp, PrimTy, RuntimeOp, Value as LirValue, enum_repr};
 
 use super::*;
+use crate::nir::abi::RuntimeFn as Rt;
 use emela_runtime_c::abi;
 
 impl<'m> Lowerer<'m> {
@@ -111,7 +112,7 @@ impl<'m> Lowerer<'m> {
                     // A record has one constructor.
                     self.assign(cx, dst, Value::Const(NirConst::I32(0)));
                 } else if f.vars[*v].repr == Repr::Ref {
-                    let t = self.ext_word(cx, "em_nrt_tag", vec![Value::Local(cx.v(*v))]);
+                    let t = self.ext_word(cx, Rt::Tag, vec![Value::Local(cx.v(*v))]);
                     self.assign(cx, dst, Value::Local(t));
                 } else {
                     self.assign(cx, dst, Value::Local(cx.v(*v)));
@@ -155,13 +156,13 @@ impl<'m> Lowerer<'m> {
                             let p = Value::Local(cx.v(cell));
                             self.ext_word(
                                 cx,
-                                "em_nrt_cons_in",
+                                Rt::ConsIn,
                                 vec![p, Value::Local(w), Value::Local(ref_flag), cur],
                             )
                         }
                         None => self.ext_word(
                             cx,
-                            "em_nrt_cons",
+                            Rt::Cons,
                             vec![Value::Local(w), Value::Local(ref_flag), cur],
                         ),
                     };
@@ -256,7 +257,7 @@ impl<'m> Lowerer<'m> {
                 let e = cx.fb.i32(ix(*effect) as i32);
                 let h = self.ext_word(
                     cx,
-                    "em_ev_lookup",
+                    Rt::EvLookup,
                     vec![Value::Local(cx.v(*ev)), Value::Local(e)],
                 );
                 self.assign(cx, dst, Value::Local(h));
@@ -273,14 +274,14 @@ impl<'m> Lowerer<'m> {
                 }
                 let base_v = base.map_or(Value::Null, |v| Value::Local(cx.v(v)));
                 let n = cx.fb.i64(bindings.len() as i64);
-                let ev = self.ext_word(cx, "em_ev_new", vec![base_v, Value::Local(n)]);
+                let ev = self.ext_word(cx, Rt::EvNew, vec![base_v, Value::Local(n)]);
                 cx.fb.op(vec![cx.v(d)], Op::Copy(Value::Local(ev)));
                 for (i, (effect, h)) in bindings.iter().enumerate() {
                     let eff = cx.fb.i32(ix(*effect) as i32);
                     let idx = cx.fb.i64(i as i64);
                     self.ext_void(
                         cx,
-                        "em_nrt_ev_set",
+                        Rt::EvSet,
                         vec![
                             Value::Local(ev),
                             Value::Local(n),
@@ -317,7 +318,7 @@ impl<'m> Lowerer<'m> {
                 let id = cx.fb.i32(ix(*enum_id) as i32);
                 let r = self.ext_word(
                     cx,
-                    "em_nrt_is_error",
+                    Rt::IsError,
                     vec![Value::Local(cx.v(*error)), Value::Local(id)],
                 );
                 if let Some(d) = dst {
@@ -333,101 +334,80 @@ impl<'m> Lowerer<'m> {
             LirValue::Runtime { op, args } => {
                 let a: Vec<Value> = args.iter().map(|o| self.operand(cx, o)).collect();
                 let name = match op {
-                    RuntimeOp::ShowString => "em_show_string",
+                    RuntimeOp::ShowString => Rt::ShowString,
                     RuntimeOp::Concat => {
-                        // The parts are an array of `em_ref`, allocated on the stack via a data
-                        // object? `em_string_concat` takes a pointer to an array of `em_ref`;
-                        // allocate a temporary heap block of `n` words and drop it after the call.
+                        // The runtime takes an array of `em_ref` parts. Reserve a stack slot in
+                        // the function's entry block so concatenation does not allocate and free
+                        // a temporary heap object on every interpolation.
                         let n = a.len();
-                        let desc = self.statics.desc(DescKey {
-                            kind: abi::EM_KIND_FIELDS,
-                            nfields: n,
-                            tag: 0,
-                            enum_id: -1,
-                            name: "concat".into(),
-                            show: None,
-                            refs: vec![false; n],
-                            value_size: 0,
-                        });
-                        let desc_p = cx.fb.data(desc);
-                        let count = cx.fb.i64(n as i64);
-                        let parts = self.ext_word(
-                            cx,
-                            "em_nrt_alloc",
-                            vec![Value::Local(desc_p), Value::Local(count)],
-                        );
-                        for (i, p) in a.iter().enumerate() {
-                            let w = cx.fb.bitcast(Scalar::I64, *p);
+                        let bytes = n.max(1) * abi::SLOT_SIZE;
+                        let parts = cx.fb.stack_slot(bytes as u32, abi::SLOT_SIZE as u32);
+                        for (i, &p) in a.iter().enumerate() {
                             cx.fb.store(
-                                Scalar::I64,
+                                Scalar::Ptr,
                                 Value::Local(parts),
-                                layout::slot_offset(i as i64),
-                                Value::Local(w),
+                                (i * abi::SLOT_SIZE) as i64,
+                                p,
                             );
                         }
-                        // `em_string_concat` takes a plain `const em_ref *` array (no em_hdr),
-                        // so pass the address of the block's first slot.
-                        let sixteen = cx.fb.i64(abi::SLOT_OFFSET as i64);
-                        let parts_ptr = cx.fb.ptr_add(Value::Local(parts), Value::Local(sixteen));
                         let cnt = cx.fb.i64(n as i64);
                         let r = self.ext_word(
                             cx,
-                            "em_string_concat",
-                            vec![Value::Local(parts_ptr), Value::Local(cnt)],
+                            Rt::StringConcat,
+                            vec![Value::Local(parts), Value::Local(cnt)],
                         );
-                        self.ext_void(cx, "em_nrt_drop_block", vec![Value::Local(parts)]);
                         if let Some(d) = dst {
                             cx.fb.op(vec![cx.v(d)], Op::Copy(Value::Local(r)));
                         }
                         return;
                     }
                     RuntimeOp::DebugPrint => {
-                        self.ext_void(cx, "em_debug_print", a);
+                        self.ext_void(cx, Rt::DebugPrint, a);
                         return;
                     }
                     RuntimeOp::Defect => {
-                        self.ext_void(cx, "em_raise", a);
+                        self.ext_void(cx, Rt::Raise, a);
                         return;
                     }
                     RuntimeOp::DefectAt => {
-                        self.ext_void(cx, "em_raise_at", a);
+                        self.ext_void(cx, Rt::RaiseAt, a);
                         return;
                     }
-                    RuntimeOp::DefectTake => "em_defect_take",
+                    RuntimeOp::DefectTake => Rt::DefectTake,
                     RuntimeOp::DefectResume => {
-                        self.ext_void(cx, "em_defect_resume", a);
+                        self.ext_void(cx, Rt::DefectResume, a);
                         return;
                     }
                     RuntimeOp::Hold => {
-                        self.ext_void(cx, "em_hold", a);
+                        self.ext_void(cx, Rt::Hold, a);
                         return;
                     }
                     RuntimeOp::Unhold => {
-                        self.ext_void(cx, "em_unhold", a);
+                        self.ext_void(cx, Rt::Unhold, a);
                         return;
                     }
                     RuntimeOp::Released => {
-                        self.ext_void(cx, "em_released", a);
+                        self.ext_void(cx, Rt::Released, a);
                         return;
                     }
                     RuntimeOp::ReleaseFailed => {
-                        self.ext_void(cx, "em_release_failed", a);
+                        self.ext_void(cx, Rt::ReleaseFailed, a);
                         return;
                     }
                     RuntimeOp::ReleaseRaised => {
-                        self.ext_void(cx, "em_release_raised", a);
+                        self.ext_void(cx, Rt::ReleaseRaised, a);
                         return;
                     }
                     RuntimeOp::Release => unreachable!("releases end before the Heap IR"),
                     RuntimeOp::Point => {
-                        self.ext_void(cx, "em_point", a);
+                        self.ext_void(cx, Rt::Point, a);
                         return;
                     }
-                    RuntimeOp::ArrayOwn => "em_nrt_array_own",
+                    RuntimeOp::ArrayOwn => Rt::ArrayOwn,
                     RuntimeOp::ArrayNew => {
-                        let cnt = self.ext_word(cx, "em_nrt_range_size", a[..2].to_vec());
+                        let cnt = self.ext_word(cx, Rt::RangeSize, a[..2].to_vec());
                         let desc = self.array_desc_for(cx, dst.map(|d| f.vars[d].ty));
-                        let r = self.ext_word(cx, "em_array_new", vec![Value::Local(cnt), desc]);
+                        let r = self.ext_word(cx, Rt::ArrayNew, vec![Value::Local(cnt), desc]);
                         if let Some(d) = dst {
                             cx.fb.op(vec![cx.v(d)], Op::Copy(Value::Local(r)));
                         }
@@ -480,7 +460,7 @@ impl<'m> Lowerer<'m> {
                         // An `Any` box: slot 0 holds the word of the value (an `em_word`).
                         if to == Repr::Ref {
                             let w = self.word(cx, &Operand::Var(*v));
-                            let r = self.ext_word(cx, "em_box", vec![Value::Local(w)]);
+                            let r = self.ext_word(cx, Rt::Box, vec![Value::Local(w)]);
                             cx.fb.op(vec![cx.v(d)], Op::Copy(Value::Local(r)));
                         } else {
                             let p = Value::Local(cx.v(*v));
@@ -536,16 +516,13 @@ impl<'m> Lowerer<'m> {
                 PrimOp::Eq => {
                     return Some(self.ext_word(
                         cx,
-                        "em_str_eq",
+                        Rt::StrEq,
                         vec![Value::Local(a[0]), Value::Local(a[1])],
                     ));
                 }
                 PrimOp::Ne => {
-                    let eq = self.ext_word(
-                        cx,
-                        "em_str_eq",
-                        vec![Value::Local(a[0]), Value::Local(a[1])],
-                    );
+                    let eq =
+                        self.ext_word(cx, Rt::StrEq, vec![Value::Local(a[0]), Value::Local(a[1])]);
                     let zero = cx.fb.i32(0);
                     return Some(cx.fb.cmp(
                         CmpOp::Eq,
@@ -555,11 +532,8 @@ impl<'m> Lowerer<'m> {
                     ));
                 }
                 _ => {
-                    let cmp = self.ext_word(
-                        cx,
-                        "em_str_cmp",
-                        vec![Value::Local(a[0]), Value::Local(a[1])],
-                    );
+                    let cmp =
+                        self.ext_word(cx, Rt::StrCmp, vec![Value::Local(a[0]), Value::Local(a[1])]);
                     let zero = cx.fb.i32(0);
                     return Some(cx.fb.cmp(
                         cmp_op(op, true),
@@ -582,7 +556,7 @@ impl<'m> Lowerer<'m> {
                     Some(cx.fb.f64_bin(fop, Value::Local(a[0]), Value::Local(a[1])))
                 }
                 PrimOp::Rem => {
-                    Some(self.ext_word(cx, "em_fmod", vec![Value::Local(a[0]), Value::Local(a[1])]))
+                    Some(self.ext_word(cx, Rt::Fmod, vec![Value::Local(a[0]), Value::Local(a[1])]))
                 }
                 PrimOp::Neg => Some(cx.fb.un(UnOp::Neg, Scalar::F64, Value::Local(a[0]))),
                 PrimOp::Not => Some(cx.fb.un(UnOp::LogNot, Scalar::F64, Value::Local(a[0]))),
@@ -596,10 +570,10 @@ impl<'m> Lowerer<'m> {
         }
         if matches!(ty, PrimTy::I32 | PrimTy::I64) && matches!(op, PrimOp::Div | PrimOp::Rem) {
             let name = match (ty, op) {
-                (PrimTy::I32, PrimOp::Div) => "em_nrt_idiv",
-                (PrimTy::I32, PrimOp::Rem) => "em_nrt_irem",
-                (PrimTy::I64, PrimOp::Div) => "em_nrt_ldiv",
-                _ => "em_nrt_lrem",
+                (PrimTy::I32, PrimOp::Div) => Rt::Idiv,
+                (PrimTy::I32, PrimOp::Rem) => Rt::Irem,
+                (PrimTy::I64, PrimOp::Div) => Rt::Ldiv,
+                _ => Rt::Lrem,
             };
             return Some(self.ext_word(cx, name, vec![Value::Local(a[0]), Value::Local(a[1])]));
         }
@@ -678,18 +652,14 @@ impl<'m> Lowerer<'m> {
         let obj = match cx.cell.take() {
             Some(cell) => self.ext_word(
                 cx,
-                "em_nrt_alloc_in",
+                Rt::AllocIn,
                 vec![
                     Value::Local(cx.v(cell)),
                     Value::Local(desc_p),
                     Value::Local(n),
                 ],
             ),
-            None => self.ext_word(
-                cx,
-                "em_nrt_alloc",
-                vec![Value::Local(desc_p), Value::Local(n)],
-            ),
+            None => self.ext_word(cx, Rt::Alloc, vec![Value::Local(desc_p), Value::Local(n)]),
         };
         cx.fb.op(vec![cx.v(d)], Op::Copy(Value::Local(obj)));
         let mut slot = 0;
@@ -780,7 +750,7 @@ impl<'m> Lowerer<'m> {
                     self.nir_ty(fty.ret),
                 );
                 let a: Vec<Value> = args.iter().map(|o| self.operand(cx, o)).collect();
-                let fnptr = self.ext_word(cx, "em_nrt_closure_fn", vec![Value::Local(cx.v(*c))]);
+                let fnptr = self.ext_word(cx, Rt::ClosureFn, vec![Value::Local(cx.v(*c))]);
                 let rets = sig.ret_count();
                 let d: Vec<LocalId> = (0..rets).map(|_| cx.fb.local(sig.ret)).collect();
                 let mut call_args = vec![Value::Local(cx.v(*c))];
@@ -813,7 +783,7 @@ impl<'m> Lowerer<'m> {
                     Value::Local(cx.v(*handler)),
                     layout::slot_offset(*op as i64 + 1),
                 );
-                let fnptr = self.ext_word(cx, "em_nrt_closure_fn", vec![Value::Local(closure)]);
+                let fnptr = self.ext_word(cx, Rt::ClosureFn, vec![Value::Local(closure)]);
                 let rets = sig.ret_count();
                 let d: Vec<LocalId> = (0..rets).map(|_| cx.fb.local(sig.ret)).collect();
                 let mut call_args = vec![Value::Local(closure)];
@@ -851,32 +821,32 @@ impl<'m> Lowerer<'m> {
         let a: Vec<Value> = args.iter().map(|o| self.operand(cx, o)).collect();
         let arg_ty = |i: usize| args.get(i).map(|o| Self::operand_ty(f, o));
         let name = match op {
-            FiberOp::CauseKind { .. } => "em_cause_kind",
-            FiberOp::CauseToString => "em_cause_to_string",
-            FiberOp::CauseRaise { .. } => "em_cause_raise",
+            FiberOp::CauseKind { .. } => Rt::CauseKind,
+            FiberOp::CauseToString => Rt::CauseToString,
+            FiberOp::CauseRaise { .. } => Rt::CauseRaise,
             FiberOp::Kernel(k) => match k {
                 KernelOp::Capture { .. } => {
                     let repr = arg_ty(0).map_or(Repr::Void, |t| self.inner_repr(t));
                     let code = cx.fb.i32(super::repr_code(repr));
-                    let r = self.ext_word(cx, "em_kernel_capture", vec![a[0], Value::Local(code)]);
+                    let r = self.ext_word(cx, Rt::KernelCapture, vec![a[0], Value::Local(code)]);
                     if let Some(d) = dst {
                         cx.fb.op(vec![cx.v(d)], Op::Copy(Value::Local(r)));
                     }
                     return;
                 }
-                KernelOp::Code => "em_kernel_code",
-                KernelOp::RunCode => "em_kernel_run_code",
-                KernelOp::Stop => "em_kernel_stop",
-                KernelOp::Launch => "em_kernel_launch",
-                KernelOp::Enter => "em_kernel_enter",
-                KernelOp::Interruption { .. } => "em_kernel_interruption",
-                KernelOp::IsInterruption => "em_kernel_is_interruption",
+                KernelOp::Code => Rt::KernelCode,
+                KernelOp::RunCode => Rt::KernelRunCode,
+                KernelOp::Stop => Rt::KernelStop,
+                KernelOp::Launch => Rt::KernelLaunch,
+                KernelOp::Enter => Rt::KernelEnter,
+                KernelOp::Interruption { .. } => Rt::KernelInterruption,
+                KernelOp::IsInterruption => Rt::KernelIsInterruption,
                 KernelOp::Recast { .. } => unreachable!("not in the Flow IR"),
-                KernelOp::AddNote => "em_kernel_add_note",
-                KernelOp::Marks => "em_kernel_marks",
-                KernelOp::WhenDone => "em_kernel_when_done",
-                KernelOp::Cancel => "em_kernel_cancel",
-                KernelOp::Later => "em_kernel_later",
+                KernelOp::AddNote => Rt::KernelAddNote,
+                KernelOp::Marks => Rt::KernelMarks,
+                KernelOp::WhenDone => Rt::KernelWhenDone,
+                KernelOp::Cancel => Rt::KernelCancel,
+                KernelOp::Later => Rt::KernelLater,
             },
         };
         let n = match op {
@@ -887,14 +857,7 @@ impl<'m> Lowerer<'m> {
                 _ => 1,
             },
         };
-        let r = if name == "em_cause_raise"
-            || name == "em_kernel_run_code"
-            || name == "em_kernel_enter"
-            || name == "em_kernel_cancel"
-            || name == "em_kernel_when_done"
-            || name == "em_kernel_add_note"
-            || name == "em_kernel_stop"
-        {
+        let r = if name.sig().ret == Ty::Void {
             self.ext_void(cx, name, a[..n].to_vec());
             None
         } else {

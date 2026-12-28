@@ -44,8 +44,12 @@ with `TargetMachine` (`initialize_native`, `RelocMode::PIC`, `CodeModel::Default
 
 ## Lowering decisions
 
-- The private low-level IR is SSA: each local is defined once and dominates all its uses; `Op::Phi`
-  becomes an LLVM `phi` at the start of its block, so no `alloca`s are needed.
+- The private low-level IR is SSA with typed newtype IDs (`LocalId`, `BlockId`, `FuncId`,
+  `DataId`, `ExternId`, `AggId`) and a typed `RuntimeFn` / `RuntimeGlobal` ABI catalogue: each
+  local is defined once and dominates all its uses; `Op::Phi` becomes an LLVM `phi` at the start
+  of its block, so locals need no `alloca`s or `mem2reg`. The only stack allocations are `Op::StackSlot`
+  slots (used by `RuntimeOp::Concat` for its parts array), emitted in the entry block after the
+  phis.
 - `Ty` mapping: `I32` → `i32`, `I64` → `i64`, `F64` → `double`, `Ptr` → opaque `ptr`, `Void` → no
   value, `Pair` → `{ i64, i64 }` (the `em_bytes` C struct returned in `rax:rdx` on x86-64 SysV),
   and `Agg` → one scalar SSA value per leaf (flattened call parameters and struct return values).
@@ -57,7 +61,10 @@ with `TargetMachine` (`initialize_native`, `RelocMode::PIC`, `CodeModel::Default
   tags, cons cells, signed division, floating-point floor, const enter) are defined inside the
   emitted LLVM module as private `alwaysinline` functions with `nounwind`, `noalias` (only for
   fresh allocations) and branch weights. Unused shims are not linked. Slow paths remain extern
-  calls into `emela_runtime.c`; no `em_nrt_*` external calls remain in the object. `em_raise*` is
+  calls into `emela_runtime.c`; no `em_nrt_*` external calls remain in the object. The allocator
+  and cell-free shims read the `emela_rt_alloc_guarded` / `emela_rt_cell_guarded` constants
+  exported by the runtime, so a runtime built with `-DEMELA_ALLOC_STATS` or AddressSanitizer takes
+  the same slow path as `emela_runtime.h`. `em_raise*` is
   `cold` but **not** `noreturn` (it records a pending defect and returns); only `em_unreachable` is
   `noreturn`. Layout offsets in `rt_shims.ll` are checked against `emela_runtime_c::abi` by a unit
   test.
@@ -74,5 +81,7 @@ and `OptLevel::Default` (376 runs) with `EMELA_LEAK_CHECK=1`, and verifies the g
 object (constant globals, alignment, `inbounds`, attributes and zero `em_nrt_*` relocations).
 Additional tests cover `@export(c, ...)` across all boundary types and NULL failures,
 `@external(c, ...)` NUL-byte strings, Bool/Bytes/Handle external round trips, `ArraySet`'s
-`emela_rt_array_owned_at` fast path, `Entry::Tests` output, `compile_with_options`, and the
-`rt_shims.ll` layout constants against `emela_runtime_c::abi`.
+`emela_rt_array_owned_at` fast path, `RuntimeOp::Concat`'s entry-block stack slot, a
+`-DEMELA_ALLOC_STATS` measurement runtime (fast-path and concat allocation counts), `Entry::Tests`
+output, `compile_with_options`, and the `rt_shims.ll` layout constants and allocator guards
+against `emela_runtime_c::abi` / the runtime header.

@@ -21,8 +21,41 @@ pub enum Ty {
     Agg(AggId),
 }
 
-/// An index into [`Module::aggs`].
-pub type AggId = u32;
+/// An index into the NIR arenas: aggregates, locals, blocks, functions, data and externs.
+///
+/// Each kind is a distinct newtype so an identifier of one kind cannot be passed where another
+/// is expected. Conversions to a slice index go through [`Id::index`].
+macro_rules! id_type {
+    ($(#[$meta:meta])* $name:ident) => {
+        $(#[$meta])*
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+        pub struct $name(u32);
+
+        impl $name {
+            #[inline]
+            pub const fn new(index: u32) -> Self {
+                Self(index)
+            }
+
+            /// The zero-based index into the arena vector.
+            #[inline]
+            pub const fn index(self) -> usize {
+                self.0 as usize
+            }
+        }
+
+        impl std::fmt::Display for $name {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                self.0.fmt(f)
+            }
+        }
+    };
+}
+
+id_type! {
+    /// An index into [`Module::aggs`].
+    AggId
+}
 
 /// The by-value layout of a record or tuple: its scalar leaves, in field order.
 ///
@@ -58,10 +91,6 @@ impl Agg {
 }
 
 impl Ty {
-    pub fn is_value(self) -> bool {
-        !matches!(self, Ty::Void | Ty::Pair)
-    }
-
     pub fn name(self) -> &'static str {
         match self {
             Ty::I32 => "i32",
@@ -100,16 +129,8 @@ impl Scalar {
         Ty::from(self)
     }
 
-    pub fn name(self) -> &'static str {
-        self.ty().name()
-    }
-
     pub fn is_int(self) -> bool {
         matches!(self, Scalar::I32 | Scalar::I64 | Scalar::Ptr)
-    }
-
-    pub fn is_float(self) -> bool {
-        matches!(self, Scalar::F64)
     }
 }
 
@@ -173,22 +194,32 @@ pub enum Value {
     Null,
     /// The address of a [`DataObject`] of this module.
     Data(DataId),
-    /// The address of a [`Function`] of this module.
-    Func(FuncId),
-    /// The address of an [`Extern`] of this module.
-    Extern(ExternId),
 }
 
-/// An index into [`Function::locals`].
-pub type LocalId = u32;
-/// An index into [`Function::blocks`].
-pub type BlockId = u32;
-/// An index into [`Module::functions`].
-pub type FuncId = u32;
-/// An index into [`Module::data`].
-pub type DataId = u32;
-/// An index into [`Module::externs`].
-pub type ExternId = u32;
+id_type! {
+    /// An index into [`Function::locals`].
+    LocalId
+}
+
+id_type! {
+    /// An index into [`Function::blocks`].
+    BlockId
+}
+
+id_type! {
+    /// An index into [`Module::functions`].
+    FuncId
+}
+
+id_type! {
+    /// An index into [`Module::data`].
+    DataId
+}
+
+id_type! {
+    /// An index into [`Module::externs`].
+    ExternId
+}
 
 /// Integer and pointer binary operations. Integer operations wrap; division and remainder are
 /// defined by the runtime wrappers (Emela's defect on zero is checked before the operation in
@@ -198,10 +229,6 @@ pub enum IntBinOp {
     Add,
     Sub,
     Mul,
-    /// Signed division (truncating toward zero).
-    SDiv,
-    /// Signed remainder.
-    SRem,
     /// Unsigned division (the operands' bits are interpreted as unsigned).
     UDiv,
     /// Unsigned remainder.
@@ -224,7 +251,6 @@ pub enum F64BinOp {
     Sub,
     Mul,
     Div,
-    Rem,
 }
 
 /// Unary operations.
@@ -259,14 +285,6 @@ pub enum CmpOp {
     Ugt,
     /// Unsigned greater than or equal.
     Uge,
-    /// Ordered less than (floats).
-    Flt,
-    /// Ordered less than or equal (floats).
-    Fle,
-    /// Ordered greater than (floats).
-    Fgt,
-    /// Ordered greater than or equal (floats).
-    Fge,
 }
 
 /// Where a [`Inst::Call`] goes.
@@ -300,14 +318,6 @@ pub enum Op {
     /// Copy (including scalar-to-pointer bit casts of the same width only where the verifier
     /// allows; use [`Op::Convert`] for explicit conversions).
     Copy(Value),
-    /// Selects `then_` when `cond` (an `I32`) is nonzero, `else_` otherwise. Both arms have the
-    /// same type. Does not evaluate the unselected arm's side effects (there are none: arms are
-    /// SSA values).
-    Select {
-        cond: Value,
-        then_: Value,
-        else_: Value,
-    },
     /// Zero-extend or truncate an integer to the destination's width.
     Convert {
         value: Value,
@@ -317,6 +327,12 @@ pub enum Op {
     Bitcast {
         value: Value,
         to: Scalar,
+    },
+    /// Reserves `bytes` of stack storage aligned to `align` and yields its address as a
+    /// pointer. The LLVM lowering emits the `alloca` in the function's entry block.
+    StackSlot {
+        bytes: u32,
+        align: u32,
     },
     /// A zero-initialised by-value aggregate: one zero scalar per leaf of `id`.
     /// SSA construction uses it for an aggregate local that can be read before its first store.
@@ -425,18 +441,18 @@ pub struct Function {
 impl Function {
     /// The type of local `l`.
     pub fn local_ty(&self, l: LocalId) -> Option<Ty> {
-        self.locals.get(l as usize).copied()
+        self.locals.get(l.index()).copied()
     }
 
     /// Allocates a new local of type `ty`.
     pub fn add_local(&mut self, ty: Ty) -> LocalId {
-        let l = self.locals.len() as LocalId;
+        let l = LocalId::new(self.locals.len() as u32);
         self.locals.push(ty);
         l
     }
 
     pub fn param(&self, i: usize) -> LocalId {
-        i as LocalId
+        LocalId::new(i as u32)
     }
 }
 
@@ -456,7 +472,6 @@ pub struct Reloc {
 pub enum Symbol {
     Data(DataId),
     Func(FuncId),
-    Extern(ExternId),
 }
 
 /// A statically initialised object in the ELF object file.
@@ -479,6 +494,9 @@ pub struct DataObject {
 pub struct Extern {
     pub name: String,
     pub sig: Sig,
+    /// The private LLVM module function that implements this symbol, when it is a hot-path
+    /// runtime entry point (`em_nrt_*`) rather than a C function call.
+    pub shim: Option<&'static str>,
 }
 
 /// A complete NIR module: one ELF object file.
@@ -494,45 +512,52 @@ pub struct Module {
 impl Module {
     /// Adds a function and returns its index.
     pub fn add_function(&mut self, f: Function) -> FuncId {
-        let i = self.functions.len() as FuncId;
+        let i = FuncId::new(self.functions.len() as u32);
         self.functions.push(f);
         i
     }
 
     /// Adds a by-value aggregate layout and returns its index.
     pub fn add_agg(&mut self, agg: Agg) -> AggId {
-        let i = self.aggs.len() as AggId;
+        let i = AggId::new(self.aggs.len() as u32);
         self.aggs.push(agg);
         i
     }
 
-    /// The leaves of `ty`, for an aggregate type.
-    pub fn agg_leaves(&self, ty: Ty) -> &[Scalar] {
-        match ty {
-            Ty::Agg(id) => &self.aggs[id as usize].leaves,
-            _ => &[],
-        }
-    }
-
     /// Adds a data object and returns its index.
     pub fn add_data(&mut self, d: DataObject) -> DataId {
-        let i = self.data.len() as DataId;
+        let i = DataId::new(self.data.len() as u32);
         self.data.push(d);
         i
     }
 
     /// Declares an external function (deduplicated by name) and returns its index.
-    pub fn declare_extern(&mut self, name: &str, sig: Sig) -> ExternId {
+    ///
+    /// `shim` names the private LLVM runtime shim that replaces the C symbol (`em_nrt_*` entry
+    /// points) in the emitted module; host C functions and ordinary runtime calls pass `None`.
+    pub fn declare_runtime(
+        &mut self,
+        name: &str,
+        sig: Sig,
+        shim: Option<&'static str>,
+    ) -> ExternId {
         if let Some(i) = self.externs.iter().position(|e| e.name == name) {
             assert_eq!(self.externs[i].sig, sig, "conflicting extern `{name}`");
-            return i as ExternId;
+            assert_eq!(self.externs[i].shim, shim, "conflicting shim for `{name}`");
+            return ExternId::new(i as u32);
         }
-        let i = self.externs.len() as ExternId;
+        let i = ExternId::new(self.externs.len() as u32);
         self.externs.push(Extern {
             name: name.to_owned(),
             sig,
+            shim,
         });
         i
+    }
+
+    /// Declares a host C function (no runtime shim) and returns its index.
+    pub fn declare_extern(&mut self, name: &str, sig: Sig) -> ExternId {
+        self.declare_runtime(name, sig, None)
     }
 }
 
@@ -551,13 +576,13 @@ impl FunctionBuilder {
             linkage,
             sig: sig.clone(),
             locals: Vec::new(),
-            entry: 0,
+            entry: BlockId::new(0),
             blocks: Vec::new(),
         };
         for &ty in &sig.params {
             func.add_local(ty);
         }
-        let current = func.blocks.len() as BlockId;
+        let current = BlockId::new(func.blocks.len() as u32);
         func.blocks.push(Block {
             insts: Vec::new(),
             term: Term::Unreachable,
@@ -580,18 +605,11 @@ impl FunctionBuilder {
     /// Allocates a new basic block without changing the current block. The first block of a
     /// function (created in [`FunctionBuilder::new`]) is its entry.
     pub fn block(&mut self) -> BlockId {
-        let b = self.func.blocks.len() as BlockId;
+        let b = BlockId::new(self.func.blocks.len() as u32);
         self.func.blocks.push(Block {
             insts: Vec::new(),
             term: Term::Unreachable,
         });
-        b
-    }
-
-    /// Allocates a new basic block and makes it current.
-    pub fn start_block(&mut self) -> BlockId {
-        let b = self.block();
-        self.current = b;
         b
     }
 
@@ -612,7 +630,7 @@ impl FunctionBuilder {
 
     /// Appends an operation with zero, one or two results.
     pub fn op(&mut self, dst: Vec<LocalId>, op: Op) {
-        self.func.blocks[self.current as usize]
+        self.func.blocks[self.current.index()]
             .insts
             .push(Inst::Assign { dst, op });
     }
@@ -652,26 +670,15 @@ impl FunctionBuilder {
         self.ins(Ty::Ptr, Op::AddrOfFunc(f))
     }
 
-    /// Inserts a phi at the start of the current block, after any existing phis.
-    pub fn phi(&mut self, ty: Ty, incoming: Vec<(BlockId, Value)>) -> LocalId {
-        let dst = self.local(ty);
-        let insts = &mut self.func.blocks[self.current as usize].insts;
-        let pos = insts
-            .iter()
-            .take_while(|i| matches!(**i, Inst::Assign { op: Op::Phi(_), .. }))
-            .count();
-        insts.insert(
-            pos,
-            Inst::Assign {
-                dst: vec![dst],
-                op: Op::Phi(incoming),
-            },
-        );
-        dst
-    }
-
     pub fn copy(&mut self, ty: Ty, value: impl Into<Value>) -> LocalId {
         self.ins(ty, Op::Copy(value.into()))
+    }
+
+    /// Reserves a stack slot of `bytes` bytes aligned to `align` (a power of two) and returns
+    /// a local holding its address.
+    pub fn stack_slot(&mut self, bytes: u32, align: u32) -> LocalId {
+        assert!(align.is_power_of_two() && align >= 1);
+        self.ins(Ty::Ptr, Op::StackSlot { bytes, align })
     }
 
     pub fn agg(&mut self, id: AggId, leaves: Vec<Value>) -> LocalId {
@@ -686,23 +693,6 @@ impl FunctionBuilder {
                 index,
             },
         )
-    }
-
-    pub fn select(
-        &mut self,
-        cond: impl Into<Value>,
-        then_: impl Into<Value>,
-        else_: impl Into<Value>,
-    ) -> LocalId {
-        let cond = cond.into();
-        let then_ = then_.into();
-        let else_ = else_.into();
-        let ty = match then_ {
-            Value::Local(l) => self.func.local_ty(l).expect("select arm has a type"),
-            Value::Const(c) => c.ty(),
-            _ => Ty::Ptr,
-        };
-        self.ins(ty, Op::Select { cond, then_, else_ })
     }
 
     pub fn convert(&mut self, to: Scalar, value: impl Into<Value>) -> LocalId {
@@ -833,7 +823,7 @@ impl FunctionBuilder {
     }
 
     pub fn term(&mut self, term: Term) {
-        self.func.blocks[self.current as usize].term = term;
+        self.func.blocks[self.current.index()].term = term;
         self.terminated = true;
     }
 

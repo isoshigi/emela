@@ -6,8 +6,7 @@
 //! stderr are compared with the corpus `.expected` at both `OptLevel::None` and
 //! `OptLevel::Default`, with `EMELA_LEAK_CHECK=1`.
 
-#![allow(dead_code)]
-
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Mutex, OnceLock};
@@ -28,6 +27,12 @@ void emela_test_print(const char *s) { puts(s); }
 char *emela_test_nul_host_string(const char *s) { (void)s; abort(); }
 em_bytes emela_test_nul_host_bytes(const char *s) { (void)s; abort(); }
 void *emela_test_nul_host_handle(const char *s) { (void)s; abort(); }
+char *emela_test_identity_string(const char *s) {
+  size_t n = strlen(s);
+  char *r = malloc(n + 1);
+  memcpy(r, s, n + 1);
+  return r;
+}
 bool emela_test_host_not(bool b) { return !b; }
 int32_t emela_test_host_bytes_len(const uint8_t *data, size_t len) {
   return (int32_t)(data == NULL ? -1 : len);
@@ -72,51 +77,74 @@ fn test_dir() -> PathBuf {
 }
 
 /// Compiles the fixed C runtime and the test helper once into shared objects.
+fn write_runtime_sources(dir: &Path) {
+    std::fs::write(
+        dir.join(emela_runtime_c::RUNTIME_H_FILE),
+        emela_runtime_c::RUNTIME_H,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join(emela_runtime_c::EMELA_H_FILE),
+        emela_runtime_c::EMELA_H,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join(emela_runtime_c::RUNTIME_C_FILE),
+        emela_runtime_c::RUNTIME_C,
+    )
+    .unwrap();
+    std::fs::write(dir.join("helper.c"), HELPER).unwrap();
+}
+
+fn compile_c(dir: &Path, src: &str, obj: &str, extra: &[&str]) {
+    let mut cmd = Command::new("cc");
+    cmd.args([
+        "-std=c11",
+        "-fno-strict-aliasing",
+        "-pthread",
+        "-O1",
+        "-I.",
+        "-c",
+    ]);
+    cmd.args(extra);
+    let out = cmd
+        .arg(src)
+        .arg("-o")
+        .arg(obj)
+        .current_dir(dir)
+        .output()
+        .expect("start cc");
+    assert!(
+        out.status.success(),
+        "cc failed on {src}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
 fn shared_objects() -> &'static (PathBuf, PathBuf) {
     static SHARED: OnceLock<(PathBuf, PathBuf)> = OnceLock::new();
     SHARED.get_or_init(|| {
         let dir = test_dir();
-        std::fs::write(
-            dir.join(emela_runtime_c::RUNTIME_H_FILE),
-            emela_runtime_c::RUNTIME_H,
-        )
-        .unwrap();
-        std::fs::write(
-            dir.join(emela_runtime_c::EMELA_H_FILE),
-            emela_runtime_c::EMELA_H,
-        )
-        .unwrap();
-        std::fs::write(
-            dir.join(emela_runtime_c::RUNTIME_C_FILE),
-            emela_runtime_c::RUNTIME_C,
-        )
-        .unwrap();
-        std::fs::write(dir.join("helper.c"), HELPER).unwrap();
-        let build = |src: &str, obj: &str| {
-            let out = Command::new("cc")
-                .args([
-                    "-std=c11",
-                    "-fno-strict-aliasing",
-                    "-pthread",
-                    "-O1",
-                    "-I.",
-                    "-c",
-                ])
-                .arg(src)
-                .arg("-o")
-                .arg(obj)
-                .current_dir(&dir)
-                .output()
-                .expect("start cc");
-            assert!(
-                out.status.success(),
-                "cc failed on {src}: {}",
-                String::from_utf8_lossy(&out.stderr)
-            );
-        };
-        build(emela_runtime_c::RUNTIME_C_FILE, "runtime.o");
-        build("helper.c", "helper.o");
+        write_runtime_sources(&dir);
+        compile_c(&dir, emela_runtime_c::RUNTIME_C_FILE, "runtime.o", &[]);
+        compile_c(&dir, "helper.c", "helper.o", &[]);
         (dir.join("runtime.o"), dir.join("helper.o"))
+    })
+}
+
+/// The fixed runtime compiled as a measurement build (`-DEMELA_ALLOC_STATS`).
+fn shared_stats_object() -> &'static PathBuf {
+    static STATS: OnceLock<PathBuf> = OnceLock::new();
+    STATS.get_or_init(|| {
+        shared_objects();
+        let dir = test_dir();
+        compile_c(
+            &dir,
+            emela_runtime_c::RUNTIME_C_FILE,
+            "runtime_stats.o",
+            &["-DEMELA_ALLOC_STATS"],
+        );
+        dir.join("runtime_stats.o")
     })
 }
 
@@ -170,9 +198,19 @@ fn link_and_run(name: &str, out: &LlvmOutput) -> RunResult {
 
 /// [`link_and_run`] with extra C sources linked into the program (for export drivers).
 fn link_and_run_sources(name: &str, out: &LlvmOutput, extra: &[(&str, &str)]) -> RunResult {
+    link_and_run_with_runtime(name, out, extra, &shared_objects().0)
+}
+
+/// [`link_and_run_sources`] with the given runtime object file.
+fn link_and_run_with_runtime(
+    name: &str,
+    out: &LlvmOutput,
+    extra: &[(&str, &str)],
+    runtime_obj: &Path,
+) -> RunResult {
     static LINK: Mutex<()> = Mutex::new(());
     let _guard = LINK.lock().unwrap();
-    let (runtime_obj, helper_obj) = shared_objects();
+    let (_, helper_obj) = shared_objects();
     let dir = test_dir().join(format!("{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -201,7 +239,7 @@ fn link_and_run_sources(name: &str, out: &LlvmOutput, extra: &[(&str, &str)]) ->
     for source in &sources {
         cmd.arg(source);
     }
-    cmd.arg(&runtime_obj).arg(&helper_obj).arg("-lm");
+    cmd.arg(runtime_obj).arg(&helper_obj).arg("-lm");
     let built = cmd.output().expect("start cc");
     assert!(
         built.status.success(),
@@ -214,10 +252,31 @@ fn link_and_run_sources(name: &str, out: &LlvmOutput, extra: &[(&str, &str)]) ->
         .stderr(Stdio::piped())
         .spawn()
         .expect("spawn program");
+    // Drain both pipes while the child runs: its output can exceed the pipe buffer (8192 bytes
+    // in this environment), which would otherwise block the child before it exits.
+    let pipe = |pipe: Option<Box<dyn Read + Send>>| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            pipe.unwrap().read_to_end(&mut buf).unwrap();
+            buf
+        })
+    };
+    let stdout = pipe(
+        child
+            .stdout
+            .take()
+            .map(|p| Box::new(p) as Box<dyn Read + Send>),
+    );
+    let stderr = pipe(
+        child
+            .stderr
+            .take()
+            .map(|p| Box::new(p) as Box<dyn Read + Send>),
+    );
     let start = Instant::now();
-    let output = loop {
+    let status = loop {
         match child.try_wait() {
-            Ok(Some(_)) => break child.wait_with_output().unwrap(),
+            Ok(Some(status)) => break status,
             Ok(None) if start.elapsed() < Duration::from_secs(30) => {
                 std::thread::sleep(Duration::from_millis(5));
             }
@@ -228,11 +287,13 @@ fn link_and_run_sources(name: &str, out: &LlvmOutput, extra: &[(&str, &str)]) ->
             }
         }
     };
+    let stdout = stdout.join().unwrap();
+    let stderr = stderr.join().unwrap();
     let _ = std::fs::remove_dir_all(&dir);
     RunResult {
-        code: output.status.code().unwrap_or(-1),
-        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        code: status.code().unwrap_or(-1),
+        stdout: String::from_utf8_lossy(&stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&stderr).into_owned(),
     }
 }
 
@@ -779,4 +840,168 @@ fn compile_with_options_honors_the_opt_level() {
         .expect("compile_with_options");
         assert!(out.object.starts_with(b"\x7fELF"));
     }
+}
+
+const CONCAT_STACK_SAMPLE: &str = r##"
+@external(c, "emela_test_print")
+pure fn print(s: String) -> ()
+
+@external(c, "emela_test_identity_string")
+pure fn identity(s: String) -> String
+
+fn join(a: String, b: String, c: String) -> String {
+  "#{a}/#{b}/#{c}"
+}
+
+fn main() {
+  a = identity("x")
+  print(join(a, a, a))
+}
+"##;
+
+#[test]
+#[ignore = "invoked as a subprocess by concatenation_uses_a_stack_slot"]
+fn concat_ir_child() {
+    let core = to_core(CONCAT_STACK_SAMPLE);
+    let prepared = prepare(&core);
+    emit(
+        &prepared.lir,
+        &prepared.entry,
+        &prepared.scheduler,
+        &EmitOptions {
+            opt: OptLevel::Default,
+        },
+    )
+    .expect("emit");
+    assert!(std::env::var_os("EMELA_LLVM_DUMP_PRE").is_some());
+}
+
+/// `RuntimeOp::Concat` reserves a stack slot in the function's entry block and passes it to
+/// `em_string_concat`; it does not allocate and drop a temporary heap array.
+#[test]
+fn concatenation_uses_a_stack_slot() {
+    let dump = Command::new(std::env::current_exe().unwrap())
+        .arg("--exact")
+        .arg("concat_ir_child")
+        .arg("--ignored")
+        .arg("--nocapture")
+        .env("EMELA_LLVM_DUMP_PRE", "1")
+        .output()
+        .unwrap();
+    assert!(
+        dump.status.success(),
+        "{}",
+        String::from_utf8_lossy(&dump.stderr)
+    );
+    let ir = String::from_utf8_lossy(&dump.stderr);
+    let call = ir
+        .find("call ptr @em_string_concat")
+        .expect("a concat call");
+    let start = ir[..call].rfind("define ").expect("the concat function");
+    let rest = &ir[start..];
+    let end = rest.find("\n}\n").expect("end of the concat function") + 3;
+    let body = &rest[..end];
+    assert!(
+        body.contains("alloca ["),
+        "no stack slot in the concat function:\n{body}"
+    );
+    assert!(
+        !body.contains("@emela_rt_alloc") && !body.contains("@emela_rt_drop_block"),
+        "concat still allocates a temporary heap array:\n{body}"
+    );
+    let lines: Vec<&str> = body.lines().collect();
+    let alloca_line = lines
+        .iter()
+        .position(|line| line.contains("alloca ["))
+        .expect("the concat alloca line");
+    let first_branch = lines
+        .iter()
+        .position(|line| line.trim_start().starts_with("br "))
+        .expect("a branch in the concat function");
+    assert!(
+        alloca_line < first_branch,
+        "the concat alloca is not placed at the start of the entry block:\n{body}"
+    );
+}
+
+const ALLOC_STATS_SAMPLE: &str = r##"
+@external(c, "emela_test_print")
+pure fn print(s: String) -> ()
+
+@external(c, "emela_test_identity_string")
+pure fn identity(s: String) -> String
+
+@external(c, "emela_test_half32")
+pure fn half32(n: UInt) -> UInt
+
+fn go(i: Int, acc: Int, a: String, b: String, c: String) -> Int {
+  if i == 0 {
+    acc
+  } else {
+    s = "#{a}#{b}#{c}"
+    go(i - 1, acc + String.byte_size(s), a, b, c)
+  }
+}
+
+fn main() {
+  n = Int64.to_int(UInt.to_int64(half32(20)))
+  a = identity("é")
+  b = identity("a")
+  c = identity("b")
+  print(Int.to_string(go(n, 0, a, b, c)))
+  xs = List.map([n, n + 1, n + 2], |x| x + 1)
+  print(Int.to_string(List.fold(xs, 0, |acc, x| acc + x)))
+}
+"##;
+
+/// A `-DEMELA_ALLOC_STATS` runtime reports every allocation made by the emitted code, including
+/// the allocations of the `emela_rt_alloc` fast path, and a concat allocates only its result
+/// String (no `concat` temporary object).
+#[test]
+fn measurement_build_reports_fast_path_and_concat_allocations() {
+    let core = to_core(ALLOC_STATS_SAMPLE);
+    let out = compile_with(&core, &Entry::Main, true).unwrap();
+    let got = link_and_run_with_runtime("llvm-alloc-stats", &out, &[], shared_stats_object());
+    assert_eq!(
+        got.code, 0,
+        "stdout: {}\nstderr: {}",
+        got.stdout, got.stderr
+    );
+    assert_eq!(got.stdout, "40\n36\n");
+    let mut lines: Vec<&str> = got.stderr.lines().collect();
+    let total: u64 = lines
+        .pop()
+        .unwrap_or_else(|| panic!("a total line in {:?}", got.stderr))
+        .strip_prefix("emela-alloc-total ")
+        .expect("the total last")
+        .parse()
+        .expect("a total");
+    let mut counts = Vec::new();
+    for line in &lines {
+        let rest = line
+            .strip_prefix("emela-alloc ")
+            .unwrap_or_else(|| panic!("unexpected stderr line {line:?}"));
+        let (name, count) = rest.rsplit_once(' ').expect("a name and a count");
+        counts.push((name.to_owned(), count.parse::<u64>().expect("a count")));
+    }
+    assert_eq!(total, counts.iter().map(|(_, n)| n).sum::<u64>());
+    let count = |name: &str| {
+        counts
+            .iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, count)| *count)
+    };
+    assert!(
+        count("cons").is_some(),
+        "fast-path cons allocations were not counted: {counts:?}"
+    );
+    assert!(
+        count("String").is_some_and(|n| n >= 12),
+        "expected the concat and Int.to_string allocations: {counts:?}"
+    );
+    assert_eq!(
+        count("concat"),
+        None,
+        "concat must not allocate a temp object"
+    );
 }

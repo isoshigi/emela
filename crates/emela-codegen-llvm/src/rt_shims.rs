@@ -127,6 +127,14 @@ mod tests {
                     abi::SLOT_OFFSET + abi::SLOT_SIZE
                 ),
             ),
+            (
+                "alloc guard",
+                "@emela_rt_alloc_guarded = external constant i8".to_owned(),
+            ),
+            (
+                "cell guard",
+                "@emela_rt_cell_guarded = external constant i8".to_owned(),
+            ),
         ] {
             assert!(
                 text.contains(&fragment),

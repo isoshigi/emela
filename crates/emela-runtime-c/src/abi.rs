@@ -119,4 +119,22 @@ mod tests {
         ));
         assert_eq!(repr_code(emela_lir::Repr::Ref), EM_REPR_REF);
     }
+
+    /// The LLVM allocator shims read the guard constants exported by the runtime; the header
+    /// and the runtime source must agree on their definitions.
+    #[test]
+    fn allocator_guard_constants_match_the_runtime() {
+        assert!(RUNTIME_H.contains("extern const uint8_t emela_rt_alloc_guarded;"));
+        assert!(RUNTIME_H.contains("extern const uint8_t emela_rt_cell_guarded;"));
+        assert!(RUNTIME_H.contains("#if !defined(EM_ASAN) && !defined(EMELA_ALLOC_STATS)"));
+        assert!(RUNTIME_H.contains("#if defined(EM_ASAN) || defined(EMELA_ALLOC_STATS)"));
+        assert!(
+            crate::RUNTIME_C
+                .contains("const uint8_t emela_rt_alloc_guarded = EMELA_RT_ALLOC_GUARDED;")
+        );
+        assert!(
+            crate::RUNTIME_C
+                .contains("const uint8_t emela_rt_cell_guarded = EMELA_RT_CELL_GUARDED;")
+        );
+    }
 }

@@ -20,7 +20,7 @@ use emela_lir::{
 };
 use rustc_hash::FxHashMap;
 
-use crate::nir::abi;
+use crate::nir::abi::{self, RuntimeFn, RuntimeGlobal};
 use crate::nir::layout::{self, DescKey, Statics};
 use crate::nir::values::Values;
 use crate::nir::{LowerError, LowerErrorKind};
@@ -50,27 +50,6 @@ impl Run {
                 .chain(exports.iter().map(|(id, _)| *id))
                 .collect(),
             Run::Tests(tests) => tests.iter().map(|&(_, id)| id).collect(),
-        }
-    }
-
-    /// Replaces the roots with their indices after
-    /// [`prune_functions`](emela_lir::analysis::reach::prune_functions).
-    pub fn set_roots(&mut self, roots: &[LirFnId]) {
-        let mut roots = roots.iter().copied();
-        match self {
-            Run::Main(main, exports) => {
-                if main.is_some() {
-                    *main = roots.next();
-                }
-                for (id, _) in exports {
-                    *id = roots.next().expect("an export is a root");
-                }
-            }
-            Run::Tests(tests) => {
-                for (_, id) in tests {
-                    *id = roots.next().expect("a test is a root");
-                }
-            }
         }
     }
 }
@@ -144,7 +123,7 @@ impl Cx<'_> {
     }
 
     fn unreachable(&mut self, lower: &mut Lowerer<'_>) {
-        let e = lower.ext("em_unreachable");
+        let e = lower.ext(RuntimeFn::Unreachable);
         lower.call(
             self,
             Vec::new(),
@@ -353,7 +332,7 @@ impl<'m> Lowerer<'m> {
             linkage,
             sig: sig.clone(),
             locals: sig.params.clone(),
-            entry: 0,
+            entry: BlockId::new(0),
             blocks: vec![crate::nir::Block {
                 insts: Vec::new(),
                 term: NirTerm::Unreachable,
@@ -362,11 +341,15 @@ impl<'m> Lowerer<'m> {
     }
 
     fn define(&mut self, id: FuncId, fb: FunctionBuilder) {
-        self.statics.module().functions[id as usize] = crate::nir::ssa::construct(fb.finish());
+        self.statics.module().functions[id.index()] = crate::nir::ssa::construct(fb.finish());
     }
 
-    fn ext(&mut self, name: &str) -> ExternId {
-        abi::ext(self.statics.module(), name)
+    fn ext(&mut self, f: RuntimeFn) -> ExternId {
+        abi::declare(self.statics.module(), f)
+    }
+
+    fn runtime_global(&mut self, g: RuntimeGlobal) -> ExternId {
+        abi::declare_global(self.statics.module(), g)
     }
 
     fn call(
@@ -383,33 +366,33 @@ impl<'m> Lowerer<'m> {
     fn ext_call_fb(
         &mut self,
         fb: &mut FunctionBuilder,
-        name: &str,
+        f: RuntimeFn,
         args: Vec<Value>,
     ) -> Vec<LocalId> {
-        let e = self.ext(name);
-        let sig = self.statics.module().externs[e as usize].sig.clone();
+        let e = self.ext(f);
+        let sig = f.sig();
         let dst = ret_locals(fb, sig.ret);
         fb.call(dst.clone(), Callee::Extern(e), sig, args);
         dst
     }
 
-    fn ext_void(&mut self, cx: &mut Cx<'_>, name: &str, args: Vec<Value>) {
-        self.ext_call_fb(&mut cx.fb, name, args);
+    fn ext_void(&mut self, cx: &mut Cx<'_>, f: RuntimeFn, args: Vec<Value>) {
+        self.ext_call_fb(&mut cx.fb, f, args);
     }
 
-    fn ext_void_fb(&mut self, fb: &mut FunctionBuilder, name: &str, args: Vec<Value>) {
-        self.ext_call_fb(fb, name, args);
+    fn ext_void_fb(&mut self, fb: &mut FunctionBuilder, f: RuntimeFn, args: Vec<Value>) {
+        self.ext_call_fb(fb, f, args);
     }
 
-    fn ext_word(&mut self, cx: &mut Cx<'_>, name: &str, args: Vec<Value>) -> LocalId {
-        self.ext_word_fb(&mut cx.fb, name, args)
+    fn ext_word(&mut self, cx: &mut Cx<'_>, f: RuntimeFn, args: Vec<Value>) -> LocalId {
+        self.ext_word_fb(&mut cx.fb, f, args)
     }
 
-    fn ext_word_fb(&mut self, fb: &mut FunctionBuilder, name: &str, args: Vec<Value>) -> LocalId {
-        self.ext_call_fb(fb, name, args)
+    fn ext_word_fb(&mut self, fb: &mut FunctionBuilder, f: RuntimeFn, args: Vec<Value>) -> LocalId {
+        self.ext_call_fb(fb, f, args)
             .into_iter()
             .next()
-            .unwrap_or_else(|| panic!("void runtime call `{name}` used as a word"))
+            .unwrap_or_else(|| panic!("void runtime call `{}` used as a word", f.name()))
     }
 
     fn lir_sig(&self, f: &LirFunction) -> Sig {
@@ -521,13 +504,13 @@ impl<'m> Lowerer<'m> {
         }
     }
 
-    /// `em_defect` / `em_failure` global address.
-    fn global(&mut self, cx: &mut Cx<'_>, name: &str) -> LocalId {
-        self.global_fb(&mut cx.fb, name)
+    /// The address of a global runtime symbol (`em_defect`, `em_failure`, descriptors).
+    fn global(&mut self, cx: &mut Cx<'_>, g: RuntimeGlobal) -> LocalId {
+        self.global_fb(&mut cx.fb, g)
     }
 
-    fn global_fb(&mut self, fb: &mut FunctionBuilder, name: &str) -> LocalId {
-        let e = self.ext(name);
+    fn global_fb(&mut self, fb: &mut FunctionBuilder, g: RuntimeGlobal) -> LocalId {
+        let e = self.runtime_global(g);
         fb.ins(Ty::Ptr, Op::AddrOfExtern(e))
     }
 
@@ -545,7 +528,7 @@ impl<'m> Lowerer<'m> {
             self.lir_sig(f)
         };
         let mut fb = FunctionBuilder::new(
-            self.statics.module().functions[id as usize].name.clone(),
+            self.statics.module().functions[id.index()].name.clone(),
             Linkage::Internal,
             sig,
         );
@@ -564,7 +547,7 @@ impl<'m> Lowerer<'m> {
             .params
             .iter()
             .enumerate()
-            .map(|(i, &v)| (v, (offset + i) as LocalId))
+            .map(|(i, &v)| (v, LocalId::new((offset + i) as u32)))
             .collect();
         let vars: Vec<LocalId> = f
             .vars
@@ -663,7 +646,7 @@ impl<'m> Lowerer<'m> {
             }
             Term::Fail(v) => {
                 let v = self.operand(cx, v);
-                let g = self.global(cx, "em_failure");
+                let g = self.global(cx, RuntimeGlobal::Failure);
                 cx.fb.store(crate::nir::Scalar::Ptr, Value::Local(g), 0, v);
                 cx.ret_dummy();
             }
@@ -772,7 +755,7 @@ impl<'m> Lowerer<'m> {
                 if let Some(landing) = on_defect {
                     let land_b = cx.fb.block();
                     let next_b = cx.fb.block();
-                    let g = self.global(cx, "em_defect");
+                    let g = self.global(cx, RuntimeGlobal::Defect);
                     let d = cx.fb.load(crate::nir::Scalar::Ptr, Value::Local(g), 0);
                     let null = cx.fb.null();
                     let is_defect = cx.fb.cmp(
@@ -800,7 +783,7 @@ impl<'m> Lowerer<'m> {
                 {
                     let land_b = cx.fb.block();
                     let next_b = cx.fb.block();
-                    let g = self.global(cx, "em_failure");
+                    let g = self.global(cx, RuntimeGlobal::Failure);
                     let f_val = cx.fb.load(crate::nir::Scalar::Ptr, Value::Local(g), 0);
                     let null = cx.fb.null();
                     let is_fail = cx.fb.cmp(
@@ -813,7 +796,7 @@ impl<'m> Lowerer<'m> {
                     cx.fb.at(land_b);
                     match on_fail {
                         OnFail::Handle { error, body } => {
-                            let g = self.global(cx, "em_failure");
+                            let g = self.global(cx, RuntimeGlobal::Failure);
                             let f_val = cx.fb.load(crate::nir::Scalar::Ptr, Value::Local(g), 0);
                             cx.fb.op(vec![cx.v(*error)], Op::Copy(Value::Local(f_val)));
                             let zero = cx.fb.null();
@@ -882,7 +865,7 @@ impl<'m> Lowerer<'m> {
                         } else {
                             let base = Value::Local(cx.v(*v));
                             if f.vars[*v].repr == Repr::Ref {
-                                let t = self.ext_word(cx, "em_nrt_tag", vec![base]);
+                                let t = self.ext_word(cx, RuntimeFn::Tag, vec![base]);
                                 (Value::Local(t), crate::nir::Scalar::I32)
                             } else {
                                 (base, crate::nir::Scalar::I32)
@@ -977,7 +960,7 @@ impl<'m> Lowerer<'m> {
                     return;
                 }
                 let val = Value::Local(cx.v(*v));
-                self.ext_void(cx, "em_nrt_dup", vec![val]);
+                self.ext_void(cx, RuntimeFn::Dup, vec![val]);
             }
             Stmt::Drop(v) => {
                 if self.values.agg(f.vars[*v].ty).is_some() {
@@ -987,19 +970,19 @@ impl<'m> Lowerer<'m> {
                     self.unpack(cx, *v, unpack);
                     return;
                 }
-                let op = match f.drop_kinds.get(&id) {
+                let op: RuntimeFn = match f.drop_kinds.get(&id) {
                     Some(DropKind::Cell(slots)) => {
                         let n = cx.fb.i64(*slots as i64);
                         self.ext_void(
                             cx,
-                            "em_nrt_cell_drop",
+                            RuntimeFn::CellDrop,
                             vec![Value::Local(cx.v(*v)), Value::Local(n)],
                         );
                         return;
                     }
                     Some(DropKind::Static) => return,
-                    Some(DropKind::Block) => "em_nrt_drop_block",
-                    Some(DropKind::Generic) | None => "em_nrt_drop",
+                    Some(DropKind::Block) => RuntimeFn::DropBlock,
+                    Some(DropKind::Generic) | None => RuntimeFn::Drop,
                 };
                 self.ext_void(cx, op, vec![Value::Local(cx.v(*v))]);
             }
@@ -1009,7 +992,7 @@ impl<'m> Lowerer<'m> {
     fn unpack(&mut self, cx: &mut Cx<'_>, v: VarId, unpack: &Unpack) {
         let f = cx.f;
         let v = Value::Local(cx.v(v));
-        let uniq = self.ext_word(cx, "em_nrt_unique", vec![v]);
+        let uniq = self.ext_word(cx, RuntimeFn::Unique, vec![v]);
         let then_b = cx.fb.block();
         let else_b = cx.fb.block();
         let end_b = cx.fb.block();
@@ -1035,13 +1018,13 @@ impl<'m> Lowerer<'m> {
             let p = cx
                 .fb
                 .load(crate::nir::Scalar::Ptr, v, layout::slot_offset(slot as i64));
-            self.ext_void(cx, "em_nrt_drop", vec![Value::Local(p)]);
+            self.ext_void(cx, RuntimeFn::Drop, vec![Value::Local(p)]);
         }
         match unpack.cell {
             Some(cell) => cx.fb.op(vec![cx.v(cell)], Op::Copy(v)),
             None => {
                 let n = cx.fb.i64(unpack.slots as i64);
-                self.ext_void(cx, "em_nrt_cell_free", vec![v, Value::Local(n)]);
+                self.ext_void(cx, RuntimeFn::CellFree, vec![v, Value::Local(n)]);
             }
         }
         cx.fb.br(end_b);
@@ -1051,9 +1034,9 @@ impl<'m> Lowerer<'m> {
                 continue;
             }
             let l = Value::Local(cx.v(x));
-            self.ext_void(cx, "em_nrt_dup", vec![l]);
+            self.ext_void(cx, RuntimeFn::Dup, vec![l]);
         }
-        self.ext_void(cx, "em_nrt_drop_shared", vec![v]);
+        self.ext_void(cx, RuntimeFn::DropShared, vec![v]);
         if let Some(cell) = unpack.cell {
             let null = cx.fb.null();
             cx.fb.op(vec![cx.v(cell)], Op::Copy(Value::Local(null)));
@@ -1083,7 +1066,7 @@ impl<'m> Lowerer<'m> {
             refs,
             value_size: 0,
         });
-        let flag = self.ext_word(cx, "em_nrt_suspending", vec![]);
+        let flag = self.ext_word(cx, RuntimeFn::Suspending, vec![]);
         let zero = cx.fb.i32(0);
         let is_susp = cx.fb.cmp(
             crate::nir::CmpOp::Ne,
@@ -1101,7 +1084,7 @@ impl<'m> Lowerer<'m> {
         let nsaved = cx.fb.i64(edge.saved.len() as i64);
         let fr = self.ext_word(
             cx,
-            "em_frame_new",
+            RuntimeFn::FrameNew,
             vec![
                 Value::Local(desc_p),
                 Value::Local(resume_p),
@@ -1118,7 +1101,7 @@ impl<'m> Lowerer<'m> {
                 Value::Local(w),
             );
         }
-        self.ext_void(cx, "em_frame_push", vec![Value::Local(fr)]);
+        self.ext_void(cx, RuntimeFn::FramePush, vec![Value::Local(fr)]);
         cx.ret_dummy();
         cx.fb.at(skip_b);
         // The resume label of this point: the `_sm` entry dispatches directly here.
@@ -1139,11 +1122,12 @@ impl<'m> Lowerer<'m> {
 
     /// The descriptor of an array of `em_word` elements.
     fn array_desc(&mut self, cx: &mut Cx<'_>, refs: bool) -> LocalId {
-        let e = self.ext(if refs {
-            "em_desc_array_ref"
+        let g = if refs {
+            RuntimeGlobal::DescArrayRef
         } else {
-            "em_desc_array_val"
-        });
+            RuntimeGlobal::DescArrayVal
+        };
+        let e = self.runtime_global(g);
         cx.fb.ins(Ty::Ptr, Op::AddrOfExtern(e))
     }
 }

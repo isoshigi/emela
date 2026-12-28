@@ -7,10 +7,6 @@
 //! `emela-nir` crate: LLVM now owns its own lowering and uses
 //! [`emela_lir::analysis::values::Values`] for the Layer 6 by-value representation.
 
-// The private low-level IR retains the general instruction and builder surface used by the
-// lowering modules; some variants are only emitted by particular lowering paths.
-#![allow(dead_code)]
-
 pub mod abi;
 mod ir;
 mod layout;

@@ -158,6 +158,25 @@ static inline void em_drop_block(em_ref o) {
 /* The largest slot count that has a bin (`em_bins` in the runtime). */
 #define EM_BIN_MAX 30
 
+/* Which inline fast paths of this header are disabled by the measurement build. The LLVM
+ * backend implements `em_alloc` and `em_cell_free` as private LLVM IR shims (`rt_shims.ll`)
+ * instead of compiling this header, so the runtime exports the guards as constants there; the
+ * shim routes to the same slow path the header would take. `em_alloc` bypasses the bins under
+ * AddressSanitizer and `-DEMELA_ALLOC_STATS`; `em_cell_free` bypasses them under ASan so that a
+ * released block's slots stay poisoned. */
+#if defined(EM_ASAN) || defined(EMELA_ALLOC_STATS)
+#define EMELA_RT_ALLOC_GUARDED 1
+#else
+#define EMELA_RT_ALLOC_GUARDED 0
+#endif
+#if defined(EM_ASAN)
+#define EMELA_RT_CELL_GUARDED 1
+#else
+#define EMELA_RT_CELL_GUARDED 0
+#endif
+extern const uint8_t emela_rt_alloc_guarded;
+extern const uint8_t emela_rt_cell_guarded;
+
 extern em_ref em_bins[EM_BIN_MAX + 1];
 extern int64_t em_live;
 

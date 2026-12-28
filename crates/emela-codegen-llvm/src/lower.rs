@@ -152,7 +152,7 @@ impl<'ctx, 'm, 'a> Lowerer<'ctx, 'm, 'a> {
     fn leaf_types(&self, ty: Ty) -> Vec<BasicTypeEnum<'ctx>> {
         match ty {
             Ty::Void => Vec::new(),
-            Ty::Agg(id) => self.nir.aggs[id as usize]
+            Ty::Agg(id) => self.nir.aggs[id.index()]
                 .leaves
                 .iter()
                 .map(|&s| self.scalar_basic_type(s))
@@ -163,7 +163,7 @@ impl<'ctx, 'm, 'a> Lowerer<'ctx, 'm, 'a> {
 
     /// LLVM's C-ABI return type of `Ty::Agg(id)`: one struct of the scalar leaves (or the
     /// single leaf itself), matching the C backend's struct-by-value return.
-    fn agg_ret_type(&self, id: u32) -> BasicTypeEnum<'ctx> {
+    fn agg_ret_type(&self, id: crate::nir::AggId) -> BasicTypeEnum<'ctx> {
         let leaves = self.leaf_types(Ty::Agg(id));
         match leaves.len() {
             1 => leaves[0],
@@ -304,12 +304,12 @@ impl<'ctx, 'm, 'a> Lowerer<'ctx, 'm, 'a> {
             }
         }
         for (i, ext) in self.nir.externs.iter().enumerate() {
-            let e = i as ExternId;
-            let symbol = if let Some(shim) = ext
-                .name
-                .strip_prefix("em_nrt_")
-                .and_then(|n| self.module.get_function(&format!("emela_rt_{n}")))
-            {
+            let e = ExternId::new(i as u32);
+            let symbol = if let Some(shim_name) = ext.shim {
+                let shim = self
+                    .module
+                    .get_function(shim_name)
+                    .ok_or_else(|| internal(format!("missing runtime shim `{shim_name}`")))?;
                 // Hot paths are private functions defined in this LLVM module, never extern calls.
                 ExternSymbol::Function(shim)
             } else if let Some(&d) = data_by_name.get(ext.name.as_str()) {
@@ -357,11 +357,10 @@ impl<'ctx, 'm, 'a> Lowerer<'ctx, 'm, 'a> {
 
     fn symbol_pointer(&self, symbol: Symbol) -> PointerValue<'ctx> {
         match symbol {
-            Symbol::Data(d) => self.data[d as usize].as_pointer_value(),
-            Symbol::Func(f) => self.functions[f as usize]
+            Symbol::Data(d) => self.data[d.index()].as_pointer_value(),
+            Symbol::Func(f) => self.functions[f.index()]
                 .as_global_value()
                 .as_pointer_value(),
-            Symbol::Extern(e) => self.externs[e as usize].pointer(),
         }
     }
 
@@ -438,13 +437,13 @@ impl<'ctx, 'm, 'a> Lowerer<'ctx, 'm, 'a> {
 
     fn emit_functions(&mut self) -> Result<(), EmitError> {
         for (i, f) in self.nir.functions.iter().enumerate() {
-            self.emit_function(i as FuncId, f)?;
+            self.emit_function(FuncId::new(i as u32), f)?;
         }
         Ok(())
     }
 
     fn emit_function(&mut self, id: FuncId, f: &'a Function) -> Result<(), EmitError> {
-        let fn_value = self.functions[id as usize];
+        let fn_value = self.functions[id.index()];
         self.values = vec![None; f.locals.len()];
         self.blocks.clear();
         self.phi_nodes = vec![Vec::new(); f.locals.len()];
@@ -473,7 +472,7 @@ impl<'ctx, 'm, 'a> Lowerer<'ctx, 'm, 'a> {
         let order = crate::nir::ssa::dom_preorder(f);
         let mut slots: Vec<Option<BasicBlock<'ctx>>> = vec![None; f.blocks.len()];
         for &bi in &order {
-            slots[bi as usize] = Some(self.context.append_basic_block(fn_value, &format!("b{bi}")));
+            slots[bi.index()] = Some(self.context.append_basic_block(fn_value, &format!("b{bi}")));
         }
         self.blocks = slots.into_iter().map(Option::unwrap).collect();
 
@@ -490,7 +489,7 @@ impl<'ctx, 'm, 'a> Lowerer<'ctx, 'm, 'a> {
                 };
                 let l = dst[0];
                 let phis: Vec<PhiValue<'ctx>> = self
-                    .leaf_types(f.locals[l as usize])
+                    .leaf_types(f.locals[l.index()])
                     .into_iter()
                     .enumerate()
                     .map(|(k, ty)| {
@@ -499,16 +498,43 @@ impl<'ctx, 'm, 'a> Lowerer<'ctx, 'm, 'a> {
                             .map_err(|e| internal(format!("phi for local #{l}: {e}")))
                     })
                     .collect::<Result<_, _>>()?;
-                self.phi_nodes[l as usize] = phis.clone();
-                self.values[l as usize] =
+                self.phi_nodes[l.index()] = phis.clone();
+                self.values[l.index()] =
                     Some(phis.into_iter().map(|p| p.as_basic_value()).collect());
+            }
+        }
+
+        // Materialise every stack slot as an `alloca` at the start of the LLVM entry block
+        // (after its phis), so the allocation is static and reused across loop iterations.
+        let entry = self.blocks[f.entry.index()];
+        self.builder.position_at_end(entry);
+        for block in &f.blocks {
+            for inst in &block.insts {
+                let Inst::Assign {
+                    dst,
+                    op: Op::StackSlot { bytes, align },
+                } = inst
+                else {
+                    continue;
+                };
+                let alloca = self
+                    .builder
+                    .build_alloca(
+                        self.i8_type().array_type(*bytes),
+                        &format!("stack.{}", dst[0]),
+                    )
+                    .map_err(|e| internal(format!("stack slot alloca: {e}")))?;
+                if let Some(inst) = alloca.as_instruction_value() {
+                    let _ = inst.set_alignment(*align);
+                }
+                self.values[dst[0].index()] = Some(vec![BasicValueEnum::PointerValue(alloca)]);
             }
         }
 
         // Emit blocks in dominator-tree preorder so every SSA definition is lowered before uses.
         for &bi in &order {
-            let block = &f.blocks[bi as usize];
-            self.builder.position_at_end(self.blocks[bi as usize]);
+            let block = &f.blocks[bi.index()];
+            self.builder.position_at_end(self.blocks[bi.index()]);
             for inst in &block.insts {
                 self.emit_inst(f, inst)?;
             }
@@ -522,7 +548,7 @@ impl<'ctx, 'm, 'a> Lowerer<'ctx, 'm, 'a> {
                     .map(|(pred, leaves)| {
                         (
                             &leaves[k] as &dyn BasicValue<'ctx>,
-                            self.blocks[*pred as usize],
+                            self.blocks[pred.index()],
                         )
                     })
                     .collect();
@@ -539,7 +565,7 @@ impl<'ctx, 'm, 'a> Lowerer<'ctx, 'm, 'a> {
         cur: BlockId,
         target: BlockId,
     ) -> Result<(), EmitError> {
-        for inst in &f.blocks[target as usize].insts {
+        for inst in &f.blocks[target.index()].insts {
             let Inst::Assign {
                 dst,
                 op: Op::Phi(incoming),
@@ -555,7 +581,7 @@ impl<'ctx, 'm, 'a> Lowerer<'ctx, 'm, 'a> {
                     internal(format!("phi in b{target} missing incoming from b{cur}"))
                 })?;
             let value = self.value_leaves(val)?;
-            self.pending_incoming[dst[0] as usize].push((cur, value));
+            self.pending_incoming[dst[0].index()].push((cur, value));
         }
         Ok(())
     }
@@ -564,19 +590,12 @@ impl<'ctx, 'm, 'a> Lowerer<'ctx, 'm, 'a> {
         Ok(match v {
             Value::Local(l) => self
                 .values
-                .get(l as usize)
+                .get(l.index())
                 .and_then(|v| v.clone())
                 .ok_or_else(|| internal(format!("local #{l} has no definition")))?,
             Value::Const(c) => vec![self.constant(c)?],
             Value::Null => vec![self.ptr_type().const_null().into()],
-            Value::Data(d) => vec![self.data[d as usize].as_pointer_value().into()],
-            Value::Func(f) => vec![
-                self.functions[f as usize]
-                    .as_global_value()
-                    .as_pointer_value()
-                    .into(),
-            ],
-            Value::Extern(e) => vec![self.externs[e as usize].pointer().into()],
+            Value::Data(d) => vec![self.data[d.index()].as_pointer_value().into()],
         })
     }
 
@@ -622,13 +641,13 @@ impl<'ctx, 'm, 'a> Lowerer<'ctx, 'm, 'a> {
 
     fn emit_inst(&mut self, f: &Function, inst: &Inst) -> Result<(), EmitError> {
         let Inst::Assign { dst, op } = inst;
-        if matches!(op, Op::Phi(_)) {
+        if matches!(op, Op::Phi(_) | Op::StackSlot { .. }) {
             return Ok(());
         }
         let results = self.emit_op(op)?;
         let mut results = results.into_iter();
         for &l in dst {
-            let n = self.leaf_types(f.locals[l as usize]).len();
+            let n = self.leaf_types(f.locals[l.index()]).len();
             let leaves = (0..n)
                 .map(|_| {
                     results
@@ -636,7 +655,7 @@ impl<'ctx, 'm, 'a> Lowerer<'ctx, 'm, 'a> {
                         .ok_or_else(|| internal("instruction has too few results"))
                 })
                 .collect::<Result<Vec<_>, _>>()?;
-            self.values[l as usize] = Some(leaves);
+            self.values[l.index()] = Some(leaves);
         }
         if results.next().is_some() {
             return Err(internal("instruction has too many results"));
@@ -647,12 +666,12 @@ impl<'ctx, 'm, 'a> Lowerer<'ctx, 'm, 'a> {
     fn emit_op(&self, op: &Op) -> Result<Vec<BasicValueEnum<'ctx>>, EmitError> {
         let one = |v: BasicValueEnum<'ctx>| Ok(vec![v]);
         match op {
-            Op::Phi(_) => Ok(Vec::new()),
+            Op::Phi(_) | Op::StackSlot { .. } => Ok(Vec::new()),
             Op::Const(c) => one(self.constant(*c)?),
             Op::Null => one(self.ptr_type().const_null().into()),
             Op::AddrOfData(d) => one(self.address_of_data(*d)?.into()),
             Op::AddrOfFunc(f) => one(self.address_of_func(*f)?.into()),
-            Op::AddrOfExtern(e) => one(self.externs[*e as usize].pointer().into()),
+            Op::AddrOfExtern(e) => one(self.externs[e.index()].pointer().into()),
             Op::AggZero(id) => Ok(self
                 .leaf_types(Ty::Agg(*id))
                 .into_iter()
@@ -675,30 +694,6 @@ impl<'ctx, 'm, 'a> Lowerer<'ctx, 'm, 'a> {
                 one(v)
             }
             Op::Copy(v) => self.value_leaves(*v),
-            Op::Select { cond, then_, else_ } => {
-                let cond = self
-                    .builder
-                    .build_int_compare(
-                        inkwell::IntPredicate::NE,
-                        self.as_int(self.value(*cond)?)?,
-                        self.i32_type().const_zero(),
-                        "sel.cond",
-                    )
-                    .map_err(|e| internal(format!("select condition: {e}")))?;
-                let t = self.value_leaves(*then_)?;
-                let f = self.value_leaves(*else_)?;
-                if t.len() != f.len() {
-                    return Err(internal("select arms have different leaf counts"));
-                }
-                t.into_iter()
-                    .zip(f)
-                    .map(|(t, f)| {
-                        self.builder
-                            .build_select(cond, t, f, "select")
-                            .map_err(|e| internal(format!("select: {e}")))
-                    })
-                    .collect()
-            }
             Op::Convert { value, to } => one(self.emit_convert(*value, *to)?),
             Op::Bitcast { value, to } => one(self.emit_bitcast(*value, *to)?),
             Op::PtrAdd { base, offset } => {
@@ -747,14 +742,14 @@ impl<'ctx, 'm, 'a> Lowerer<'ctx, 'm, 'a> {
 
     fn address_of_data(&self, d: DataId) -> Result<PointerValue<'ctx>, EmitError> {
         self.data
-            .get(d as usize)
+            .get(d.index())
             .map(|g| g.as_pointer_value())
             .ok_or_else(|| internal(format!("data #{d} out of range")))
     }
 
     fn address_of_func(&self, f: FuncId) -> Result<PointerValue<'ctx>, EmitError> {
         self.functions
-            .get(f as usize)
+            .get(f.index())
             .map(|f| f.as_global_value().as_pointer_value())
             .ok_or_else(|| internal(format!("function #{f} out of range")))
     }
@@ -902,14 +897,6 @@ impl<'ctx, 'm, 'a> Lowerer<'ctx, 'm, 'a> {
                 .builder
                 .build_int_mul(lhs, rhs, "mul")
                 .map_err(|e| internal(format!("mul: {e}")))?,
-            IntBinOp::SDiv => self
-                .builder
-                .build_int_signed_div(lhs, rhs, "sdiv")
-                .map_err(|e| internal(format!("sdiv: {e}")))?,
-            IntBinOp::SRem => self
-                .builder
-                .build_int_signed_rem(lhs, rhs, "srem")
-                .map_err(|e| internal(format!("srem: {e}")))?,
             IntBinOp::UDiv => self
                 .builder
                 .build_int_unsigned_div(lhs, rhs, "udiv")
@@ -980,10 +967,6 @@ impl<'ctx, 'm, 'a> Lowerer<'ctx, 'm, 'a> {
                 .builder
                 .build_float_div(lhs, rhs, "fdiv")
                 .map_err(|e| internal(format!("fdiv: {e}")))?,
-            F64BinOp::Rem => self
-                .builder
-                .build_float_rem(lhs, rhs, "frem")
-                .map_err(|e| internal(format!("frem: {e}")))?,
         }
         .into())
     }
@@ -1063,10 +1046,10 @@ impl<'ctx, 'm, 'a> Lowerer<'ctx, 'm, 'a> {
                     // not-equal and is false for NaN.
                     CmpOp::Eq => inkwell::FloatPredicate::OEQ,
                     CmpOp::Ne => inkwell::FloatPredicate::UNE,
-                    CmpOp::Lt | CmpOp::Flt => inkwell::FloatPredicate::OLT,
-                    CmpOp::Le | CmpOp::Fle => inkwell::FloatPredicate::OLE,
-                    CmpOp::Gt | CmpOp::Fgt => inkwell::FloatPredicate::OGT,
-                    CmpOp::Ge | CmpOp::Fge => inkwell::FloatPredicate::OGE,
+                    CmpOp::Lt => inkwell::FloatPredicate::OLT,
+                    CmpOp::Le => inkwell::FloatPredicate::OLE,
+                    CmpOp::Gt => inkwell::FloatPredicate::OGT,
+                    CmpOp::Ge => inkwell::FloatPredicate::OGE,
                     _ => return Err(internal(format!("invalid float comparison {op:?}"))),
                 };
                 self.builder
@@ -1119,13 +1102,13 @@ impl<'ctx, 'm, 'a> Lowerer<'ctx, 'm, 'a> {
             Callee::Direct(f) => {
                 let func = self
                     .functions
-                    .get(f as usize)
+                    .get(f.index())
                     .ok_or_else(|| internal(format!("function #{f} out of range")))?;
                 self.builder
                     .build_call(*func, &call_args, "call")
                     .map_err(|e| internal(format!("direct call to f{f}: {e}")))?
             }
-            Callee::Extern(e) => match self.externs.get(e as usize) {
+            Callee::Extern(e) => match self.externs.get(e.index()) {
                 Some(ExternSymbol::Function(func)) => self
                     .builder
                     .build_call(*func, &call_args, "call")
@@ -1158,7 +1141,7 @@ impl<'ctx, 'm, 'a> Lowerer<'ctx, 'm, 'a> {
                     vec![a, b]
                 }
                 Ty::Agg(id) => {
-                    let n = self.nir.aggs[id as usize].leaves.len();
+                    let n = self.nir.aggs[id.index()].leaves.len();
                     if n == 1 {
                         vec![v]
                     } else {
@@ -1240,7 +1223,7 @@ impl<'ctx, 'm, 'a> Lowerer<'ctx, 'm, 'a> {
                 1 if matches!(f.sig.ret, Ty::Agg(_)) => {
                     let leaves = self.value_leaves(values[0])?;
                     let v = match f.sig.ret {
-                        Ty::Agg(id) if self.nir.aggs[id as usize].leaves.len() == 1 => leaves[0],
+                        Ty::Agg(id) if self.nir.aggs[id.index()].leaves.len() == 1 => leaves[0],
                         Ty::Agg(_) => {
                             let ty = self.agg_ret_type(match f.sig.ret {
                                 Ty::Agg(id) => id,
@@ -1312,7 +1295,7 @@ impl<'ctx, 'm, 'a> Lowerer<'ctx, 'm, 'a> {
 
     fn block(&self, b: BlockId) -> Result<BasicBlock<'ctx>, EmitError> {
         self.blocks
-            .get(b as usize)
+            .get(b.index())
             .copied()
             .ok_or_else(|| internal(format!("block #{b} out of range")))
     }
@@ -1324,14 +1307,14 @@ fn int_predicate(op: crate::nir::CmpOp, signed: bool) -> inkwell::IntPredicate {
     match (op, signed) {
         (CmpOp::Eq, _) => IntPredicate::EQ,
         (CmpOp::Ne, _) => IntPredicate::NE,
-        (CmpOp::Lt | CmpOp::Flt, true) => IntPredicate::SLT,
-        (CmpOp::Le | CmpOp::Fle, true) => IntPredicate::SLE,
-        (CmpOp::Gt | CmpOp::Fgt, true) => IntPredicate::SGT,
-        (CmpOp::Ge | CmpOp::Fge, true) => IntPredicate::SGE,
-        (CmpOp::Lt | CmpOp::Flt | CmpOp::Ult, false) => IntPredicate::ULT,
-        (CmpOp::Le | CmpOp::Fle | CmpOp::Ule, false) => IntPredicate::ULE,
-        (CmpOp::Gt | CmpOp::Fgt | CmpOp::Ugt, false) => IntPredicate::UGT,
-        (CmpOp::Ge | CmpOp::Fge | CmpOp::Uge, false) => IntPredicate::UGE,
+        (CmpOp::Lt, true) => IntPredicate::SLT,
+        (CmpOp::Le, true) => IntPredicate::SLE,
+        (CmpOp::Gt, true) => IntPredicate::SGT,
+        (CmpOp::Ge, true) => IntPredicate::SGE,
+        (CmpOp::Lt | CmpOp::Ult, false) => IntPredicate::ULT,
+        (CmpOp::Le | CmpOp::Ule, false) => IntPredicate::ULE,
+        (CmpOp::Gt | CmpOp::Ugt, false) => IntPredicate::UGT,
+        (CmpOp::Ge | CmpOp::Uge, false) => IntPredicate::UGE,
         (CmpOp::Ult | CmpOp::Ule | CmpOp::Ugt | CmpOp::Uge, true) => {
             unreachable!("unsigned comparison must not use signed predicates")
         }

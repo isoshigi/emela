@@ -87,7 +87,9 @@ above plus the fixed C ABI of scheduler callbacks, roots, externals, constants a
 LLVM also excludes destinations that cannot produce a value and propagates exclusions through
 call parameters). The LLVM backend lowers each eligible aggregate as one scalar SSA value per
 leaf in its private SSA intermediate representation (`emela-codegen-llvm`'s `src/nir/`, an
-internal builder rather than a shared crate). Where a reference is needed, it allocates a box
+internal builder rather than a shared crate, with typed newtype IDs and a typed runtime ABI
+catalogue). String interpolation parts use an entry-block stack slot instead of a temporary heap
+array. Where a reference is needed, it allocates a box
 with `value_size = 8 * leaves.len()` and `refs` all false, writing one 8-byte word per leaf
 (zero-extending a 32-bit scalar, bitcasting a float or pointer), which matches the C backend's
 `em_box_value`; reading a box back unboxes it. Array elements stay boxed in both C and LLVM

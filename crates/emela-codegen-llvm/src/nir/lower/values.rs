@@ -13,6 +13,7 @@ use emela_lir::Operand;
 use crate::nir::{AggId, DataId, Op, Scalar, Ty, Value};
 
 use super::*;
+use crate::nir::abi::RuntimeFn as Rt;
 
 impl<'m> Lowerer<'m> {
     /// The descriptor of a box of aggregate `id`, with `value_size = 8 * slots`.
@@ -61,7 +62,7 @@ impl<'m> Lowerer<'m> {
         let count = cx.fb.i64(n as i64);
         let obj = self.ext_word(
             cx,
-            "em_nrt_alloc",
+            Rt::Alloc,
             vec![Value::Local(desc_p), Value::Local(count)],
         );
         for (i, &s) in leaves.iter().enumerate() {

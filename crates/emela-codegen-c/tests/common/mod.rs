@@ -13,6 +13,7 @@
 #[path = "../../../emela-core/tests/support/mod.rs"]
 mod support;
 
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::{Mutex, OnceLock};
@@ -171,14 +172,47 @@ pub fn run_with_timeout(mut command: Command, limit: Duration) -> Option<Output>
         .stderr(Stdio::piped())
         .spawn()
         .ok()?;
+    // Drain both pipes while the child runs: its output can exceed the pipe buffer (8192 bytes
+    // in this environment), which would otherwise block the child before it exits.
+    let pipe = |pipe: Option<Box<dyn Read + Send>>| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            pipe.expect("a piped output")
+                .read_to_end(&mut buf)
+                .expect("reading the child output");
+            buf
+        })
+    };
+    let stdout = pipe(
+        child
+            .stdout
+            .take()
+            .map(|p| Box::new(p) as Box<dyn Read + Send>),
+    );
+    let stderr = pipe(
+        child
+            .stderr
+            .take()
+            .map(|p| Box::new(p) as Box<dyn Read + Send>),
+    );
     let start = Instant::now();
     loop {
         match child.try_wait() {
-            Ok(Some(_)) => return child.wait_with_output().ok(),
+            Ok(Some(status)) => {
+                let stdout = stdout.join().ok()?;
+                let stderr = stderr.join().ok()?;
+                return Some(Output {
+                    status,
+                    stdout,
+                    stderr,
+                });
+            }
             Ok(None) if start.elapsed() < limit => std::thread::sleep(Duration::from_millis(10)),
             _ => {
                 let _ = child.kill();
                 let _ = child.wait();
+                let _ = stdout.join();
+                let _ = stderr.join();
                 return None;
             }
         }
