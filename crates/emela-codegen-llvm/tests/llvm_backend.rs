@@ -21,8 +21,27 @@ mod support;
 
 const HELPER: &str = r#"#include <stdio.h>
 #include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
 #include "emela.h"
 void emela_test_print(const char *s) { puts(s); }
+char *emela_test_nul_host_string(const char *s) { (void)s; abort(); }
+em_bytes emela_test_nul_host_bytes(const char *s) { (void)s; abort(); }
+void *emela_test_nul_host_handle(const char *s) { (void)s; abort(); }
+bool emela_test_host_not(bool b) { return !b; }
+int32_t emela_test_host_bytes_len(const uint8_t *data, size_t len) {
+  return (int32_t)(data == NULL ? -1 : len);
+}
+em_bytes emela_test_host_bytes(const uint8_t *data, size_t len) {
+  em_bytes r = {NULL, len};
+  if (len > 0) {
+    r.data = malloc(len);
+    memcpy(r.data, data, len);
+  }
+  return r;
+}
+void *emela_test_host_new(void) { return (void *)(uintptr_t)0x1234; }
+int32_t emela_test_host_is(void *h) { return h == (void *)(uintptr_t)0x1234; }
 uint8_t emela_test_half8(uint8_t n) { return n >> 1; }
 uint32_t emela_test_half32(uint32_t n) { return n >> 1; }
 uint64_t emela_test_half64(uint64_t n) { return n >> 1; }
@@ -146,6 +165,11 @@ struct RunResult {
 
 /// Links `out` and runs it with `EMELA_LEAK_CHECK=1` in a private directory that is removed.
 fn link_and_run(name: &str, out: &LlvmOutput) -> RunResult {
+    link_and_run_sources(name, out, &[])
+}
+
+/// [`link_and_run`] with extra C sources linked into the program (for export drivers).
+fn link_and_run_sources(name: &str, out: &LlvmOutput, extra: &[(&str, &str)]) -> RunResult {
     static LINK: Mutex<()> = Mutex::new(());
     let _guard = LINK.lock().unwrap();
     let (runtime_obj, helper_obj) = shared_objects();
@@ -154,6 +178,11 @@ fn link_and_run(name: &str, out: &LlvmOutput) -> RunResult {
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("program.o"), &out.object).unwrap();
     let mut sources: Vec<String> = Vec::new();
+    for (i, (file, contents)) in extra.iter().enumerate() {
+        let target = dir.join(format!("extra{i}_{file}"));
+        std::fs::write(&target, contents).unwrap();
+        sources.push(target.to_string_lossy().into_owned());
+    }
     for (path, contents) in &out.bundled {
         let target = dir.join(emela_runtime_c::BUNDLED_DIR).join(path);
         std::fs::create_dir_all(target.parent().unwrap()).unwrap();
@@ -323,26 +352,6 @@ fn dump_ir_child() {
 /// globals, proper alignment, `inbounds` GEPs and function attributes.
 #[test]
 fn direct_emit_verifier_dump_and_relocations() {
-    if std::env::var_os("DUMP_IR").is_some() {
-        let path = std::env::var("DUMP_IR").unwrap();
-        let src = std::fs::read_to_string(programs_dir().join(format!(
-            "{}.emel",
-            std::env::var("DEBUG_PROG").unwrap_or_else(|_| "array".into())
-        )))
-        .unwrap();
-        let core = to_core(&src);
-        let prepared = prepare(&core);
-        let _ = emit(
-            &prepared.lir,
-            &prepared.entry,
-            &prepared.scheduler,
-            &EmitOptions {
-                opt: OptLevel::Default,
-            },
-        );
-        std::fs::write(path, "done").unwrap();
-        return;
-    }
     let core = to_core(IR_SAMPLE);
     let prepared = prepare(&core);
     for opt in [
@@ -404,4 +413,370 @@ fn direct_emit_verifier_dump_and_relocations() {
     assert!(ir.contains("nounwind"), "expected nounwind attribute");
     assert!(ir.contains("noalias"), "expected noalias attribute");
     assert!(!ir.contains("em_nrt_"), "no em_nrt_* symbol in IR");
+}
+
+/// The pre-optimisation IR of an `Array.set` on a scalar array uses the in-place fast path helper
+/// (`emela_rt_array_owned_at`), not only the external `em_array_set` call.
+const ARRAY_SET_SAMPLE: &str = r##"
+import Std.Array.{Array}
+
+@external(js, "console.log")
+@external(c, "emela_test_print")
+pure fn print(s: String) -> ()
+
+@external(c, "emela_test_half32")
+pure fn half32(n: UInt) -> UInt
+
+fn put(a: Array[Int], i: Int, v: Int) -> Array[Int] {
+  Array.set(a, i, v)
+}
+
+fn main() {
+  i = Int64.to_int(UInt.to_int64(half32(2)))
+  v = Int64.to_int(UInt.to_int64(half32(84)))
+  a = put(Array.from_list([1, 2, 3]), i, v)
+  print("#{Option.or(Array.get(a, 1), 0)}")
+}
+"##;
+
+#[test]
+#[ignore = "invoked as a subprocess by array_set_uses_the_owned_fast_path"]
+fn array_set_ir_child() {
+    let core = to_core(ARRAY_SET_SAMPLE);
+    let prepared = prepare(&core);
+    emit(
+        &prepared.lir,
+        &prepared.entry,
+        &prepared.scheduler,
+        &EmitOptions {
+            opt: OptLevel::Default,
+        },
+    )
+    .expect("emit");
+    assert!(std::env::var_os("EMELA_LLVM_DUMP_PRE").is_some());
+}
+
+#[test]
+fn array_set_uses_the_owned_fast_path() {
+    let dump = Command::new(std::env::current_exe().unwrap())
+        .arg("--exact")
+        .arg("array_set_ir_child")
+        .arg("--ignored")
+        .arg("--nocapture")
+        .env("EMELA_LLVM_DUMP_PRE", "1")
+        .output()
+        .unwrap();
+    assert!(
+        dump.status.success(),
+        "{}",
+        String::from_utf8_lossy(&dump.stderr)
+    );
+    let ir = String::from_utf8_lossy(&dump.stderr);
+    assert!(
+        ir.contains("@emela_rt_array_owned_at") && ir.contains("call i32 @emela_rt_array_owned_at"),
+        "the ArraySet fast path was not emitted:\n{}",
+        ir.lines()
+            .filter(|l| l.contains("array_"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+}
+
+const EXPORT_SAMPLE: &str = r##"
+import Std.Bytes.{Bytes}
+
+@external
+type Handle
+
+@export(c, "add")
+@export(c, "add_again")
+fn add(a: Int, b: Int) -> Int { a + b }
+
+@export(c, "greet")
+fn greet(name: String) -> String { "hello, #{name}" }
+
+@export(c, "concat_two")
+fn concat_two(a: String, b: String) -> String { "#{a}/#{b}" }
+
+@export(c, "is_even")
+fn is_even(n: Int) -> Bool { n % 2 == 0 }
+
+@export(c, "invert")
+fn invert(b: Bool) -> Bool { !b }
+
+@export(c, "widen")
+fn widen(n: Int) -> Int64 { Int64.from_int(n) }
+
+@export(c, "half")
+fn half(x: Float) -> Float { x / 2.0 }
+
+@export(c, "next_word")
+fn next_word(n: UInt) -> UInt { n + 1 }
+
+@export(c, "next_byte")
+fn next_byte(n: UInt8) -> UInt8 { n + 1 }
+
+@export(c, "halve_long")
+fn halve_long(n: UInt64) -> UInt64 { n / 2 }
+
+@export(c, "keep")
+fn keep(h: Handle) -> Handle { h }
+
+@export(c, "bytes_twice")
+fn bytes_twice(b: Bytes) -> Bytes { Bytes.append(b, b) }
+
+@export(c, "bytes_size")
+fn bytes_size(b: Bytes) -> Int { Bytes.size(b) }
+
+@export(c, "bytes_empty")
+fn bytes_empty() -> Bytes { Bytes.empty() }
+
+@export(c, "tick")
+fn tick() -> () {
+  dbg("tick")
+  ()
+}
+
+fn main() {}
+"##;
+
+const EXPORT_DRIVER: &str = r#"#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+#include "emela.h"
+
+int32_t add(int32_t a, int32_t b);
+int32_t add_again(int32_t a, int32_t b);
+char *greet(const char *name);
+char *concat_two(const char *a, const char *b);
+bool is_even(int32_t n);
+bool invert(bool b);
+int64_t widen(int32_t n);
+double half(double x);
+uint32_t next_word(uint32_t n);
+uint8_t next_byte(uint8_t n);
+uint64_t halve_long(uint64_t n);
+void *keep(void *h);
+int32_t bytes_size(const uint8_t *data, size_t len);
+em_bytes bytes_twice(const uint8_t *data, size_t len);
+em_bytes bytes_empty(void);
+void tick(void);
+
+__attribute__((constructor)) static void before_main(void) {
+  printf("%d %d\n", add(2, 3), add_again(4, 5));
+  char *s = greet("c\xff");
+  printf("%s\n", s);
+  free(s);
+  char *t = concat_two("a", "b");
+  printf("%s\n", t);
+  free(t);
+  int x = 7;
+  printf("%d %d %d %.1f %lld %d\n", is_even(3), is_even(4), invert(true),
+         half(3.0), (long long)widen(3), keep(&x) == &x);
+  printf("%lu %u %llu\n", (unsigned long)next_word(4294967294u),
+         (unsigned)next_byte(255), (unsigned long long)halve_long(18446744073709551615ull));
+  uint8_t b[] = {1, 2, 0};
+  em_bytes r = bytes_twice(b, 3);
+  for (size_t i = 0; i < r.len; i++) printf("%02x", r.data[i]);
+  printf("\n");
+  free(r.data);
+  printf("%d %d\n", bytes_size(b, 3), bytes_size(NULL, 0));
+  em_bytes e = bytes_empty();
+  printf("%d %d\n", (int)e.len, e.data == NULL);
+  fflush(stdout);
+  tick();
+}
+"#;
+
+const EXPORT_NULL_DRIVER: &str = r#"#include <stdint.h>
+#include <stdio.h>
+#include "emela.h"
+char *concat_two(const char *a, const char *b);
+__attribute__((constructor)) static void before_main(void) {
+  concat_two("a", NULL);
+}
+"#;
+
+#[test]
+fn exported_functions_across_the_c_boundary() {
+    let core = to_core(EXPORT_SAMPLE);
+    let out = compile_with(&core, &Entry::Main, true).unwrap();
+    let got = link_and_run_sources("llvm-export", &out, &[("driver.c", EXPORT_DRIVER)]);
+    assert_eq!(got.code, 0, "stderr: {}", got.stderr);
+    assert_eq!(
+        got.stdout,
+        "5 9\nhello, c\u{fffd}\na/b\n0 1 0 1.5 3 1\n4294967295 0 9223372036854775807\n010200010200\n3 0\n0 1\n"
+    );
+    assert_eq!(got.stderr, "\"tick\"\n");
+
+    let got = link_and_run_sources(
+        "llvm-export-null",
+        &out,
+        &[("driver.c", EXPORT_NULL_DRIVER)],
+    );
+    assert_eq!(
+        got.code, 101,
+        "stdout: {} stderr: {}",
+        got.stdout, got.stderr
+    );
+    assert_eq!(
+        got.stderr,
+        "defect: exported function `concat_two` was given NULL\n"
+    );
+}
+
+const EXTERNAL_NUL_SAMPLE: &str = r#"
+import Std.Bytes.{Bytes}
+
+@external
+type Handle
+
+@external(c, "emela_test_nul_host_string")
+pure fn host_string(s: String) -> String
+
+@external(c, "emela_test_nul_host_bytes")
+pure fn host_bytes(s: String) -> Bytes
+
+@external(c, "emela_test_nul_host_handle")
+pure fn host_handle(s: String) -> Handle
+
+fn which(k: Int) -> () {
+  s = Option.or(String.from_code_point(0), "")
+  if k == 0 {
+    _ = host_string(s)
+  } else if k == 1 {
+    _ = host_bytes(s)
+  } else {
+    _ = host_handle(s)
+  }
+}
+
+fn main() { which(WHICH) }
+"#;
+
+#[test]
+fn external_string_with_nul_defects_without_converting_a_result() {
+    for (k, msg) in [(0, "String"), (1, "Bytes"), (2, "Handle")] {
+        let src = EXTERNAL_NUL_SAMPLE.replace("WHICH", &k.to_string());
+        let core = to_core(&src);
+        let out = compile_with(&core, &Entry::Main, true).unwrap();
+        let got = link_and_run(&format!("llvm-nul-{msg}"), &out);
+        assert_eq!(
+            got.code, 101,
+            "{msg}: stdout: {} stderr: {}",
+            got.stdout, got.stderr
+        );
+        assert_eq!(got.stderr, "defect: a string passed to C contains U+0000\n");
+    }
+}
+
+const TESTS_SAMPLE: &str = r#"
+@external(c, "emela_test_print")
+pure fn print(s: String) -> ()
+
+@test
+fn one() { print("one") }
+
+@test
+fn two() { panic("boom") }
+"#;
+
+#[test]
+fn test_runner_protocol_and_entry_tests() {
+    let core = support::lower_all(TESTS_SAMPLE, "c");
+    let find = |name: &str| {
+        core.functions
+            .iter()
+            .find(|(_, f)| f.name == name)
+            .map(|(id, _)| id)
+            .unwrap_or_else(|| panic!("missing test fn {name}"))
+    };
+    let tests = vec![
+        emela_codegen_llvm::TestEntry {
+            name: "one".into(),
+            function: find("one"),
+        },
+        emela_codegen_llvm::TestEntry {
+            name: "two".into(),
+            function: find("two"),
+        },
+    ];
+    let entry = Entry::Tests(tests);
+    let out = compile_with(&core, &entry, true).unwrap();
+    let got = link_and_run("llvm-tests", &out);
+    assert_eq!(got.code, 0, "stderr: {}", got.stderr);
+    assert!(got.stdout.contains("\"event\":\"start\""), "{}", got.stdout);
+    assert!(got.stdout.contains("one\n"), "{}", got.stdout);
+    assert!(
+        got.stdout.contains("\"name\":\"one\",\"outcome\":\"ok\""),
+        "{}",
+        got.stdout
+    );
+    assert!(
+        got.stdout
+            .contains("\"name\":\"two\",\"outcome\":\"defect\""),
+        "{}",
+        got.stdout
+    );
+    assert!(got.stdout.contains("\"event\":\"done\""), "{}", got.stdout);
+    assert_eq!(got.stderr, "");
+}
+
+const EXTERNAL_HOST_SAMPLE: &str = r##"
+import Std.Bytes.{Bytes}
+
+@external
+type Handle
+
+@external(c, "emela_test_print")
+pure fn print(s: String) -> ()
+
+@external(c, "emela_test_host_not")
+pure fn host_not(b: Bool) -> Bool
+
+@external(c, "emela_test_host_bytes_len")
+pure fn host_len(b: Bytes) -> Int
+
+@external(c, "emela_test_host_bytes")
+pure fn host_bytes(b: Bytes) -> Bytes
+
+@external(c, "emela_test_host_new")
+pure fn host_new() -> Handle
+
+@external(c, "emela_test_host_is")
+pure fn host_is(h: Handle) -> Int
+
+fn main() {
+  b = Bytes.hex("010203")
+  c = host_bytes(b)
+  print("#{host_not(True)} #{host_len(b)} #{Bytes.size(c)} #{host_is(host_new())}")
+}
+"##;
+
+#[test]
+fn external_host_boundary_types_round_trip() {
+    let core = to_core(EXTERNAL_HOST_SAMPLE);
+    let out = compile_with(&core, &Entry::Main, true).unwrap();
+    let got = link_and_run("llvm-host-boundary", &out);
+    assert_eq!(got.code, 0, "stderr: {}", got.stderr);
+    assert_eq!(got.stdout, "False 3 3 1\n");
+    assert_eq!(got.stderr, "");
+}
+
+#[test]
+fn compile_with_options_honors_the_opt_level() {
+    let core = to_core(IR_SAMPLE);
+    for opt in [OptLevel::None, OptLevel::Default] {
+        let out = emela_codegen_llvm::compile_with_options(
+            &core,
+            &Entry::Main,
+            true,
+            emela_lir::opt::Options::default(),
+            EmitOptions { opt },
+        )
+        .expect("compile_with_options");
+        assert!(out.object.starts_with(b"\x7fELF"));
+    }
 }

@@ -1,8 +1,8 @@
-//! The ABI of the fixed runtime (`emela_runtime.h` + `emela_native_rt.c`) and of host C functions.
+//! The ABI of the fixed C runtime (`emela_runtime.h`) and of host C functions.
 //!
-//! This is a catalogue of C-ABI signatures, not an IR: NIR calls these symbols directly and each
-//! backend lowers the call according to NIR's signature. The `em_nrt_*` entry points are defined
-//! in the fixed shim for the `static inline` helpers of the runtime header.
+//! This is a catalogue of C-ABI signatures, not an IR: the internal SSA IR calls these symbols
+//! directly and the LLVM lowering resolves the `em_nrt_*` entry points to the private LLVM IR
+//! shims of `rt_shims.ll` for the `static inline` helpers of the runtime header.
 //!
 //! `em_word` is represented as `I64` (the bit pattern of its 8-byte union), and `em_bytes` as
 //! `Pair` (two integer registers on x86-64 SysV).
@@ -23,7 +23,6 @@ pub fn ext(m: &mut crate::nir::Module, name: &str) -> ExternId {
         "em_nrt_unique" | "em_nrt_tag" => Sig::new([Ptr], I32),
         "em_nrt_cell_free" => Sig::new([Ptr, I64], Void),
         "em_nrt_cell_drop" => Sig::new([Ptr, I64], Void),
-        "em_nrt_const_enter" => Sig::new([Ptr, Ptr], I32),
         "em_nrt_const_enter_pair" => Sig::new([Ptr], Pair),
         "em_nrt_is_error" => Sig::new([Ptr, I32], I32),
         "em_nrt_closure_fn" => Sig::new([Ptr], Ptr),
@@ -55,15 +54,9 @@ pub fn ext(m: &mut crate::nir::Module, name: &str) -> ExternId {
         "em_box" => Sig::new([I64], Ptr),
         "em_host_box" => Sig::new([Ptr], Ptr),
         // Wrapping integer arithmetic shims.
-        "em_nrt_iadd" | "em_nrt_isub" | "em_nrt_imul" | "em_nrt_idiv" | "em_nrt_irem" => {
-            Sig::new([I32, I32], I32)
-        }
-        "em_nrt_ineg" => Sig::new([I32], I32),
+        "em_nrt_idiv" | "em_nrt_irem" => Sig::new([I32, I32], I32),
         "em_nrt_i32_to_i64" => Sig::new([I32], I64),
-        "em_nrt_ladd" | "em_nrt_lsub" | "em_nrt_lmul" | "em_nrt_ldiv" | "em_nrt_lrem" => {
-            Sig::new([I64, I64], I64)
-        }
-        "em_nrt_lneg" => Sig::new([I64], I64),
+        "em_nrt_ldiv" | "em_nrt_lrem" => Sig::new([I64, I64], I64),
         "em_fmod" => Sig::new([F64, F64], F64),
         "em_ishl" | "em_ishr" | "em_iushr" => Sig::new([I32, I32], I32),
         "em_lshl" | "em_lshr" | "em_lushr" => Sig::new([I64, I32], I64),
@@ -73,7 +66,8 @@ pub fn ext(m: &mut crate::nir::Module, name: &str) -> ExternId {
         | "em_string_contains"
         | "em_string_starts_with"
         | "em_string_ends_with" => Sig::new([Ptr, Ptr], I32),
-        "em_string_length" | "em_string_byte_size" | "em_bytes_len" => Sig::new([Ptr], I32),
+        "em_string_length" | "em_string_byte_size" => Sig::new([Ptr], I32),
+        "em_bytes_len" => Sig::new([Ptr], I64),
         "em_string_split" | "em_string_join" | "em_string_append" | "em_string_append_owned" => {
             Sig::new([Ptr, Ptr], Ptr)
         }
@@ -119,14 +113,15 @@ pub fn ext(m: &mut crate::nir::Module, name: &str) -> ExternId {
         "em_int64_to_uint_in_range" => Sig::new([I64, I64, I64], Ptr),
         "em_nrt_bytes_get_or" => Sig::new([Ptr, I32, I32], I32),
         "em_bytes_data" | "em_cstr" => Sig::new([Ptr], Ptr),
-        "em_from_host_string" | "em_from_export_string" | "em_from_export_bytes" => {
-            Sig::new([Ptr, Ptr], Ptr)
-        }
-        "em_to_export_string" | "em_to_export_bytes" => Sig::new([Ptr], Ptr),
+        "em_from_host_string" | "em_from_export_string" => Sig::new([Ptr, Ptr], Ptr),
+        "em_from_export_bytes" => Sig::new([Ptr, I64, Ptr], Ptr),
+        "em_to_export_string" => Sig::new([Ptr], Ptr),
+        // `em_bytes` is returned in two integer registers on x86-64 SysV.
+        "em_to_export_bytes" => Sig::new([Ptr], Pair),
         // `em_bytes` by value is two 8-byte integer registers, followed by `name`.
         "em_from_host_bytes" => Sig::new([I64, I64, Ptr], Ptr),
         "em_write_stdout" | "em_write_stderr" => Sig::new([Ptr, I64, I32], Void),
-        // Arrays (the runtime's word/element API; with `values=false` all elements are words).
+        // Arrays (the runtime's word/element API; elements are one word each).
         "em_array_from_list" | "em_array_concat" => Sig::new([Ptr, Ptr], Ptr),
         "em_array_fill" => Sig::new([I64, I32, Ptr], Ptr),
         "em_array_new" => Sig::new([I64, Ptr], Ptr),
@@ -203,68 +198,68 @@ pub fn c_ty(core: &emela_core::Module, ty: TypeId) -> Option<CHostTy> {
             params: &[I32],
             ret: I32,
             bits: Bits::Direct,
-            task_kind: 1,
+            task_kind: emela_runtime_c::abi::EM_HOST_INT,
         },
         Type::Int64 => CHostTy {
             params: &[I64],
             ret: I64,
             bits: Bits::Direct,
-            task_kind: 2,
+            task_kind: emela_runtime_c::abi::EM_HOST_INT64,
         },
         // `task_kind` is an `EM_HOST_*` constant (`emela_runtime.h`), not an `EM_REPR_*` code.
         Type::UInt8 => CHostTy {
             params: &[I32],
             ret: I32,
             bits: Bits::Direct,
-            task_kind: 8,
+            task_kind: emela_runtime_c::abi::EM_HOST_UINT8,
         },
         Type::UInt => CHostTy {
             params: &[I32],
             ret: I32,
             bits: Bits::Direct,
-            task_kind: 9,
+            task_kind: emela_runtime_c::abi::EM_HOST_UINT,
         },
         Type::UInt64 => CHostTy {
             params: &[I64],
             ret: I64,
             bits: Bits::Direct,
-            task_kind: 10,
+            task_kind: emela_runtime_c::abi::EM_HOST_UINT64,
         },
         Type::Float => CHostTy {
             params: &[F64],
             ret: F64,
             bits: Bits::Direct,
-            task_kind: 3,
+            task_kind: emela_runtime_c::abi::EM_HOST_FLOAT,
         },
         Type::Bool => CHostTy {
             params: &[I32],
             ret: I32,
             bits: Bits::Bool,
-            task_kind: 4,
+            task_kind: emela_runtime_c::abi::EM_HOST_BOOL,
         },
         Type::String => CHostTy {
             params: &[Ptr],
             ret: Ptr,
             bits: Bits::String,
-            task_kind: 5,
+            task_kind: emela_runtime_c::abi::EM_HOST_STRING,
         },
         Type::Bytes => CHostTy {
             params: &[Ptr, I64],
             ret: Ty::Pair,
             bits: Bits::Bytes,
-            task_kind: 7,
+            task_kind: emela_runtime_c::abi::EM_HOST_BYTES,
         },
         Type::Unit | Type::Never => CHostTy {
             params: &[],
             ret: Void,
             bits: Bits::Direct,
-            task_kind: 0,
+            task_kind: emela_runtime_c::abi::EM_HOST_UNIT,
         },
         Type::Enum(id, _) if core.enums[*id].external => CHostTy {
             params: &[Ptr],
             ret: Ptr,
             bits: Bits::Handle,
-            task_kind: 6,
+            task_kind: emela_runtime_c::abi::EM_HOST_HANDLE,
         },
         _ => return None,
     })

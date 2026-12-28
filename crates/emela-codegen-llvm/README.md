@@ -19,22 +19,28 @@ pub struct EmitOptions { pub opt: OptLevel }            // Default
 
 pub fn emit(lir: &emela_lir::Module, entry: &Run, scheduler: &[emela_lir::FnId],
             options: &EmitOptions) -> Result<Vec<u8>, EmitError>;
+pub fn emit_output(lir: &emela_lir::Module, entry: &Run, scheduler: &[emela_lir::FnId],
+                   options: &EmitOptions) -> Result<LlvmOutput, EmitError>;
 pub fn compile(core: &emela_core::Module, entry: &Entry) -> Result<LlvmOutput, Vec<Error>>;
 pub fn compile_with(core: &emela_core::Module, entry: &Entry, optimize: bool)
     -> Result<LlvmOutput, Vec<Error>>;
 pub fn compile_with_lir(core: &emela_core::Module, entry: &Entry, optimize: bool,
                         lir_options: emela_lir::opt::Options) -> Result<LlvmOutput, Vec<Error>>;
+pub fn compile_with_options(core: &emela_core::Module, entry: &Entry, optimize: bool,
+                            lir_options: emela_lir::opt::Options,
+                            options: EmitOptions) -> Result<LlvmOutput, Vec<Error>>;
 ```
 
 `compile*` runs `emela_lir::prepare::prepare_with_check` with
-`emela_runtime_c::check::unsupported`, then `emit`. `emit` lowers the Heap IR to LLVM IR through a
-private low-level IR (`src/nir/`) and the shared `emela_lir::analysis::values::Values` with
-`Options::llvm()` (no aggregate leaf cap), links the LLVM IR hot paths of the fixed runtime
-(`src/rt_shims.ll`), verifies with `Module::verify()`, runs LLVM's new pass manager
-(`default<O1>`/`default<O2>`/`default<O3>` at `OptLevel::Less` and above), verifies again, and emits
-an ELF object file with `TargetMachine` (`initialize_native`, `RelocMode::PIC`,
-`CodeModel::Default`). `EMELA_LLVM_DUMP_PRE` and `EMELA_LLVM_DUMP` print the IR before and after
-the pass pipeline.
+`emela_runtime_c::check::unsupported`, then `emit`. `emit` lowers the Heap IR to LLVM IR through an
+internal SSA intermediate representation (`src/nir/`, formerly the shared `emela-nir` crate) and
+the shared `emela_lir::analysis::values::Values` with `Options::llvm(roots, scheduler)` (no
+aggregate leaf cap, fixed C-ABI boundaries kept boxed), links the LLVM IR hot paths of the fixed
+runtime (`src/rt_shims.ll`), verifies with `Module::verify()`, runs LLVM's new pass manager
+(`default<O1>`/`default<O2>`/`default<O3>` at `OptLevel::Less` and above, and `globaldce` alone at
+`OptLevel::None` to drop unreferenced private shims), verifies again, and emits an ELF object file
+with `TargetMachine` (`initialize_native`, `RelocMode::PIC`, `CodeModel::Default`).
+`EMELA_LLVM_DUMP_PRE` and `EMELA_LLVM_DUMP` print the IR before and after the pass pipeline.
 
 ## Lowering decisions
 
@@ -48,11 +54,13 @@ the pass pipeline.
   directly. Fast-math flags stay off so FP results match the spec's bit-exact contract.
 - Shift amounts are masked to `width - 1` before `shl`/`ashr`/`lshr` to avoid LLVM poison.
 - The `em_nrt_*` hot paths of `emela_runtime.h` (reference counting, bin allocation, array reads,
-  tags, cons cells, wrapping arithmetic, signed division, floating-point floor, const enter) are
-  defined inside the emitted LLVM module as private `alwaysinline` functions with `nounwind`,
-  `noalias` (only for fresh allocations) and branch weights. Slow paths remain extern calls into
-  `emela_runtime.c`; no `em_nrt_*` external calls remain in the object. `em_raise*` is `cold` but
-  **not** `noreturn` (it records a pending defect and returns); only `em_unreachable` is `noreturn`.
+  tags, cons cells, signed division, floating-point floor, const enter) are defined inside the
+  emitted LLVM module as private `alwaysinline` functions with `nounwind`, `noalias` (only for
+  fresh allocations) and branch weights. Unused shims are not linked. Slow paths remain extern
+  calls into `emela_runtime.c`; no `em_nrt_*` external calls remain in the object. `em_raise*` is
+  `cold` but **not** `noreturn` (it records a pending defect and returns); only `em_unreachable` is
+  `noreturn`. Layout offsets in `rt_shims.ll` are checked against `emela_runtime_c::abi` by a unit
+  test.
 - Descriptors, static nullary objects, static closures, string literals and the scheduler function
   table are constant globals; mutable globals (`em_const` cells, export slots, `em_sched`) are not.
 - `DataObject` globals use a packed struct of `[k x i8]` byte chunks and `i64` `ptrtoint` slots
@@ -64,3 +72,7 @@ the pass pipeline.
 `crates/emela-codegen-c/tests/programs/*.emel` against their `.expected` at both `OptLevel::None`
 and `OptLevel::Default` (376 runs) with `EMELA_LEAK_CHECK=1`, and verifies the generated IR and
 object (constant globals, alignment, `inbounds`, attributes and zero `em_nrt_*` relocations).
+Additional tests cover `@export(c, ...)` across all boundary types and NULL failures,
+`@external(c, ...)` NUL-byte strings, Bool/Bytes/Handle external round trips, `ArraySet`'s
+`emela_rt_array_owned_at` fast path, `Entry::Tests` output, `compile_with_options`, and the
+`rt_shims.ll` layout constants against `emela_runtime_c::abi`.

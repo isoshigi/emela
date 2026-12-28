@@ -6,7 +6,7 @@ pure fn print(s: String) -> ()
 pure fn half32(n: UInt) -> UInt
 
 fn main() {
-  n = Int64.to_int(UInt.to_int64(half32(40000)))
+  n = Int64.to_int(UInt.to_int64(half32(20000000)))
   loop go(i: 0, s: "") {
     if i >= n { print("#{String.byte_size(s)}") }
     else { go(i + 1, String.append(s, "x")) }

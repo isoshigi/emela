@@ -79,15 +79,21 @@ operation together with its parameters and result. Array elements stay boxed unl
 `aggregate_arrays` stores an all-scalar element inline. `WasmOptions::boxed()` selects the
 representation from before E1 step 6.
 
-The native backends share this representation in `emela-nir`: `values::Values` decides which Core
-types are `Ty::Agg` (all-scalar, non-recursive records and tuples, excluding the same boundaries
-plus the fixed C ABI of scheduler callbacks, roots, externals, constants and error shows), and
-both LLVM and Cranelift lower each aggregate as one scalar SSA value per leaf. Where a reference
-is needed, NIR allocates a box with `value_size = 8 * leaves.len()` and `refs` all false, writing
-one 8-byte word per leaf (zero-extending a 32-bit scalar, bitcasting a float or pointer), which
-matches the C backend's `em_box_value`; reading a box back unboxes it. An aggregate with more than
-two leaves stays boxed because Cranelift's x86-64 ABI cannot return more than two scalar values
-in registers.
+The C and LLVM backends share the eligibility and leaf-layout analysis in
+`emela-lir::analysis::values`: `Options::c` selects padded C structs and `Options::llvm(roots,
+scheduler)` selects flat scalar leaves with no aggregate leaf cap. `Values` decides which Core
+types are held by value (all-scalar, non-recursive records and tuples, excluding the boundaries
+above plus the fixed C ABI of scheduler callbacks, roots, externals, constants and error shows;
+LLVM also excludes destinations that cannot produce a value and propagates exclusions through
+call parameters). The LLVM backend lowers each eligible aggregate as one scalar SSA value per
+leaf in its private SSA intermediate representation (`emela-codegen-llvm`'s `src/nir/`, an
+internal builder rather than a shared crate). Where a reference is needed, it allocates a box
+with `value_size = 8 * leaves.len()` and `refs` all false, writing one 8-byte word per leaf
+(zero-extending a 32-bit scalar, bitcasting a float or pointer), which matches the C backend's
+`em_box_value`; reading a box back unboxes it. Array elements stay boxed in both C and LLVM
+(`inline_array_elements` is false until E2's element layout is shared with the C runtime).
+The C backend's `inline_functions` heuristic stays a C-specific hint; LLVM relies on its own
+inliner.
 
 In the WASM and C backends, the result of a function passed to an operation with type parameters of
 its own (`start[A]` of `Tasks`) stays boxed as well: the operation has one implementation, which

@@ -10,7 +10,7 @@ pure fn half32(n: UInt) -> UInt
 fn step(x: Int) -> Int { (x * 37 + 11) % 1009 - 500 }
 
 fn main() {
-  n = Int64.to_int(UInt.to_int64(half32(80000)))
+  n = Int64.to_int(UInt.to_int64(half32(2000000)))
   a = Array.map(Array.from_list(List.range(0, n)), step)
   b = Array.map(a, |x| x * x)
   c = Array.sort(b)

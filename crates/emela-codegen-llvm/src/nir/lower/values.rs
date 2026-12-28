@@ -4,7 +4,7 @@
 //! ABI needs one heap reference (a list head, an enum payload, a closure capture, `Any`, an array
 //! element, a suspension frame, ...), [`Lowerer::box_agg`] allocates a box whose descriptor has
 //! `value_size = 8 * leaves.len()` and `refs` all false, and writes one 8-byte word per leaf at
-//! `+16 + 8 * i` (a 32-bit scalar is zero-extended, a float or pointer bitcast, matching the C
+//! `SLOT_OFFSET + 8 * i` (a 32-bit scalar is zero-extended, a float or pointer bitcast, matching the C
 //! backend's `em_box_value`). [`Lowerer::unbox_agg`] reads those words back.
 
 use emela_core::TypeId;
@@ -20,7 +20,7 @@ impl<'m> Lowerer<'m> {
         let agg = self.values.get(id);
         let n = agg.slots();
         self.statics.desc(DescKey {
-            kind: 0,
+            kind: emela_runtime_c::abi::EM_KIND_FIELDS,
             nfields: n,
             tag: 0,
             enum_id: -1,
@@ -70,7 +70,7 @@ impl<'m> Lowerer<'m> {
             cx.fb.store(
                 Scalar::I64,
                 Value::Local(obj),
-                16 + i as i64 * 8,
+                layout::slot_offset(i as i64),
                 Value::Local(w),
             );
         }
@@ -84,7 +84,9 @@ impl<'m> Lowerer<'m> {
         let n = leaves.len();
         let mut out = Vec::with_capacity(n);
         for (i, &s) in leaves.iter().enumerate() {
-            let w = cx.fb.load(Scalar::I64, boxed, 16 + i as i64 * 8);
+            let w = cx
+                .fb
+                .load(Scalar::I64, boxed, layout::slot_offset(i as i64));
             out.push(Value::Local(self.word_to_leaf(cx, Value::Local(w), s)));
         }
         cx.fb.agg(id, out)
@@ -102,7 +104,7 @@ impl<'m> Lowerer<'m> {
         let n = leaves.len();
         let mut out = Vec::with_capacity(n);
         for (i, &s) in leaves.iter().enumerate() {
-            let w = fb.load(Scalar::I64, boxed, 16 + i as i64 * 8);
+            let w = fb.load(Scalar::I64, boxed, layout::slot_offset(i as i64));
             let leaf = match s {
                 Scalar::I32 => fb.convert(Scalar::I32, Value::Local(w)),
                 Scalar::F64 => fb.bitcast(Scalar::F64, Value::Local(w)),
@@ -169,7 +171,9 @@ impl<'m> Lowerer<'m> {
             // A field of a boxed enum or tuple is a box of the value (E1 step 5): `index` is
             // the slot in the base object, not a field of `dst`'s layout.
             let p = Value::Local(cx.v(base));
-            let boxed = cx.fb.load(Scalar::Ptr, p, 16 + index as i64 * 8);
+            let boxed = cx
+                .fb
+                .load(Scalar::Ptr, p, layout::slot_offset(index as i64));
             let unboxed = self.unbox_agg(cx, id, Value::Local(boxed));
             cx.fb.op(vec![cx.v(dst)], Op::Copy(Value::Local(unboxed)));
         }

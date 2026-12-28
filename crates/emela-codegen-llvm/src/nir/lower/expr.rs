@@ -7,6 +7,7 @@ use emela_core::{FiberOp, KernelOp, Type, TypeId};
 use emela_lir::{Callee, Const, PrimOp, PrimTy, RuntimeOp, Value as LirValue, enum_repr};
 
 use super::*;
+use emela_runtime_c::abi;
 
 impl<'m> Lowerer<'m> {
     pub(super) fn value(&mut self, cx: &mut Cx<'_>, dst: Option<VarId>, value: &LirValue) {
@@ -53,7 +54,7 @@ impl<'m> Lowerer<'m> {
                 }
                 let def = &self.core().enums[ctor.enum_id];
                 let key = DescKey {
-                    kind: 0,
+                    kind: abi::EM_KIND_FIELDS,
                     nfields: args.len(),
                     tag: ctor.variant as u32,
                     enum_id: if def.error {
@@ -102,7 +103,7 @@ impl<'m> Lowerer<'m> {
                     return;
                 }
                 // Every heap aggregate has `slots[index]`.
-                let v = self.load(cx, repr, p, 16 + *index as i64 * 8);
+                let v = self.load(cx, repr, p, layout::slot_offset(*index as i64));
                 cx.fb.op(vec![cx.v(d)], Op::Copy(Value::Local(v)));
             }
             LirValue::Tag(v) => {
@@ -123,7 +124,7 @@ impl<'m> Lowerer<'m> {
                     return;
                 }
                 let desc = self.statics.desc(DescKey {
-                    kind: 0,
+                    kind: abi::EM_KIND_FIELDS,
                     nfields: elems.len(),
                     tag: 0,
                     enum_id: -1,
@@ -181,12 +182,14 @@ impl<'m> Lowerer<'m> {
                 if let Some(d) = dst {
                     let p = Value::Local(cx.v(*v));
                     if let Some(id) = self.values.agg(f.vars[d].ty) {
-                        let boxed = cx.fb.load(crate::nir::Scalar::Ptr, p, 16);
+                        let boxed = cx
+                            .fb
+                            .load(crate::nir::Scalar::Ptr, p, layout::slot_offset(0));
                         let l = self.unbox_agg(cx, id, Value::Local(boxed));
                         cx.fb.op(vec![cx.v(d)], Op::Copy(Value::Local(l)));
                     } else {
                         let r = f.vars[d].repr;
-                        let l = self.load(cx, r, p, 16);
+                        let l = self.load(cx, r, p, layout::slot_offset(0));
                         cx.fb.op(vec![cx.v(d)], Op::Copy(Value::Local(l)));
                     }
                 }
@@ -194,7 +197,7 @@ impl<'m> Lowerer<'m> {
             LirValue::ListTail(v) => {
                 if let Some(d) = dst {
                     let p = Value::Local(cx.v(*v));
-                    let l = cx.fb.load(Scalar::Ptr, p, 24);
+                    let l = cx.fb.load(Scalar::Ptr, p, layout::slot_offset(1));
                     cx.fb.op(vec![cx.v(d)], Op::Copy(Value::Local(l)));
                 }
             }
@@ -218,7 +221,7 @@ impl<'m> Lowerer<'m> {
                 let name = crate::nir::names::display_name(&self.lir().functions[*function].name)
                     .to_owned();
                 let desc = self.statics.desc(DescKey {
-                    kind: 0,
+                    kind: abi::EM_KIND_FIELDS,
                     nfields: args.len() + 1,
                     tag: 0,
                     enum_id: -1,
@@ -235,14 +238,16 @@ impl<'m> Lowerer<'m> {
                 if let Some(d) = dst {
                     let p = Value::Local(cx.v(*env));
                     if let Some(id) = self.values.agg(f.vars[d].ty) {
-                        let boxed =
-                            cx.fb
-                                .load(crate::nir::Scalar::Ptr, p, 16 + (*index + 1) as i64 * 8);
+                        let boxed = cx.fb.load(
+                            crate::nir::Scalar::Ptr,
+                            p,
+                            layout::slot_offset(*index as i64 + 1),
+                        );
                         let l = self.unbox_agg(cx, id, Value::Local(boxed));
                         cx.fb.op(vec![cx.v(d)], Op::Copy(Value::Local(l)));
                     } else {
                         let repr = f.vars[d].repr;
-                        let l = self.load(cx, repr, p, 16 + (*index + 1) as i64 * 8);
+                        let l = self.load(cx, repr, p, layout::slot_offset(*index as i64 + 1));
                         cx.fb.op(vec![cx.v(d)], Op::Copy(Value::Local(l)));
                     }
                 }
@@ -294,7 +299,7 @@ impl<'m> Lowerer<'m> {
                 let mut refs = vec![false];
                 refs.extend(std::iter::repeat_n(true, ops.len()));
                 let desc = self.statics.desc(DescKey {
-                    kind: 0,
+                    kind: abi::EM_KIND_FIELDS,
                     nfields: refs.len(),
                     tag: 0,
                     enum_id: -1,
@@ -335,7 +340,7 @@ impl<'m> Lowerer<'m> {
                         // allocate a temporary heap block of `n` words and drop it after the call.
                         let n = a.len();
                         let desc = self.statics.desc(DescKey {
-                            kind: 0,
+                            kind: abi::EM_KIND_FIELDS,
                             nfields: n,
                             tag: 0,
                             enum_id: -1,
@@ -356,13 +361,13 @@ impl<'m> Lowerer<'m> {
                             cx.fb.store(
                                 Scalar::I64,
                                 Value::Local(parts),
-                                16 + i as i64 * 8,
+                                layout::slot_offset(i as i64),
                                 Value::Local(w),
                             );
                         }
                         // `em_string_concat` takes a plain `const em_ref *` array (no em_hdr),
                         // so pass the address of the block's first slot.
-                        let sixteen = cx.fb.i64(16);
+                        let sixteen = cx.fb.i64(abi::SLOT_OFFSET as i64);
                         let parts_ptr = cx.fb.ptr_add(Value::Local(parts), Value::Local(sixteen));
                         let cnt = cx.fb.i64(n as i64);
                         let r = self.ext_word(
@@ -445,12 +450,18 @@ impl<'m> Lowerer<'m> {
                     } else {
                         // An `Any` box holds a box of the value in slot 0.
                         let p = match val {
-                            Value::Local(l) => {
-                                cx.fb.load(crate::nir::Scalar::Ptr, Value::Local(l), 16)
-                            }
+                            Value::Local(l) => cx.fb.load(
+                                crate::nir::Scalar::Ptr,
+                                Value::Local(l),
+                                layout::slot_offset(0),
+                            ),
                             _ => {
                                 let l = cx.fb.copy(Ty::Ptr, val);
-                                cx.fb.load(crate::nir::Scalar::Ptr, Value::Local(l), 16)
+                                cx.fb.load(
+                                    crate::nir::Scalar::Ptr,
+                                    Value::Local(l),
+                                    layout::slot_offset(0),
+                                )
                             }
                         };
                         self.unbox_agg(cx, id, Value::Local(p))
@@ -473,7 +484,9 @@ impl<'m> Lowerer<'m> {
                             cx.fb.op(vec![cx.v(d)], Op::Copy(Value::Local(r)));
                         } else {
                             let p = Value::Local(cx.v(*v));
-                            let l = cx.fb.load(layout::word_scalar(to), p, 16);
+                            let l = cx
+                                .fb
+                                .load(layout::word_scalar(to), p, layout::slot_offset(0));
                             let l = if to == Repr::Ref {
                                 cx.fb.bitcast(Scalar::Ptr, Value::Local(l))
                             } else {
@@ -484,7 +497,7 @@ impl<'m> Lowerer<'m> {
                     }
                     (Repr::I32 | Repr::I64 | Repr::F64, Repr::I32 | Repr::I64 | Repr::F64) => {
                         let l = self.word(cx, &Operand::Var(*v));
-                        let out = self.load(cx, to, Value::Local(l), 0);
+                        let out = super::entry::word_to_repr(&mut cx.fb, to, Value::Local(l));
                         cx.fb.op(vec![cx.v(d)], Op::Copy(Value::Local(out)));
                     }
                     _ => self.internal(format!("a conversion from a value in {}", f.name)),
@@ -681,7 +694,12 @@ impl<'m> Lowerer<'m> {
         cx.fb.op(vec![cx.v(d)], Op::Copy(Value::Local(obj)));
         let mut slot = 0;
         if let Some(first) = first {
-            cx.fb.store(Scalar::I64, Value::Local(obj), 16, first);
+            cx.fb.store(
+                Scalar::I64,
+                Value::Local(obj),
+                layout::slot_offset(0),
+                first,
+            );
             slot = 1;
         }
         for a in args {
@@ -689,7 +707,7 @@ impl<'m> Lowerer<'m> {
             cx.fb.store(
                 Scalar::I64,
                 Value::Local(obj),
-                16 + slot * 8,
+                layout::slot_offset(slot as i64),
                 Value::Local(w),
             );
             slot += 1;
@@ -793,7 +811,7 @@ impl<'m> Lowerer<'m> {
                 let closure = cx.fb.load(
                     Scalar::Ptr,
                     Value::Local(cx.v(*handler)),
-                    16 + (*op + 1) as i64 * 8,
+                    layout::slot_offset(*op as i64 + 1),
                 );
                 let fnptr = self.ext_word(cx, "em_nrt_closure_fn", vec![Value::Local(closure)]);
                 let rets = sig.ret_count();

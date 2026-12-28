@@ -1,8 +1,8 @@
-; The hot paths of the fixed Emela C runtime (emela_runtime.h static inline bodies and
-; emela_native_rt.c), expressed directly as LLVM IR functions private to the emitted module.
-; The slow paths stay in emela_runtime.c as external calls. All layout constants match
-; emela-runtime-c::abi and emela_runtime.h (em_hdr: rc +0, aux +4, desc +8, slots +16;
-; em_desc: kind +0, nfields +4, tag +8, enum_id +12; em_const: state +0, value +8, ref +16).
+; The hot paths of the fixed Emela C runtime (the static inline helpers of emela_runtime.h),
+; expressed directly as LLVM IR functions private to the emitted module. The slow paths stay in
+; emela_runtime.c as external calls. All layout constants match emela-runtime-c::abi and
+; emela_runtime.h (em_hdr: rc +0, aux +4, desc +8, slots +16; em_desc: kind +0, nfields +4,
+; tag +8, enum_id +12; em_const: state +0, value +8, ref +16).
 
 @em_bins = external global [31 x ptr], align 8
 @em_live = external global i64, align 8
@@ -18,9 +18,6 @@ declare void @em_free_block(ptr) nounwind cold
 declare zeroext i1 @em_const_enter_slow(ptr, ptr) nounwind
 declare ptr @em_array_own_copy(ptr) nounwind
 declare i32 @em_float_to_int_defect(double) nounwind cold
-declare i32 @em_float_ceil(double) nounwind
-declare i32 @em_float_round(double) nounwind
-declare i32 @em_float_truncate(double) nounwind
 
 define i32 @emela_rt_suspending() willreturn alwaysinline nounwind readonly {
 entry:
@@ -151,37 +148,7 @@ store i32 0, ptr %s2, align 4
 store ptr %desc, ptr %p3, align 8
   ret ptr %cell
 fresh:
-  %le = icmp ule i64 %nslots, 30
-  br i1 %le, label %kind_check, label %slow, !prof !{!"branch_weights", i32 16, i32 1}
-kind_check:
-  %kind = load i32, ptr %desc, align 8
-  %is_fields = icmp eq i32 %kind, 0
-  br i1 %is_fields, label %nfields_check, label %slow, !prof !{!"branch_weights", i32 16, i32 1}
-nfields_check:
-%p4 = getelementptr inbounds i8, ptr %desc, i64 4
-%nfields = load i32, ptr %p4, align 4
-  %nslots32 = trunc i64 %nslots to i32
-  %fits = icmp eq i32 %nfields, %nslots32
-  br i1 %fits, label %bin_addr, label %slow, !prof !{!"branch_weights", i32 16, i32 1}
-bin_addr:
-  %bin = getelementptr inbounds [31 x ptr], ptr @em_bins, i64 0, i64 %nslots
-  %o = load ptr, ptr %bin, align 8
-  %empty = icmp eq ptr %o, null
-  br i1 %empty, label %slow, label %pop, !prof !{!"branch_weights", i32 1, i32 8}
-pop:
-  %next = load ptr, ptr %o, align 8
-  store ptr %next, ptr %bin, align 8
-  store i32 1, ptr %o, align 8
-%s3 = getelementptr inbounds i8, ptr %o, i64 4
-store i32 0, ptr %s3, align 4
-%p5 = getelementptr inbounds i8, ptr %o, i64 8
-store ptr %desc, ptr %p5, align 8
-  %live0 = load i64, ptr @em_live, align 8
-  %live1 = add i64 %live0, 1
-  store i64 %live1, ptr @em_live, align 8
-  ret ptr %o
-slow:
-  %r = call ptr @em_alloc_slow(ptr %desc, i64 %nslots) nounwind
+  %r = call ptr @emela_rt_alloc(ptr %desc, i64 %nslots) nounwind
   ret ptr %r
 }
 
@@ -221,34 +188,9 @@ done:
   ret void
 }
 
-define i32 @emela_rt_const_enter(ptr %c, ptr %out) nounwind alwaysinline {
-entry:
-  %state = load i32, ptr %c, align 8
-  %ready = icmp eq i32 %state, 2
-  br i1 %ready, label %fast, label %slow, !prof !{!"branch_weights", i32 16, i32 1}
-fast:
-%p6 = getelementptr inbounds i8, ptr %c, i64 8
-%w = load i64, ptr %p6, align 8
-  store i64 %w, ptr %out, align 8
-%p7 = getelementptr inbounds i8, ptr %c, i64 16
-%isref = load i8, ptr %p7, align 1
-  %doref = icmp ne i8 %isref, 0
-  br i1 %doref, label %dup, label %done, !prof !{!"branch_weights", i32 16, i32 1}
-dup:
-  %p = inttoptr i64 %w to ptr
-  call void @emela_rt_dup(ptr %p)
-  br label %done
-slow:
-  %s = call zeroext i1 @em_const_enter_slow(ptr %c, ptr %out) nounwind
-  %s32 = zext i1 %s to i32
-  br label %done
-done:
-  %res = phi i32 [ 0, %fast ], [ 0, %dup ], [ %s32, %slow ]
-  ret i32 %res
-}
-
 define { i64, i64 } @emela_rt_const_enter_pair(ptr %c) alwaysinline nounwind {
 entry:
+  %tmp = alloca i64, align 8
   %state = load i32, ptr %c, align 8
   %ready = icmp eq i32 %state, 2
   br i1 %ready, label %fast, label %slow, !prof !{!"branch_weights", i32 16, i32 1}
@@ -268,7 +210,6 @@ ret_fast:
   %r1 = insertvalue { i64, i64 } %r0, i64 0, 1
   ret { i64, i64 } %r1
 slow:
-  %tmp = alloca i64, align 8
   %s = call zeroext i1 @em_const_enter_slow(ptr %c, ptr %tmp) nounwind
   %w2 = load i64, ptr %tmp, align 8
   %s64 = zext i1 %s to i64
@@ -338,26 +279,6 @@ define ptr @emela_rt_host_get(ptr %o) willreturn alwaysinline nounwind readonly 
   ret ptr %h
 }
 
-define i32 @emela_rt_iadd(i32 %a, i32 %b) nounwind alwaysinline {
-  %r = add i32 %a, %b
-  ret i32 %r
-}
-
-define i32 @emela_rt_isub(i32 %a, i32 %b) nounwind alwaysinline {
-  %r = sub i32 %a, %b
-  ret i32 %r
-}
-
-define i32 @emela_rt_imul(i32 %a, i32 %b) nounwind alwaysinline {
-  %r = mul i32 %a, %b
-  ret i32 %r
-}
-
-define i32 @emela_rt_ineg(i32 %a) nounwind alwaysinline {
-  %r = sub i32 0, %a
-  ret i32 %r
-}
-
 define i32 @emela_rt_idiv(i32 %a, i32 %b) nounwind alwaysinline {
   %m1 = icmp eq i32 %b, -1
   %safe = select i1 %m1, i32 1, i32 %b
@@ -373,26 +294,6 @@ define i32 @emela_rt_irem(i32 %a, i32 %b) nounwind alwaysinline {
   %q = srem i32 %a, %safe
   %r = select i1 %m1, i32 0, i32 %q
   ret i32 %r
-}
-
-define i64 @emela_rt_ladd(i64 %a, i64 %b) nounwind alwaysinline {
-  %r = add i64 %a, %b
-  ret i64 %r
-}
-
-define i64 @emela_rt_lsub(i64 %a, i64 %b) nounwind alwaysinline {
-  %r = sub i64 %a, %b
-  ret i64 %r
-}
-
-define i64 @emela_rt_lmul(i64 %a, i64 %b) nounwind alwaysinline {
-  %r = mul i64 %a, %b
-  ret i64 %r
-}
-
-define i64 @emela_rt_lneg(i64 %a) nounwind alwaysinline {
-  %r = sub i64 0, %a
-  ret i64 %r
 }
 
 define i64 @emela_rt_ldiv(i64 %a, i64 %b) nounwind alwaysinline {
@@ -412,7 +313,7 @@ define i64 @emela_rt_lrem(i64 %a, i64 %b) nounwind alwaysinline {
   ret i64 %r
 }
 
-define i32 @emela_rt_bytes_get_or(ptr %b, i32 %index, i32 %d) nounwind alwaysinline {
+define i32 @emela_rt_bytes_get_or(ptr %b, i32 %index, i32 %d) willreturn alwaysinline nounwind readonly {
 entry:
   %neg = icmp slt i32 %index, 0
   br i1 %neg, label %def, label %len, !prof !{!"branch_weights", i32 1, i32 8}
@@ -552,19 +453,4 @@ in_range:
 defect:
   %d = call i32 @em_float_to_int_defect(double %x) nounwind
   ret i32 %d
-}
-
-define i32 @emela_rt_float_ceil(double %x) nounwind inlinehint {
-  %r = call i32 @em_float_ceil(double %x) nounwind
-  ret i32 %r
-}
-
-define i32 @emela_rt_float_round(double %x) nounwind inlinehint {
-  %r = call i32 @em_float_round(double %x) nounwind
-  ret i32 %r
-}
-
-define i32 @emela_rt_float_truncate(double %x) nounwind inlinehint {
-  %r = call i32 @em_float_truncate(double %x) nounwind
-  ret i32 %r
 }

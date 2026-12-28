@@ -29,8 +29,11 @@
 //!   excludes multi-leaf results crossing the one-word resume channel, cell contents and their
 //!   subtree, and every operand or result that crosses a reference-shaped position of that
 //!   flattened ABI, iterating to a fixed point over flattened calls.
-//! - **LLVM** ([`Options::llvm`]) is the starting configuration for the direct LLVM backend: no
-//!   `pad32`, inline array elements enabled, cell contents and word results excluded.
+//! - **LLVM** ([`Options::llvm`]) holds eligible values as spans of typed scalar SSA leaves (no
+//!   `pad32`, no inline array elements), excludes cell subtrees, word results, fixed C-ABI
+//!   signatures (scheduler, roots, externals, constants and error shows), suspending results and
+//!   destinations that cannot produce a value, and propagates exclusions through calls. See
+//!   [`emela_lir::analysis::values`] for the whole-module rules.
 //!
 //! [`all_scalar`] is the pure predicate for E2 inline array elements: a non-empty tuple or
 //! single-variant record of scalar fields with no nested aggregates, ignoring module-wide
@@ -80,11 +83,13 @@ pub struct Options {
     /// C: an `I32` leaf is a 4-byte member plus 4 bytes of padding, so every field is 8-byte
     /// aligned. WASM and LLVM give an `I32` local its own typed leaf without padding.
     pub pad32: bool,
-    /// Whether an all-scalar aggregate may be stored inline as an array element (E2 / LLVM).
+    /// Whether an all-scalar aggregate may be stored inline as an array element (E2).
     pub inline_array_elements: bool,
     /// The functions the entry calls directly before any IR body; their signatures are not
     /// flattened by a local-only ABI.
     pub roots: Vec<FnId>,
+    /// The scheduler callback functions, whose C ABI is fixed by the runtime.
+    pub scheduler: Vec<FnId>,
     /// Exclude arguments of builtins, fiber and runtime operations whose values cross as words or
     /// references (`CellNew`/`CellSet` in C, primitive/builtin arguments in WASM).
     pub exclude_builtin_args: bool,
@@ -101,6 +106,19 @@ pub struct Options {
     /// WASM: exclude every operand and result crossing a reference-shaped position of the
     /// flattened local-only ABI, and iterate to a fixed point over flattened calls.
     pub exclude_reference_positions: bool,
+    /// LLVM: exclude the signature types of scheduler callbacks, roots, externals, constants and
+    /// error `show` functions, whose calling convention is fixed by the C ABI.
+    pub exclude_boxed_signatures: bool,
+    /// LLVM: exclude the result type of every suspending function (resumed through a frame).
+    pub exclude_suspends_result: bool,
+    /// LLVM: exclude the destination type of a statement that cannot produce a by-value aggregate
+    /// (`on_suspend` or a value other than a constructor, read, call or `Any` conversion).
+    pub exclude_non_agg_results: bool,
+    /// LLVM: exclude operands as the direct LLVM lowering shifts them to `em_word` or reference
+    /// arguments, and iterate exclusions through call parameter types.
+    pub exclude_llvm_operands: bool,
+    /// LLVM: propagate excluded or unlayoutable call parameter types to the argument's own type.
+    pub propagate_call_param_exclusions: bool,
 }
 
 impl Options {
@@ -110,12 +128,18 @@ impl Options {
             pad32: true,
             inline_array_elements: false,
             roots: Vec::new(),
+            scheduler: Vec::new(),
             exclude_builtin_args: true,
             exclude_suspending_multi_leaf: false,
             exclude_root_signatures: false,
             exclude_word_results: true,
             exclude_cell_subtree: false,
             exclude_reference_positions: false,
+            exclude_boxed_signatures: false,
+            exclude_suspends_result: false,
+            exclude_non_agg_results: false,
+            exclude_llvm_operands: false,
+            propagate_call_param_exclusions: false,
         }
     }
 
@@ -125,27 +149,39 @@ impl Options {
             pad32: false,
             inline_array_elements: false,
             roots: roots.to_vec(),
+            scheduler: Vec::new(),
             exclude_builtin_args: true,
             exclude_suspending_multi_leaf: true,
             exclude_root_signatures: true,
             exclude_word_results: false,
             exclude_cell_subtree: true,
             exclude_reference_positions: true,
+            exclude_boxed_signatures: false,
+            exclude_suspends_result: false,
+            exclude_non_agg_results: false,
+            exclude_llvm_operands: false,
+            propagate_call_param_exclusions: false,
         }
     }
 
-    /// Starting configuration for the LLVM backend (to be tuned as the direct lowering lands).
-    pub fn llvm() -> Self {
+    /// The LLVM backend: flat scalar SSA leaves, fixed C-ABI boundaries kept boxed.
+    pub fn llvm(roots: &[FnId], scheduler: &[FnId]) -> Self {
         Options {
             pad32: false,
-            inline_array_elements: true,
-            roots: Vec::new(),
-            exclude_builtin_args: true,
+            inline_array_elements: false,
+            roots: roots.to_vec(),
+            scheduler: scheduler.to_vec(),
+            exclude_builtin_args: false,
             exclude_suspending_multi_leaf: false,
             exclude_root_signatures: false,
             exclude_word_results: true,
             exclude_cell_subtree: true,
             exclude_reference_positions: false,
+            exclude_boxed_signatures: true,
+            exclude_suspends_result: true,
+            exclude_non_agg_results: true,
+            exclude_llvm_operands: true,
+            propagate_call_param_exclusions: true,
         }
     }
 }
@@ -484,6 +520,34 @@ fn excluded(m: &Module, options: &Options) -> FxHashSet<TypeId> {
         }
     }
 
+    // The fixed C-ABI signatures (scheduler callbacks, entry roots, externals, constants and
+    // error shows) cannot flatten a by-value aggregate across the boundary.
+    if options.exclude_boxed_signatures {
+        let error_shows: FxHashSet<FnId> = m.error_shows.iter().map(|&(_, show)| show).collect();
+        for (id, f) in m.functions.iter() {
+            if options.roots.contains(&id)
+                || options.scheduler.contains(&id)
+                || f.external.is_some()
+                || f.constant
+                || error_shows.contains(&id)
+            {
+                for &p in &f.params {
+                    out.insert(f.vars[p].ty);
+                }
+                out.insert(f.ret);
+            }
+        }
+    }
+
+    // A suspending function is resumed through a frame, so its result type cannot flatten.
+    if options.exclude_suspends_result {
+        for (_, f) in m.functions.iter() {
+            if f.suspends {
+                out.insert(f.ret);
+            }
+        }
+    }
+
     // A suspending operation may come back to its caller through the one-word resume channel.
     if options.exclude_suspending_multi_leaf {
         for (_, effect) in core.effects.iter() {
@@ -528,6 +592,15 @@ fn excluded(m: &Module, options: &Options) -> FxHashSet<TypeId> {
             {
                 out.insert(f.vars[*d].ty);
             }
+            // The direct LLVM lowering keeps a value by value only when its producer can build
+            // it into SSA leaves: a constructor, a field/element read, a call or an `Any`
+            // conversion. A suspension landing or any other producer needs a reference.
+            if options.exclude_non_agg_results
+                && let Some(d) = dst
+                && (on_suspend.is_some() || !can_produce_agg(value))
+            {
+                out.insert(f.vars[*d].ty);
+            }
             // A word comes back from a fiber operation, a runtime operation and a suspension; none
             // of them can hold a value.
             if options.exclude_word_results {
@@ -566,8 +639,64 @@ fn excluded(m: &Module, options: &Options) -> FxHashSet<TypeId> {
             }
             if options.exclude_reference_positions {
                 excluded_wasm_operands(m, f, value, &flat, &mut out);
+            } else if options.exclude_llvm_operands {
+                excluded_llvm_operands(m, f, value, &mut out);
             } else if options.exclude_builtin_args {
                 excluded_c_operands(m, f, value, &mut out);
+            }
+        }
+    }
+
+    // LLVM: a call passes a parameter as a boxed reference when the parameter type has no
+    // layout, so the argument's own type must be boxed too. Repeat to a fixed point.
+    if options.propagate_call_param_exclusions {
+        loop {
+            let mut extra = FxHashSet::default();
+            let mut probe = Values {
+                core,
+                layouts: Vec::new(),
+                nested: Vec::new(),
+                of: FxHashMap::default(),
+                excluded: out.clone(),
+                building: FxHashSet::default(),
+                options: options.clone(),
+            };
+            for (_, f) in m.functions.iter() {
+                for (_, stmt) in f.stmts.iter() {
+                    let Stmt::Let {
+                        value: Value::Call { callee, args, .. },
+                        ..
+                    } = stmt
+                    else {
+                        continue;
+                    };
+                    let params: Vec<TypeId> = match callee {
+                        Callee::Direct(g) => m.functions[*g]
+                            .params
+                            .iter()
+                            .map(|&p| m.functions[*g].vars[p].ty)
+                            .collect(),
+                        Callee::Indirect(c) => match core.ty(f.vars[*c].ty) {
+                            Type::Fn(ft) => ft.params.clone(),
+                            _ => Vec::new(),
+                        },
+                        Callee::Op { effect, op, .. } => {
+                            core.effects[*effect].ops[*op].params.clone()
+                        }
+                    };
+                    for (a, &p) in args.iter().zip(&params) {
+                        if (out.contains(&p) || probe.layout(p).is_none())
+                            && let Operand::Var(v) = a
+                        {
+                            extra.insert(f.vars[*v].ty);
+                        }
+                    }
+                }
+            }
+            let before = out.len();
+            out.extend(extra);
+            if out.len() == before {
+                break;
             }
         }
     }
@@ -618,6 +747,70 @@ fn excluded(m: &Module, options: &Options) -> FxHashSet<TypeId> {
         }
     }
     out
+}
+
+/// A value the direct LLVM lowering can produce as a by-value aggregate in SSA leaves.
+fn can_produce_agg(value: &Value) -> bool {
+    matches!(
+        value,
+        Value::Make { .. }
+            | Value::Tuple(_)
+            | Value::Field { .. }
+            | Value::TupleGet { .. }
+            | Value::ListHead(_)
+            | Value::EnvGet { .. }
+            | Value::Coerce(_)
+            | Value::Call { .. }
+            | Value::Const(Const::Unit)
+    )
+}
+
+/// The direct LLVM lowering's operand exclusions: values that cross as `em_word` or references
+/// in runtime operations, cells, polymorphic operations and primitive/builtin arguments.
+fn excluded_llvm_operands(m: &Module, f: &Function, value: &Value, out: &mut FxHashSet<TypeId>) {
+    let core = &m.core;
+    let mark_subtree_var = |o: &Operand, out: &mut FxHashSet<TypeId>| {
+        if let Operand::Var(v) = o {
+            mark_subtree(core, f.vars[*v].ty, out);
+        }
+    };
+    match value {
+        Value::Fiber { args, .. } | Value::Runtime { args, .. } => {
+            for a in args {
+                mark_subtree_var(a, out);
+            }
+        }
+        Value::Builtin {
+            op: Builtin::CellNew | Builtin::CellSet,
+            args,
+        } => {
+            for a in args {
+                mark_subtree_var(a, out);
+            }
+        }
+        Value::Call {
+            callee: Callee::Op { effect, op, .. },
+            args,
+            ..
+        } if core.effects[*effect].ops[*op].type_params > 0 => {
+            for a in args {
+                mark_subtree_var(a, out);
+                if let Operand::Var(v) = a
+                    && let Type::Fn(ft) = core.ty(f.vars[*v].ty)
+                {
+                    out.insert(ft.ret);
+                }
+            }
+        }
+        Value::Prim { args, .. } | Value::Builtin { args, .. } => {
+            for a in args {
+                if let Operand::Var(v) = a {
+                    out.insert(f.vars[*v].ty);
+                }
+            }
+        }
+        _ => {}
+    }
 }
 
 /// The C backend's argument exclusions (word-shaped operations, cells and polymorphic ops).
@@ -789,7 +982,7 @@ mod tests {
 
     #[test]
     fn c_wasm_and_llvm_share_the_leaf_layout() {
-        for options in [Options::c(), Options::wasm(&[]), Options::llvm()] {
+        for options in [Options::c(), Options::wasm(&[]), Options::llvm(&[], &[])] {
             let (values, ty) = values_of(emela_core::Module::new(), options.clone());
             let i = values.index(ty).expect("a by-value tuple");
             let l = values.get(i);
@@ -813,7 +1006,7 @@ mod tests {
     fn c_pads_and_wasm_does_not() {
         assert!(Options::c().pad32);
         assert!(!Options::wasm(&[]).pad32);
-        assert!(!Options::llvm().pad32);
+        assert!(!Options::llvm(&[], &[]).pad32);
     }
 
     #[test]

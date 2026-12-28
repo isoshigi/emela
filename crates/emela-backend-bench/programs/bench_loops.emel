@@ -19,7 +19,7 @@ fn hot(n: Int) -> Int {
 }
 
 fn main() {
-  n = Int64.to_int(UInt.to_int64(half32(40000)))
+  n = Int64.to_int(UInt.to_int64(half32(70000000)))
   loop go(r: 0, acc: 0) {
     if r >= 10 { acc } else { go(r + 1, acc + hot(n)) }
   }

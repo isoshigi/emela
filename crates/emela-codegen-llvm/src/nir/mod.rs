@@ -1,4 +1,5 @@
-//! Private low-level native IR and its lowering from `emela_lir::Module` (`Stage::RefCounted`).
+//! Private SSA intermediate representation (formerly the shared `emela-nir` crate) and its
+//! lowering from `emela_lir::Module` (`Stage::RefCounted`).
 //!
 //! This is the direct lowering of the verified Heap IR into a typed, CFG-based IR with explicit
 //! C-ABI calls and ELF data objects, plus the static runtime layout (descriptors, static objects,

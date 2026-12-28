@@ -1,6 +1,6 @@
 //! Lowers a verified SSA [`crate::nir::Module`] to LLVM IR.
 //!
-//! Each NIR SSA local maps directly to an LLVM SSA value: parameters to function parameters,
+//! Each SSA-IR local maps directly to an LLVM SSA value: parameters to function parameters,
 //! each instruction result to its emitted value, and each `Op::Phi` to an LLVM `phi` at the start
 //! of its block. No `alloca`s or `mem2reg` are needed.
 

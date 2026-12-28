@@ -26,7 +26,7 @@ fn sum(t: Tree, acc: Int) -> Int {
 }
 
 fn main() {
-  n = Int64.to_int(UInt.to_int64(half32(6000)))
+  n = Int64.to_int(UInt.to_int64(half32(40000)))
   loop go(i: 0, t: Leaf) {
     if i >= n { print("#{sum(t, 0)}") }
     else { go(i + 1, insert(t, (i * 37 + 11) % (n * 3))) }

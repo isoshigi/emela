@@ -6,6 +6,8 @@
 
 use crate::nir::{DataBuilder, DataId, FuncId, Linkage, Module, Scalar, Symbol};
 use emela_lir::Repr;
+use emela_runtime_c::abi;
+
 use rustc_hash::FxHashMap;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -64,7 +66,7 @@ impl<'a> Statics<'a> {
             return d;
         }
         let string_desc = self.desc(DescKey {
-            kind: 1,
+            kind: abi::EM_KIND_STRING,
             nfields: 0,
             tag: 0,
             enum_id: -1,
@@ -81,6 +83,7 @@ impl<'a> Statics<'a> {
             b.i32(0);
             b.i32(0);
             b.reloc8(Symbol::Data(string_desc), 0);
+            debug_assert_eq!(b.len(), abi::SLOT_OFFSET);
             b.word(bytes.len() as i64);
             b.raw(bytes);
             b.u8(0);
@@ -90,7 +93,7 @@ impl<'a> Statics<'a> {
         sym
     }
 
-    /// The descriptor `em_d{n}` for `key` (the `em_desc` struct of `emela_runtime.h`: 56 bytes).
+    /// The descriptor `em_d{n}` for `key` (the `em_desc` struct of `emela_runtime.h`).
     pub fn desc(&mut self, key: DescKey) -> DataId {
         if let Some(&d) = self.descs.get(&key) {
             return d;
@@ -120,7 +123,7 @@ impl<'a> Statics<'a> {
             b.i32(key.value_size as i32);
             b.i32(0); // padding before `fin`
             b.word(0); // fin
-            debug_assert_eq!(b.len(), 56);
+            debug_assert_eq!(b.len(), abi::DESC_SIZE);
             b.finish()
         });
         self.descs.insert(key, sym);
@@ -152,7 +155,7 @@ impl<'a> Statics<'a> {
         }
         let n = self.closures.len();
         let desc = self.desc(DescKey {
-            kind: 0,
+            kind: abi::EM_KIND_FIELDS,
             nfields: 1,
             tag: 0,
             enum_id: -1,
@@ -174,18 +177,18 @@ impl<'a> Statics<'a> {
         sym
     }
 
-    /// A `em_const` cell (40 bytes, `state = 0`).
+    /// A `em_const` cell (`state = 0`).
     pub fn const_cell(&mut self, index: usize, name: &str, is_ref: bool) -> DataId {
         let name_data = self.cstr(name.as_bytes());
         let mut b = DataBuilder::new(format!("em_c{index}"), Linkage::Internal, 8);
         b.i32(0);
         b.i32(0);
-        b.word(0); // em_word value
-        b.u8(u8::from(is_ref)); // bool ref
+        b.word(0); // em_word value at CONST_VALUE_OFFSET
+        b.u8(u8::from(is_ref)); // bool ref at CONST_REF_OFFSET
         b.pad_to(8);
-        b.word(0); // em_ref defect
+        b.word(0); // em_ref defect at CONST_DEFECT_OFFSET
         b.reloc8(Symbol::Data(name_data), 0);
-        debug_assert_eq!(b.len(), 40);
+        debug_assert_eq!(b.len(), abi::CONST_SIZE);
         self.m.add_data(b.finish())
     }
 
@@ -195,6 +198,11 @@ impl<'a> Statics<'a> {
         b.opt_reloc8(init, 0);
         self.m.add_data(b.finish())
     }
+}
+
+/// The byte offset of slot `slot` of a heap object (`em_hdr` plus `slot` 8-byte `em_word`s).
+pub(crate) fn slot_offset(slot: i64) -> i64 {
+    abi::SLOT_OFFSET as i64 + slot * abi::SLOT_SIZE as i64
 }
 
 /// The ABI scalar for storing a value of representation `repr` in an `em_word` slot.

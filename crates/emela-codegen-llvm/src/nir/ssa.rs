@@ -1,6 +1,6 @@
 //! SSA construction for the variable-based CFG produced by [`crate::nir::lower`].
 //!
-//! The shared lowerer describes LIR variables as NIR locals that may be assigned several times
+//! The lowerer describes LIR variables as SSA-IR locals that may be assigned several times
 //! (loop `recur`, `if`/`switch` merges, defect/failure landings, state-machine resume blocks).
 //! [`construct`] converts each such function to SSA form: pruned dominance-frontier phi insertion,
 //! followed by dominator-tree renaming so that every local has exactly one definition dominated by
@@ -11,8 +11,8 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use crate::nir::{Block, BlockId, Const, Function, Inst, LocalId, Op, Term, Ty, Value};
 
 /// Returns the blocks of an SSA function in dominator-tree preorder, starting at `f.entry`, with
-/// any unreachable blocks last. Both backends lower blocks in this order so that every dominating
-/// definition is lowered before its uses (NIR block indices need not follow dominator order).
+/// any unreachable blocks last. The LLVM lowering emits blocks in this order so that every
+/// dominating definition is lowered before its uses (block indices need not follow dominator order).
 pub fn dom_preorder(f: &Function) -> Vec<BlockId> {
     let n = f.blocks.len();
     if n == 0 {
@@ -50,7 +50,7 @@ pub fn dom_preorder(f: &Function) -> Vec<BlockId> {
             children[idom[b] as usize].push(b as BlockId);
         }
     }
-    // The verifier does not check uses in unreachable blocks, but both backends still emit them.
+    // The verifier does not check uses in unreachable blocks, but the lowering still emits them.
     // Visit the reachable dominator tree before the unreachable blocks attached by the fake entry
     // edges, so a definition in reachable code is always lowered before an unreachable use.
     children[f.entry as usize].sort_by_key(|&b| !reachable[b as usize]);

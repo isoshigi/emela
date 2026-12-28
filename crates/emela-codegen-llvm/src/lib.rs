@@ -123,7 +123,22 @@ pub fn emit(
     scheduler: &[emela_lir::FnId],
     options: &EmitOptions,
 ) -> Result<Vec<u8>, EmitError> {
-    emit_inner(lir, entry, scheduler, options).map(|(object, _)| object)
+    emit_output(lir, entry, scheduler, options).map(|out| out.object)
+}
+
+/// [`emit`] returning the object together with the bundled and host C files the program's
+/// external functions refer to.
+pub fn emit_output(
+    lir: &emela_lir::Module,
+    entry: &Run,
+    scheduler: &[emela_lir::FnId],
+    options: &EmitOptions,
+) -> Result<LlvmOutput, EmitError> {
+    emit_inner(lir, entry, scheduler, options).map(|(object, output)| LlvmOutput {
+        object,
+        bundled: output.bundled,
+        host_files: output.host_files,
+    })
 }
 
 fn emit_inner(
@@ -161,20 +176,21 @@ fn emit_inner(
     if std::env::var_os("EMELA_LLVM_DUMP_PRE").is_some() {
         eprintln!("{}", llvm_module.print_to_string().to_string());
     }
-    if let Some(passes) = options.opt.pass_pipeline() {
-        llvm_module
-            .run_passes(
-                passes,
-                &machine,
-                inkwell::passes::PassBuilderOptions::create(),
-            )
-            .map_err(|e| internal(format!("LLVM pass pipeline `{passes}` failed: {e}")))?;
-        llvm_module.verify().map_err(|e| {
-            internal(format!(
-                "LLVM module verification after `{passes}` failed: {e}"
-            ))
-        })?;
-    }
+    // At `OptLevel::None` no optimisation pipeline runs, but `globaldce` removes unreferenced
+    // private runtime shims and internal functions from the object without optimising code.
+    let passes = options.opt.pass_pipeline().unwrap_or("globaldce");
+    llvm_module
+        .run_passes(
+            passes,
+            &machine,
+            inkwell::passes::PassBuilderOptions::create(),
+        )
+        .map_err(|e| internal(format!("LLVM pass pipeline `{passes}` failed: {e}")))?;
+    llvm_module.verify().map_err(|e| {
+        internal(format!(
+            "LLVM module verification after `{passes}` failed: {e}"
+        ))
+    })?;
 
     if std::env::var_os("EMELA_LLVM_DUMP").is_some() {
         eprintln!("{}", llvm_module.print_to_string().to_string());
@@ -207,6 +223,17 @@ pub fn compile_with_lir(
     optimize: bool,
     lir_options: emela_lir::opt::Options,
 ) -> Result<LlvmOutput, Vec<Error>> {
+    compile_with_options(core, entry, optimize, lir_options, EmitOptions::default())
+}
+
+/// [`compile_with_lir`] with the LLVM optimisation level chosen by `options`.
+pub fn compile_with_options(
+    core: &emela_core::Module,
+    entry: &Entry,
+    optimize: bool,
+    lir_options: emela_lir::opt::Options,
+    options: EmitOptions,
+) -> Result<LlvmOutput, Vec<Error>> {
     let prepared = emela_lir::prepare::prepare_with_check(
         core,
         entry,
@@ -216,16 +243,11 @@ pub fn compile_with_lir(
         },
         emela_runtime_c::check::unsupported,
     )?;
-    let (object, output) = emit_inner(
+    emit_output(
         &prepared.lir,
         &prepared.entry,
         &prepared.scheduler,
-        &EmitOptions::default(),
+        &options,
     )
-    .map_err(|e| vec![Error::new(ErrorKind::Internal, e.to_string())])?;
-    Ok(LlvmOutput {
-        object,
-        bundled: output.bundled,
-        host_files: output.host_files,
-    })
+    .map_err(|e| vec![Error::new(ErrorKind::Internal, e.to_string())])
 }

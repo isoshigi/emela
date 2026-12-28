@@ -86,6 +86,7 @@ impl RunOut {
 #[derive(Debug, Clone)]
 struct Row {
     program: String,
+    group: &'static str,
     backend: String,
     compile_ms: f64,
     link_ms: f64,
@@ -234,58 +235,79 @@ fn print_table(rows: &[Row], extra_header: &str) {
     }
     println!(
         "\nCompile times: best of {ITERATIONS}; execution: median of {ITERATIONS} process runs \
-         (`EMELA_LEAK_CHECK=1`). Process startup dominates short programs."
+         (`EMELA_LEAK_CHECK=1`). Process startup dominates short corpus programs."
     );
 }
 
-/// Geometric mean of `backend / C` ratios across all programs that have a C baseline.
+/// Geometric mean of `backend / C` ratios per program group (compute workloads, corpus,
+/// synthetic) across all programs that have a C baseline.
 fn print_summary(rows: &[Row]) {
-    let mut order: Vec<String> = Vec::new();
-    let mut ratios: std::collections::BTreeMap<String, Vec<(f64, f64)>> =
-        std::collections::BTreeMap::new();
-    for program in rows
-        .iter()
-        .map(|r| r.program.as_str())
-        .collect::<std::collections::BTreeSet<_>>()
-    {
-        let program_rows: Vec<&Row> = rows.iter().filter(|r| r.program == program).collect();
-        let c = program_rows.iter().find(|r| r.is_c);
-        let Some(c) = c else { continue };
-        let (c_compile, c_exec) = (c.compile_ms, c.exec_ms);
-        if c_compile <= 0.0 || c_exec <= 0.0 {
-            continue;
-        }
-        for row in program_rows {
-            if !order.contains(&row.backend) {
-                order.push(row.backend.clone());
-            }
-            if !row.is_c {
-                ratios
-                    .entry(row.backend.clone())
-                    .or_default()
-                    .push((row.compile_ms / c_compile, row.exec_ms / c_exec));
-            }
+    println!("\n## Ratio vs C (`cc -O2`, geometric mean over programs)\n");
+    let mut groups: Vec<&str> = Vec::new();
+    for row in rows {
+        if !groups.contains(&row.group) {
+            groups.push(row.group);
         }
     }
-    let geomean = |xs: &[f64]| {
-        xs.iter()
-            .copied()
-            .product::<f64>()
-            .powf(1.0 / xs.len() as f64)
-    };
-    println!("\n## Ratio vs C (`cc -O2`, geometric mean over programs)\n");
-    println!("| Backend | Compile / C | Exec / C |");
-    println!("|---|---:|---:|");
-    for backend in order {
-        let Some(rs) = ratios.get(&backend) else {
-            continue;
+    for group in groups {
+        let heading = match group {
+            "workload" => "### Compute-intensive workloads",
+            "corpus" => "### Corpus programs (startup-dominated; compile and size reference)",
+            "synthetic" => "### Synthetic LIR",
+            other => other,
         };
-        println!(
-            "| {} | {:.2}x | {:.2}x |",
-            backend,
-            geomean(&rs.iter().map(|(c, _)| *c).collect::<Vec<_>>()),
-            geomean(&rs.iter().map(|(_, e)| *e).collect::<Vec<_>>())
-        );
+        let group_rows: Vec<&Row> = rows.iter().filter(|r| r.group == group).collect();
+        let mut order: Vec<String> = Vec::new();
+        let mut ratios: std::collections::BTreeMap<String, Vec<(f64, f64)>> =
+            std::collections::BTreeMap::new();
+        for program in group_rows
+            .iter()
+            .map(|r| r.program.as_str())
+            .collect::<std::collections::BTreeSet<_>>()
+        {
+            let program_rows: Vec<&&Row> =
+                group_rows.iter().filter(|r| r.program == program).collect();
+            let c = program_rows.iter().find(|r| r.is_c);
+            let Some(c) = c else { continue };
+            let (c_compile, c_exec) = (c.compile_ms, c.exec_ms);
+            if c_compile <= 0.0 || c_exec <= 0.0 {
+                continue;
+            }
+            for row in program_rows {
+                if !order.contains(&row.backend) {
+                    order.push(row.backend.clone());
+                }
+                if !row.is_c {
+                    ratios
+                        .entry(row.backend.clone())
+                        .or_default()
+                        .push((row.compile_ms / c_compile, row.exec_ms / c_exec));
+                }
+            }
+        }
+        if ratios.is_empty() {
+            continue;
+        }
+        let geomean = |xs: &[f64]| {
+            xs.iter()
+                .copied()
+                .product::<f64>()
+                .powf(1.0 / xs.len() as f64)
+        };
+        println!("{}\n", heading);
+        println!("| Backend | Compile / C | Exec / C |");
+        println!("|---|---:|---:|");
+        for backend in order {
+            let Some(rs) = ratios.get(&backend) else {
+                continue;
+            };
+            println!(
+                "| {} | {:.2}x | {:.2}x |",
+                backend,
+                geomean(&rs.iter().map(|(c, _)| *c).collect::<Vec<_>>()),
+                geomean(&rs.iter().map(|(_, e)| *e).collect::<Vec<_>>())
+            );
+        }
     }
 }
 
@@ -476,6 +498,7 @@ fn synthetic() {
 
     let mut rows = vec![Row {
         program: "synthetic".into(),
+        group: "synthetic",
         backend: "C baseline (cc -O2)".into(),
         compile_ms: ms(c_compile),
         link_ms: ms(c_link),
@@ -512,6 +535,7 @@ fn synthetic() {
         let (exec, got) = run_five(&exe, Some(&c_result));
         rows.push(Row {
             program: "synthetic".into(),
+            group: "synthetic",
             backend: label.into(),
             compile_ms: ms(compile),
             link_ms: ms(link_t),
@@ -648,6 +672,13 @@ fn real_programs() {
             }
         };
         let stem = format!("p{idx}_{}", safe_stem(name));
+        let group: &'static str = if path.starts_with(&bench_dir) {
+            "workload"
+        } else if path.starts_with(&corpus) {
+            "corpus"
+        } else {
+            "other"
+        };
         let src = std::fs::read_to_string(&path)
             .unwrap_or_else(|e| panic!("{}: {e}", path.display()))
             .replace(
@@ -674,16 +705,29 @@ fn real_programs() {
         prepare_times.push(ms(prepare_t));
         lir_counts.push(prepared.lir.functions.len());
 
-        // The `compile*` API yields the bundled and host C sources shared by both backends.
-        // Called once (outside the measured columns) only to collect those C assets.
-        let llvm_out = emela_codegen_llvm::compile_with_lir(
-            &core,
-            &emela_codegen_llvm::Entry::Main,
-            true,
-            lir_options,
-        )
-        .unwrap_or_else(|e| panic!("{}: LLVM compile: {e:?}", path.display()));
-        let extra = extra_objects(dir.path(), &llvm_out.bundled, &llvm_out.host_files, &stem);
+        // Emit every LLVM optimisation level first; the first output also carries the bundled and
+        // host C sources both backends link (no separate `compile_with_lir` call is needed).
+        let mut llvm_emitted = Vec::new();
+        for (label, opt) in LLVM_OPTS {
+            let tag: String = label
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric())
+                .collect();
+            let (compile, out) = time(ITERATIONS, || {
+                emela_codegen_llvm::emit_output(
+                    &prepared.lir,
+                    &prepared.entry,
+                    &prepared.scheduler,
+                    &emela_codegen_llvm::EmitOptions { opt },
+                )
+                .unwrap_or_else(|e| panic!("{name}/{label}: emit: {e:?}"))
+            });
+            let obj = dir.path().join(format!("{stem}_{tag}.o"));
+            std::fs::write(&obj, &out.object).unwrap();
+            llvm_emitted.push((label, ms(compile), obj, out));
+        }
+        let first = &llvm_emitted[0].3;
+        let extra = extra_objects(dir.path(), &first.bundled, &first.host_files, &stem);
         let extra_refs: Vec<&Path> = extra.iter().map(PathBuf::as_path).collect();
 
         let mut program_rows: Vec<Row> = Vec::new();
@@ -699,6 +743,7 @@ fn real_programs() {
             let (exec, got) = run_five(&exe, expected.as_ref());
             program_rows.push(Row {
                 program: name.clone(),
+                group,
                 backend: label.to_owned(),
                 compile_ms: compile_t,
                 link_ms: ms(link_t),
@@ -714,23 +759,8 @@ fn real_programs() {
             got
         };
 
-        for (label, opt) in LLVM_OPTS {
-            let tag: String = label
-                .chars()
-                .filter(|c| c.is_ascii_alphanumeric())
-                .collect();
-            let (compile, bytes) = time(ITERATIONS, || {
-                emela_codegen_llvm::emit(
-                    &prepared.lir,
-                    &prepared.entry,
-                    &prepared.scheduler,
-                    &emela_codegen_llvm::EmitOptions { opt },
-                )
-                .unwrap_or_else(|e| panic!("{name}/{label}: emit: {e:?}"))
-            });
-            let obj = dir.path().join(format!("{stem}_{tag}.o"));
-            std::fs::write(&obj, &bytes).unwrap();
-            let _ = run_one(label, ms(compile), &obj, bytes.len(), false);
+        for (label, compile, obj, out) in &llvm_emitted {
+            let _ = run_one(label, *compile, obj, out.object.len(), false);
         }
 
         // C baseline: Core → C source (`emela_codegen_c::compile_with_lir`) → `cc -O2 -c`.

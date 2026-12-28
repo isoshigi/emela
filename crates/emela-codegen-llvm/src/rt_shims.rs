@@ -1,9 +1,9 @@
 //! Links the LLVM IR hot paths of the fixed runtime into the emitted module.
 //!
-//! [`SHIMS_IR`] defines the `static inline` functions of `emela_runtime.h` and the entry points of
-//! `emela_native_rt.c` as private functions in the same LLVM module as the program. Calls to
-//! `em_nrt_*` are resolved to those private definitions by `lower::declare_all`, so the emitted
-//! object has no `em_nrt_*` external calls; only slow paths stay in `emela_runtime.c`.
+//! [`SHIMS_IR`] defines the hot paths of the `static inline` functions of `emela_runtime.h` as
+//! private functions in the same LLVM module as the program. Calls to `em_nrt_*` are resolved to
+//! those private definitions by `lower::declare_all`, so the emitted object has no `em_nrt_*`
+//! external calls; only slow paths stay in `emela_runtime.c`.
 
 use inkwell::context::Context;
 use inkwell::memory_buffer::MemoryBuffer;
@@ -34,4 +34,104 @@ pub(super) fn link_shims<'ctx>(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SHIMS_IR;
+    use emela_runtime_c::abi;
+
+    /// The hand-written LLVM IR layout constants must not drift from `emela_runtime_c::abi`
+    /// (the runtime header declarations).
+    #[test]
+    fn shims_ir_matches_the_runtime_abi() {
+        let text = std::str::from_utf8(SHIMS_IR).unwrap();
+        for (what, fragment) in [
+            (
+                "bin count",
+                format!("@em_bins = external global [{} x ptr]", abi::EM_BIN_COUNT),
+            ),
+            (
+                "bin max",
+                format!("icmp ule i64 %nslots, {}", abi::EM_BIN_MAX),
+            ),
+            (
+                "const ready",
+                format!("icmp eq i32 %state, {}", abi::CONST_READY),
+            ),
+            (
+                "rc offset",
+                format!("load i32, ptr %o, align {}", abi::RC_OFFSET + 8),
+            ),
+            (
+                "const state",
+                format!("load i32, ptr %c, align {}", abi::CONST_STATE_OFFSET + 8),
+            ),
+            (
+                "aux offset",
+                format!("getelementptr inbounds i8, ptr %o, i64 {}", abi::AUX_OFFSET),
+            ),
+            (
+                "desc offset",
+                format!(
+                    "getelementptr inbounds i8, ptr %o, i64 {}",
+                    abi::DESC_OFFSET
+                ),
+            ),
+            (
+                "desc nfields",
+                format!(
+                    "getelementptr inbounds i8, ptr %desc, i64 {}",
+                    abi::DESC_NFIELDS_OFFSET
+                ),
+            ),
+            (
+                "desc tag",
+                format!(
+                    "getelementptr inbounds i8, ptr %desc, i64 {}",
+                    abi::DESC_TAG_OFFSET
+                ),
+            ),
+            (
+                "desc enum_id",
+                format!(
+                    "getelementptr inbounds i8, ptr %desc, i64 {}",
+                    abi::DESC_ENUM_ID_OFFSET
+                ),
+            ),
+            (
+                "const value",
+                format!(
+                    "getelementptr inbounds i8, ptr %c, i64 {}",
+                    abi::CONST_VALUE_OFFSET
+                ),
+            ),
+            (
+                "const ref",
+                format!(
+                    "getelementptr inbounds i8, ptr %c, i64 {}",
+                    abi::CONST_REF_OFFSET
+                ),
+            ),
+            (
+                "slot 0",
+                format!(
+                    "getelementptr inbounds i8, ptr %c, i64 {}",
+                    abi::SLOT_OFFSET
+                ),
+            ),
+            (
+                "slot 1",
+                format!(
+                    "getelementptr inbounds i8, ptr %c, i64 {}",
+                    abi::SLOT_OFFSET + abi::SLOT_SIZE
+                ),
+            ),
+        ] {
+            assert!(
+                text.contains(&fragment),
+                "rt_shims.ll is missing the {what} fragment `{fragment}`"
+            );
+        }
+    }
 }

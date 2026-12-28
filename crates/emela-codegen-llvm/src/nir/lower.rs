@@ -1,9 +1,8 @@
-//! LIR (`Stage::RefCounted`) → NIR lowering.
+//! LIR (`Stage::RefCounted`) → internal SSA intermediate representation lowering.
 //!
-//! This is the single lowering shared by the native backends. It follows the same rules as the C
-//! emitter for `values=false` (all aggregates are heap references), but expresses the result as
-//! typed NIR instructions, basic blocks and data objects: no C syntax, no C-specific by-value
-//! struct layout, no program-specific C glue.
+//! This lowers the Heap IR into the LLVM backend's private typed SSA IR (basic blocks, instructions
+//! and data objects) with the shared Layer 6 by-value representation. It is not shared with the C
+//! or WASM emitters: no C syntax, no C-specific by-value struct layout, no program-specific C glue.
 
 mod builtin;
 mod entry;
@@ -178,7 +177,7 @@ struct Lowerer<'m> {
     host_files: Vec<String>,
     cleanup: Option<FuncId>,
     error_shows: FxHashMap<emela_core::EnumId, FuncId>,
-    /// The Layer 6 by-value layouts shared by both native backends.
+    /// The Layer 6 by-value layouts from the shared `emela_lir` analysis.
     values: Values<'m>,
     /// Owned `String.append` + `Drop` pairs shared by the C and LLVM backends.
     owned_appends: OwnedAppends,
@@ -389,8 +388,7 @@ impl<'m> Lowerer<'m> {
     ) -> Vec<LocalId> {
         let e = self.ext(name);
         let sig = self.statics.module().externs[e as usize].sig.clone();
-        let rets = sig.ret_count();
-        let dst: Vec<LocalId> = (0..rets).map(|_| fb.local(sig.ret)).collect();
+        let dst = ret_locals(fb, sig.ret);
         fb.call(dst.clone(), Callee::Extern(e), sig, args);
         dst
     }
@@ -1034,7 +1032,9 @@ impl<'m> Lowerer<'m> {
         }
         rest.sort_unstable();
         for slot in rest {
-            let p = cx.fb.load(crate::nir::Scalar::Ptr, v, 16 + slot as i64 * 8);
+            let p = cx
+                .fb
+                .load(crate::nir::Scalar::Ptr, v, layout::slot_offset(slot as i64));
             self.ext_void(cx, "em_nrt_drop", vec![Value::Local(p)]);
         }
         match unpack.cell {
@@ -1074,7 +1074,7 @@ impl<'m> Lowerer<'m> {
         let mut refs = vec![false, false, true];
         refs.extend(edge.saved.iter().map(|&v| f.vars[v].repr == Repr::Ref));
         let desc = self.statics.desc(DescKey {
-            kind: 0,
+            kind: emela_runtime_c::abi::EM_KIND_FIELDS,
             nfields: refs.len(),
             tag: 0,
             enum_id: -1,
@@ -1114,7 +1114,7 @@ impl<'m> Lowerer<'m> {
             cx.fb.store(
                 crate::nir::Scalar::I64,
                 Value::Local(fr),
-                40 + i as i64 * 8,
+                layout::slot_offset(3 + i as i64),
                 Value::Local(w),
             );
         }
@@ -1162,13 +1162,17 @@ pub(super) fn is_machine(f: &LirFunction) -> bool {
         })
 }
 
+/// The destination locals of a call returning `ty`: two `I64` locals for the two integer
+/// registers of `em_bytes` (`Ty::Pair`), none for `Void`, and one local of `ty` otherwise.
+pub(super) fn ret_locals(fb: &mut FunctionBuilder, ty: Ty) -> Vec<LocalId> {
+    match ty {
+        Ty::Void => Vec::new(),
+        Ty::Pair => (0..2).map(|_| fb.local(Ty::I64)).collect(),
+        _ => vec![fb.local(ty)],
+    }
+}
+
 /// The runtime's constant for a representation (`EM_REPR_*` in `emela_runtime.h`).
 pub(crate) fn repr_code(r: Repr) -> i32 {
-    match r {
-        Repr::Void => 0,
-        Repr::I32 => 1,
-        Repr::I64 => 2,
-        Repr::F64 => 3,
-        Repr::Ref => 4,
-    }
+    emela_runtime_c::abi::repr_code(r) as i32
 }

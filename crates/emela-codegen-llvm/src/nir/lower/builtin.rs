@@ -5,6 +5,7 @@ use emela_core::{Builtin, Type};
 use emela_lir::{Const, Operand, Repr};
 
 use super::*;
+use emela_runtime_c::abi;
 
 impl<'m> Lowerer<'m> {
     pub(super) fn builtin(
@@ -117,13 +118,13 @@ impl<'m> Lowerer<'m> {
                 a[0]
             }
             Builtin::ArraySet => {
-                let refs = self.elem_refs(cx, &args[0]);
+                let is_ref = self.elem_is_ref(f, &args[0]);
                 let w = match args.get(2) {
                     Some(value) => self.word(cx, value),
                     None => cx.fb.i64(0),
                 };
                 match dst {
-                    Some(d) if refs == 0 => {
+                    Some(d) if !is_ref => {
                         let owned =
                             self.ext_word(cx, "em_nrt_array_owned_at", vec![v(a[0]), v(a[1])]);
                         let zero = cx.fb.i32(0);
@@ -206,7 +207,8 @@ impl<'m> Lowerer<'m> {
                 cx.fb.br_if(v(is_def), defect_b, next_b);
                 cx.fb.at(defect_b);
                 // `slots[0]` of the array holds its length; offset 0 is the object header's rc.
-                cx.fb.store(Scalar::I64, v(arr), 16, v(i));
+                cx.fb
+                    .store(Scalar::I64, v(arr), layout::slot_offset(0), v(i));
                 self.ext_void(cx, "em_nrt_drop", vec![v(arr)]);
                 cx.fb.br(end_b);
                 cx.fb.at(next_b);
@@ -370,14 +372,15 @@ impl<'m> Lowerer<'m> {
                 let desc_v = Value::Local(cx.fb.ins(Ty::Ptr, Op::AddrOfExtern(desc_id)));
                 let one = cx.fb.i64(1);
                 let cell = self.ext_word(cx, "em_nrt_alloc", vec![desc_v, v(one)]);
-                cx.fb.store(Scalar::I64, v(cell), 16, v(w));
+                cx.fb
+                    .store(Scalar::I64, v(cell), layout::slot_offset(0), v(w));
                 cx.fb.op(vec![cx.v(d)], Op::Copy(v(cell)));
                 return;
             }
             Builtin::CellGet => {
                 let Some(d) = dst else { return };
                 let repr = f.vars[d].repr;
-                let l = self.load(cx, repr, v(a[0]), 16);
+                let l = self.load(cx, repr, v(a[0]), layout::slot_offset(0));
                 if repr == Repr::Ref {
                     self.ext_void(cx, "em_nrt_dup", vec![v(l)]);
                 }
@@ -387,15 +390,17 @@ impl<'m> Lowerer<'m> {
                 let Some(value) = args.get(1) else { return };
                 match Self::operand_repr(f, value) {
                     Repr::Ref => {
-                        let old = cx.fb.load(Scalar::Ptr, v(a[0]), 16);
+                        let old = cx.fb.load(Scalar::Ptr, v(a[0]), layout::slot_offset(0));
                         let w = self.word(cx, value);
-                        cx.fb.store(Scalar::I64, v(a[0]), 16, v(w));
+                        cx.fb
+                            .store(Scalar::I64, v(a[0]), layout::slot_offset(0), v(w));
                         self.ext_void(cx, "em_nrt_drop", vec![v(old)]);
                     }
                     Repr::Void => {}
                     _ => {
                         let w = self.word(cx, value);
-                        cx.fb.store(Scalar::I64, v(a[0]), 16, v(w));
+                        cx.fb
+                            .store(Scalar::I64, v(a[0]), layout::slot_offset(0), v(w));
                     }
                 }
                 return;
@@ -417,15 +422,15 @@ impl<'m> Lowerer<'m> {
         }
     }
 
-    /// Address of 0-based element `index` of an `em_word` array: `arr + slots[1 + index]`,
-    /// i.e. `arr + 16 + (index + 1) * 8` (slot 0 holds the length).
+    /// Address of 0-based element `index` of an `em_word` array: `arr + slots[1 + index]`
+    /// (slot 0 holds the length).
     fn array_elem_ptr(&mut self, cx: &mut Cx<'_>, arr: Value, index: Value) -> LocalId {
         let one = cx.fb.i64(1);
         let pos = cx.fb.int_bin(IntBinOp::Add, Scalar::I64, index, one);
-        let eight = cx.fb.i64(8);
-        let off = cx.fb.int_bin(IntBinOp::Mul, Scalar::I64, pos, eight);
-        let sixteen = cx.fb.i64(16);
-        let off = cx.fb.int_bin(IntBinOp::Add, Scalar::I64, off, sixteen);
+        let slot_size = cx.fb.i64(abi::SLOT_SIZE as i64);
+        let off = cx.fb.int_bin(IntBinOp::Mul, Scalar::I64, pos, slot_size);
+        let slots_base = cx.fb.i64(abi::SLOT_OFFSET as i64);
+        let off = cx.fb.int_bin(IntBinOp::Add, Scalar::I64, off, slots_base);
         cx.fb.ptr_add(arr, off)
     }
 
@@ -453,12 +458,17 @@ impl<'m> Lowerer<'m> {
         }
     }
 
-    /// Whether an array's elements are references (0 or 1), from the element type.
-    fn elem_refs(&mut self, cx: &mut Cx<'_>, arr: &Operand) -> LocalId {
-        let refs = match self.core().ty(Self::operand_ty(cx.f, arr)) {
+    /// Whether an array's elements are references, from the element type.
+    fn elem_is_ref(&self, f: &emela_lir::Function, arr: &Operand) -> bool {
+        match self.core().ty(Self::operand_ty(f, arr)) {
             Type::Array(elem) => self.lir_repr(*elem) == Repr::Ref,
             _ => false,
-        };
+        }
+    }
+
+    /// The element-is-reference flag as an `i32` argument of the runtime helpers.
+    fn elem_refs(&mut self, cx: &mut Cx<'_>, arr: &Operand) -> LocalId {
+        let refs = self.elem_is_ref(cx.f, arr);
         cx.fb.i32(i32::from(refs))
     }
 

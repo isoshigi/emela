@@ -226,6 +226,10 @@ pub fn compile_with_wasm_options(
     lir_options: emela_lir::opt::Options,
     options: WasmOptions,
 ) -> Result<WasmOutput, Vec<WasmError>> {
+    // WASM keeps its own preparation instead of `emela_lir::prepare::prepare_with_check` because
+    // an HTTP service selects the `wasi:http` export root and `Run::Service`/`WasmOptions` are
+    // WASM-specific. The shared pieces (`emela_lir::from_core`, `to_heap_with_options`,
+    // `analysis::reach`, `emela_runtime_c::check::unsupported`) stay in `emela_lir` / the runtime.
     let service = matches!(entry, Entry::Main) && core.http_service;
     let roots: Vec<FnId> = match entry {
         // An HTTP service starts from the fn `@entry(Http.serve)` made: its `wasm` export is

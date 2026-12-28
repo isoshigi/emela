@@ -27,7 +27,7 @@ fn product(a: Array[Float], b: Array[Float], n: Int) -> Array[Float] {
 }
 
 fn main() {
-  n = Int64.to_int(UInt.to_int64(half32(180)))
+  n = Int64.to_int(UInt.to_int64(half32(1440)))
   a = Array.map(Array.from_list(List.range(0, n * n)), |i| Float.from_int(i % 17) + 0.5)
   b = Array.map(Array.from_list(List.range(0, n * n)), |i| Float.from_int(i % 13) + 0.25)
   c = product(a, b, n)

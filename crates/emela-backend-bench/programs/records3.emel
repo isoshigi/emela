@@ -12,10 +12,10 @@ fn step(p: Vec3, k: Float) -> Vec3 {
 }
 
 fn main() {
-  n = Int64.to_int(UInt.to_int64(half32(120000)))
+  n = Int64.to_int(UInt.to_int64(half32(60000000)))
   loop go(i: 0, p: Vec3(1.0, 0.5, -0.25), acc: 0.0) {
     if i >= n { print("#{acc} #{p.x} #{p.y} #{p.z}") } else {
-      q = step(p, 0.999)
+      q = step(p, 0.5)
       go(i + 1, q, acc + q.x + q.y + q.z)
     }
   }

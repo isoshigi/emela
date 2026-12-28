@@ -8,6 +8,7 @@ use emela_lir::{Function as LirFunction, Repr};
 
 use super::*;
 use crate::nir::abi::{self, Bits, CHostTy};
+use emela_runtime_c::abi::EM_HOST_UNIT;
 
 impl<'m> Lowerer<'m> {
     /// The `_sm` entry: when `em_fr != NULL`, restore the saved variables of the frame's state
@@ -31,7 +32,11 @@ impl<'m> Lowerer<'m> {
         let dispatch_b = fb.block();
         fb.br_if(Value::Local(has_fr), dispatch_b, body_entry);
         fb.at(dispatch_b);
-        let state = fb.load(crate::nir::Scalar::I32, fr, 24);
+        let state = fb.load(
+            crate::nir::Scalar::I32,
+            fr,
+            crate::nir::layout::slot_offset(1),
+        );
         let mut cases = Vec::new();
         let mut restore_blocks = Vec::new();
         for (r, &target) in resumes.iter().zip(blocks) {
@@ -59,7 +64,8 @@ impl<'m> Lowerer<'m> {
         for ((r, &b), &target) in resumes.iter().zip(&restore_blocks).zip(blocks) {
             fb.at(b);
             for (i, &(v, repr, agg)) in r.saved.iter().enumerate() {
-                let loaded = self.load_fb(fb, repr, fr, 40 + i as i64 * 8);
+                let loaded =
+                    self.load_fb(fb, repr, fr, crate::nir::layout::slot_offset(3 + i as i64));
                 let restored = if let Some(id) = agg {
                     self.unbox_agg_fb(fb, id, Value::Local(loaded))
                 } else {
@@ -168,6 +174,8 @@ impl<'m> Lowerer<'m> {
         );
         let end_b = fb.block();
         let eval_b = fb.block();
+        let out_word = fb.local(Ty::I64);
+        fb.op(vec![out_word], Op::Copy(Value::Local(entered[0])));
         let zero = fb.i64(0);
         let must_eval = fb.cmp(
             crate::nir::CmpOp::Ne,
@@ -190,9 +198,10 @@ impl<'m> Lowerer<'m> {
             leave_sig,
             vec![Value::Local(cell_p), Value::Local(w)],
         );
+        fb.op(vec![out_word], Op::Copy(Value::Local(w)));
         fb.br(end_b);
         fb.at(end_b);
-        let out_val = fb.load(crate::nir::Scalar::I64, Value::Local(cell_p), 8);
+        let out_val = out_word;
         match ret {
             Repr::Void => fb.ret(Vec::new()),
             Repr::F64 => {
@@ -305,7 +314,7 @@ impl<'m> Lowerer<'m> {
                 params: &[],
                 ret: Ty::Void,
                 bits: Bits::Direct,
-                task_kind: 0,
+                task_kind: EM_HOST_UNIT,
             })
         } else {
             match abi::c_ty(core, f.ret) {
@@ -334,7 +343,11 @@ impl<'m> Lowerer<'m> {
             .statics
             .module()
             .declare_extern(&host, host_sig.clone());
-        let done_b = fb.block();
+        // A String argument containing U+0000 sets a pending defect and `em_cstr` returns
+        // NULL. That abnormal path returns a dummy value directly without calling the host or
+        // converting an uninitialised result; only the normal path continues to the call.
+        let has_string = host_params.iter().any(|(_, t)| t.bits == Bits::String);
+        let err_b = has_string.then(|| fb.block());
         let mut args = Vec::new();
         for (i, (p, t)) in host_params.iter().enumerate() {
             let v = Value::Local(fb.param(i));
@@ -349,7 +362,7 @@ impl<'m> Lowerer<'m> {
                         Value::Local(null),
                     );
                     let cont = fb.block();
-                    fb.br_if(Value::Local(is_null), done_b, cont);
+                    fb.br_if(Value::Local(is_null), err_b.unwrap(), cont);
                     fb.at(cont);
                     args.push(Value::Local(c));
                 }
@@ -373,13 +386,17 @@ impl<'m> Lowerer<'m> {
                     let h = self.ext_word_fb(&mut fb, "em_nrt_host_get", vec![v]);
                     args.push(Value::Local(h));
                 }
-                Bits::Direct => match t.params[0] {
-                    Ty::I32 if f.vars[*p].repr == Repr::Ref => {
+                Bits::Direct => {
+                    if let Some(&ty) = t.params.first()
+                        && ty == Ty::I32
+                        && f.vars[*p].repr == Repr::Ref
+                    {
                         let b = fb.bitcast(crate::nir::Scalar::I32, v);
                         args.push(Value::Local(b));
+                    } else if !t.params.is_empty() {
+                        args.push(v);
                     }
-                    _ => args.push(v),
-                },
+                }
             }
         }
         let name_lit = self
@@ -405,17 +422,16 @@ impl<'m> Lowerer<'m> {
             args.push(Value::Local(task));
             fb.call(Vec::new(), Callee::Extern(he), host_sig, args);
             let w = self.ext_word_fb(&mut fb, "em_task_end", vec![Value::Local(task)]);
-            fb.br(done_b);
-            fb.at(done_b);
             self.ret_word(&mut fb, ret, Value::Local(w));
+            if let Some(eb) = err_b {
+                fb.at(eb);
+                self.ret_dummy(&mut fb, ret);
+            }
             self.define(id, fb);
             return;
         }
-        let rets = host_sig.ret_count();
-        let d: Vec<_> = (0..rets).map(|_| fb.local(host_sig.ret)).collect();
+        let d = super::ret_locals(&mut fb, host_sig.ret);
         fb.call(d.clone(), Callee::Extern(he), host_sig, args);
-        fb.br(done_b);
-        fb.at(done_b);
         match ret_ty.bits {
             Bits::String => {
                 let r = self.ext_word_fb(
@@ -451,6 +467,10 @@ impl<'m> Lowerer<'m> {
                 Repr::Void => fb.ret(Vec::new()),
                 _ => fb.ret(d.into_iter().map(Value::Local).collect()),
             },
+        }
+        if let Some(eb) = err_b {
+            fb.at(eb);
+            self.ret_dummy(&mut fb, ret);
         }
         self.define(id, fb);
     }
@@ -647,7 +667,7 @@ impl<'m> Lowerer<'m> {
                     params: &[],
                     ret: Ty::Void,
                     bits: Bits::Direct,
-                    task_kind: 0,
+                    task_kind: EM_HOST_UNIT,
                 })
             } else {
                 match abi::c_ty(core, f.ret) {
@@ -697,25 +717,25 @@ impl<'m> Lowerer<'m> {
             let mut strings = Vec::new();
             let done_b = tb.block();
             for (i, (_, t)) in params.iter().enumerate() {
-                let slot = Value::Local(tb.data(arg_slots[i][0]));
-                let extra = if t.bits == Bits::Bytes {
-                    Some(Value::Local(tb.data(arg_slots[i][1])))
-                } else {
-                    None
-                };
                 let name_val = Value::Local(tb.data(name_lit));
                 match t.bits {
                     Bits::String | Bits::Bytes => {
-                        let fn_name = if t.bits == Bits::String {
+                        let is_string = t.bits == Bits::String;
+                        let mut a = Vec::new();
+                        let data_slot = Value::Local(tb.data(arg_slots[i][0]));
+                        let data = tb.load(crate::nir::Scalar::Ptr, data_slot, 0);
+                        a.push(Value::Local(data));
+                        if !is_string {
+                            let len_slot = Value::Local(tb.data(arg_slots[i][1]));
+                            let len = tb.load(crate::nir::Scalar::I64, len_slot, 0);
+                            a.push(Value::Local(len));
+                        }
+                        a.push(name_val);
+                        let fn_name = if is_string {
                             "em_from_export_string"
                         } else {
                             "em_from_export_bytes"
                         };
-                        let mut a = vec![slot];
-                        if let Some(x) = extra {
-                            a.push(x);
-                        }
-                        a.push(name_val);
                         let s = self.ext_word_fb(&mut tb, fn_name, a);
                         let null = tb.null();
                         let is_null = tb.cmp(
@@ -724,31 +744,47 @@ impl<'m> Lowerer<'m> {
                             Value::Local(s),
                             Value::Local(null),
                         );
+                        let fail_b = tb.block();
                         let cont = tb.block();
-                        tb.br_if(Value::Local(is_null), done_b, cont);
-                        tb.at(cont);
-                        for earlier in &strings {
-                            self.ext_void_fb(&mut tb, "em_nrt_drop", vec![Value::Local(*earlier)]);
+                        tb.br_if(Value::Local(is_null), fail_b, cont);
+                        // On failure, release the arguments converted so far and leave the
+                        // thunk without calling the Emela function.
+                        tb.at(fail_b);
+                        for &earlier in &strings {
+                            self.ext_void_fb(&mut tb, "em_nrt_drop", vec![Value::Local(earlier)]);
                         }
+                        tb.br(done_b);
+                        tb.at(cont);
                         strings.push(s);
                         call_args.push(Value::Local(s));
                     }
                     Bits::Bool => {
                         let zero = tb.i32(0);
+                        let slot = Value::Local(tb.data(arg_slots[i][0]));
+                        let raw = tb.load(crate::nir::Scalar::I32, slot, 0);
                         let b = tb.cmp(
                             crate::nir::CmpOp::Ne,
                             crate::nir::Scalar::I32,
-                            slot,
+                            Value::Local(raw),
                             Value::Local(zero),
                         );
                         call_args.push(Value::Local(b));
                     }
                     Bits::Handle => {
-                        let h = self.ext_word_fb(&mut tb, "em_host_box", vec![slot]);
+                        let slot = Value::Local(tb.data(arg_slots[i][0]));
+                        let raw = tb.load(crate::nir::Scalar::Ptr, slot, 0);
+                        let h = self.ext_word_fb(&mut tb, "em_host_box", vec![Value::Local(raw)]);
                         call_args.push(Value::Local(h));
                     }
                     Bits::Direct => {
-                        let v = tb.load(ty_scalar(t.params[0]), slot, 0);
+                        let Some(&pty) = t.params.first() else {
+                            continue;
+                        };
+                        let Some(&slot) = arg_slots[i].first() else {
+                            continue;
+                        };
+                        let slot_p = Value::Local(tb.data(slot));
+                        let v = tb.load(ty_scalar(pty), slot_p, 0);
                         call_args.push(Value::Local(v));
                     }
                 }
@@ -770,39 +806,49 @@ impl<'m> Lowerer<'m> {
             tb.br_if(Value::Local(has_defect), done_b, after_b);
             tb.at(after_b);
             if !result_slots.is_empty() {
-                let w = word_from_ret(&mut tb, emela_lir::repr_of(core, f.ret), &r);
+                let result = Value::Local(r[0]);
                 let rs0 = Value::Local(tb.data(result_slots[0]));
                 let rs1 = result_slots.get(1).map(|&d| Value::Local(tb.data(d)));
                 match ret_ty.bits {
                     Bits::String => {
-                        let s =
-                            self.ext_word_fb(&mut tb, "em_to_export_string", vec![Value::Local(w)]);
+                        let s = self.ext_word_fb(&mut tb, "em_to_export_string", vec![result]);
                         tb.store(crate::nir::Scalar::Ptr, rs0, 0, Value::Local(s));
                     }
                     Bits::Bytes => {
-                        let p =
-                            self.ext_word_fb(&mut tb, "em_to_export_bytes", vec![Value::Local(w)]);
-                        let a = tb.load(crate::nir::Scalar::I64, Value::Local(p), 0);
-                        let b = tb.load(crate::nir::Scalar::I64, Value::Local(p), 8);
-                        tb.store(crate::nir::Scalar::I64, rs0, 0, Value::Local(a));
-                        tb.store(crate::nir::Scalar::I64, rs1.unwrap(), 0, Value::Local(b));
+                        let pair = self.ext_call_fb(&mut tb, "em_to_export_bytes", vec![result]);
+                        tb.store(crate::nir::Scalar::I64, rs0, 0, Value::Local(pair[0]));
+                        tb.store(
+                            crate::nir::Scalar::I64,
+                            rs1.unwrap(),
+                            0,
+                            Value::Local(pair[1]),
+                        );
                     }
                     Bits::Bool => {
                         let zero = tb.i32(0);
                         let b = tb.cmp(
                             crate::nir::CmpOp::Ne,
                             crate::nir::Scalar::I32,
-                            Value::Local(w),
+                            result,
                             Value::Local(zero),
                         );
                         tb.store(crate::nir::Scalar::I32, rs0, 0, Value::Local(b));
                     }
                     Bits::Handle => {
-                        let h = self.ext_word_fb(&mut tb, "em_nrt_host_get", vec![Value::Local(w)]);
+                        let h = self.ext_word_fb(&mut tb, "em_nrt_host_get", vec![result]);
                         tb.store(crate::nir::Scalar::Ptr, rs0, 0, Value::Local(h));
-                        self.ext_void_fb(&mut tb, "em_nrt_drop", vec![Value::Local(w)]);
+                        self.ext_void_fb(&mut tb, "em_nrt_drop", vec![result]);
                     }
-                    _ => tb.store(crate::nir::Scalar::I64, rs0, 0, Value::Local(w)),
+                    _ => {
+                        let scalar = match self.nir_ty(f.ret) {
+                            Ty::I32 => crate::nir::Scalar::I32,
+                            Ty::I64 => crate::nir::Scalar::I64,
+                            Ty::F64 => crate::nir::Scalar::F64,
+                            Ty::Ptr => crate::nir::Scalar::Ptr,
+                            _ => crate::nir::Scalar::I64,
+                        };
+                        tb.store(scalar, rs0, 0, result);
+                    }
                 }
             }
             tb.br(done_b);
@@ -850,7 +896,7 @@ impl<'m> Lowerer<'m> {
                 }
                 let e = self.ext("em_run");
                 let repr = eb.i32(repr_code(emela_lir::repr_of(core, f.ret)));
-                let suspends = eb.i32(0);
+                let suspends = eb.i32(i32::from(f.suspends));
                 let thunk_p = eb.func(thunk);
                 eb.call(
                     Vec::new(),
