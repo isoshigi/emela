@@ -41,50 +41,8 @@ mod entry;
 mod external;
 mod value;
 
-/// What the generated `main` runs.
-pub(crate) enum Run {
-    /// The entry's `main` (its monomorphized copy), if any, and the exported fns (their copies)
-    /// with their host names (`[target.native.export]`).
-    Main(Option<FnId>, Vec<(FnId, Vec<String>)>),
-    /// Test functions, with their names.
-    Tests(Vec<(String, FnId)>),
-}
-
-impl Run {
-    /// The functions the output calls first: `main`, then the exports, or the tests in order.
-    pub(crate) fn roots(&self) -> Vec<FnId> {
-        match self {
-            Run::Main(main, exports) => main
-                .iter()
-                .copied()
-                .chain(exports.iter().map(|(id, _)| *id))
-                .collect(),
-            Run::Tests(tests) => tests.iter().map(|&(_, id)| id).collect(),
-        }
-    }
-
-    /// Replaces the roots with their indices after
-    /// [`prune_functions`](emela_lir::analysis::reach::prune_functions), in the same order as
-    /// [`Run::roots`] returned them.
-    pub(crate) fn set_roots(&mut self, roots: &[FnId]) {
-        let mut roots = roots.iter().copied();
-        match self {
-            Run::Main(main, exports) => {
-                if main.is_some() {
-                    *main = roots.next();
-                }
-                for (id, _) in exports {
-                    *id = roots.next().expect("an export is a root");
-                }
-            }
-            Run::Tests(tests) => {
-                for (_, id) in tests {
-                    *id = roots.next().expect("a test is a root");
-                }
-            }
-        }
-    }
-}
+/// What the generated `main` runs, shared with [`emela_lir::prepare`].
+pub(crate) use emela_lir::prepare::Run;
 
 /// `scheduler` is the functions of `Rootstock.Scheduler` that the runtime calls, in the order of
 /// `Scheduler::NAMES`; empty in a program without one.

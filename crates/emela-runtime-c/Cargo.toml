@@ -1,0 +1,10 @@
+[package]
+name = "emela-runtime-c"
+description = "The fixed C runtime assets, native boundary checks and ABI constants shared by the native backends"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+emela-core.workspace = true
+emela-lir.workspace = true

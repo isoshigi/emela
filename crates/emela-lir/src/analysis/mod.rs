@@ -11,3 +11,4 @@
 //! an `Analysis` with `analyze(&Module)`.
 
 pub mod reach;
+pub mod values;

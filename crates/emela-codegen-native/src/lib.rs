@@ -12,14 +12,15 @@ pub mod testkit;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-pub use emela_codegen_c::BUNDLED_DIR;
-pub use emela_codegen_c::EMELA_H;
-pub use emela_codegen_c::EMELA_H_FILE;
-pub use emela_codegen_c::RUNTIME_C;
-pub use emela_codegen_c::RUNTIME_C_FILE;
-pub use emela_codegen_c::RUNTIME_H;
-pub use emela_codegen_c::RUNTIME_H_FILE;
-pub use emela_codegen_c::TEST_EVENT_PREFIX;
+/// The start of a test result line (the same as the C and JS test runners').
+pub const TEST_EVENT_PREFIX: &str = "\u{1e}emela-test ";
+pub use emela_runtime_c::BUNDLED_DIR;
+pub use emela_runtime_c::EMELA_H;
+pub use emela_runtime_c::EMELA_H_FILE;
+pub use emela_runtime_c::RUNTIME_C;
+pub use emela_runtime_c::RUNTIME_C_FILE;
+pub use emela_runtime_c::RUNTIME_H;
+pub use emela_runtime_c::RUNTIME_H_FILE;
 pub use prepare::{Entry, Options, Prepared, TestEntry};
 
 /// The fixed non-inline shim for the runtime header's `static inline` helpers.

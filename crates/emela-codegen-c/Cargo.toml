@@ -8,6 +8,7 @@ license.workspace = true
 [dependencies]
 emela-core.workspace = true
 emela-lir.workspace = true
+emela-runtime-c.workspace = true
 la-arena.workspace = true
 rustc-hash.workspace = true
 
