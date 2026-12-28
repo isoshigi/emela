@@ -108,7 +108,7 @@ emela-lir (Stage::Flow → Stage::RefCounted)
 - 環境: Linux 7.3.11-300.fc45.x86_64 / AMD Ryzen 7 5700X（8C16T）/ gcc 16.2.1 / LLVM 23.1.8 / rustc 1.99.0。
 - プロセス起動・動的リンク・`em_start`/`em_exit` の固定費は約 0.75 ms であり、短いコーパスプログラムは実行時間の大半が起動時間になる。そのためレビュー指摘に従い、計算集約ワークロードは C `-O2` で 55〜113 ms にスケールし、集計を「計算集約ワークロード」と「コーパス」に分離した。
 - C の生成時間は `emela-codegen-c::compile_with_lir` が Core IR しか公開 API に持たないため Core → LIR 準備（`prepare_with_check`）を再実行する時間を含む。LLVM の `emit_output` 列は準備済み LIR からの出力のみを測る。C のコンパイルフラグは driver と同じく `-ffp-contract=off` を含む。
-- リンク時間は全行で約 24〜28 ms。メタデータは今回の全計測で常時有効であり、オフとの切り替え計測は行っていない。NIR 撤去・直接 lowering とメタデータは同時に導入されたため、両者の寄与は分離していない。メタデータの保守性は IR テストで検証している（§2.5・§4）。
+- リンク時間は全行で約 24〜28 ms。本節の表はメタデータ ON・object リンクでの計測である。メタデータ ON/OFF と object/ThinLTO の比較は別ハーネス `variants` で行い、§3.7 に示す。メタデータの保守性は IR テストで検証している（§2.5・§4）。
 
 | ワークロード | 主なループ規模 |
 |---|---|
@@ -280,27 +280,81 @@ C 列は C ソース生成 + `cc -O2 -c`（C の行は Core → LIR 準備を含
 - **主な内訳**: `matmul` は C 95.99 ms / O2 103.78 ms（約 1.08x）、`string_append` は C 89.00 ms / O2 91.52 ms（約 1.03x）と同等。`array_pipeline` は C 91.70 ms / O2 50.73 ms（約 0.55x）、`bench_arrays` は C 54.94 ms / O2 39.85 ms（約 0.73x）、`bench_loops` は C 87.42 ms / O2 32.49 ms（約 0.37x）で C より速い。`body_array` は C 61.32 ms / O2 40.76 ms（約 0.66x）、オブジェクトサイズ 4080 B 対 C 6128 B、コンパイル 24.19 ms 対 C 72.60 ms。`records3` は C 76.43 ms / O2 85.24 ms（約 1.12x、O1 は 76.42 ms で約 1.00x）。`tree` は C 66.45 ms / O2 74.51 ms（約 1.12x、再実行では C 68.35 ms / O2 72.92 ms で約 1.07x）で、ガード `Normal` の fold により以前の 1.18x から約 1.07〜1.12x まで回復した。
 - **残差**: `bench_records` は LLVM O2 183.89 ms / C 113.45 ms（約 1.62x）だが、O1 は 113.58 ms（約 1.00x）で C と同等である。最適化前後の IR によって確認した原因は、O2 で LLVM の SLP ベクトル化が 2 幅 Float の `Pair` ループを `<2 x double>` と shufflevector / extractelement に変換し、この CPU では O1 のスカラループより遅くなることである。これは正しさの問題ではなく、今後の最適化課題とする。
 - **コーパス**: 5 プログラムは起動時間支配で、LLVM O2 の実行は C 比 0.98x、コンパイルは 0.56x である。実行時間の大半はプロセス起動・動的リンク・`em_start`/`em_exit` の固定費（約 0.75 ms）で決まる。
-- **計測条件**: リンク時間は全行で約 24〜28 ms。メタデータは今回の全計測で常時有効であり、オフとの切り替え計測は行っていない。NIR 撤去・直接 lowering とメタデータは同時に導入されたため、両者の寄与は分離していない。メタデータの保守性は IR テスト（`metadata_is_conservative_and_accurate`、`metadata_branch_weights_avoid_loops`、`invariant_descriptor_load_is_folded_or_hoisted`）で検証している。
+- **計測条件**: リンク時間は全行で約 24〜28 ms。メタデータは既定で ON であり（`MetadataMode::On`）、本節 §3.1〜§3.6 の表はメタデータ ON・object リンクでの計測である。NIR 撤去・直接 lowering とメタデータは同じ段階で導入されたため、本表の数値では両者の寄与を分離していないが、メタデータの ON/OFF は `MetadataMode` で切り替えて別途比較しており、§3.7 に示す。メタデータの保守性は IR テスト（`metadata_is_conservative_and_accurate`、`metadata_branch_weights_avoid_loops`、`invariant_descriptor_load_is_folded_or_hoisted`）で検証している。
 
-### 3.7 ThinLTO とビルド経路の比較（参考）
+### 3.7 metadata と ThinLTO の比較（LLVM O2）
 
-ネイティブ契約の小さなプロジェクトでのビルド計測（`/usr/bin/time -f %e`、両方とも `--target native`・既定最適化、3 回の最良値）では、Clang 互換コンパイラの ThinLTO 経路（`main.bc` + C を `-flto=thin`）が wall 時間 0.94 s・実行ファイル 24,672 B、GCC のオブジェクトフォールバック経路（`main.o` + C）が 1.74 s・実行ファイル 96,304 B だった。どちらも Emela フロントエンドとランタイムのビルド時間を含み、ThinLTO ではリンク時の不要コード除去によりサイズも小さくなる可能性がある。これは小プログラムでの参考計測であり、§3.1〜§3.6 のベンチマークスイートの数値ではない。両経路の機能は、リークチェック・ASAN・計測ビルド・プロファイリングのテストを含めて検証している。メタデータを無効にした別のベンチマークは行っていない。
+計算集約 9 ワークロード（`matmul`、`records3`、`string_append`、`array_pipeline`、`tree`、`bench_loops`、`bench_arrays`、`bench_records`、`body_array`）について、メタデータ ON/OFF × object/ThinLTO の 36 行を `cargo run -p emela-backend-bench --release -- variants` で計測した。
+
+- 計測条件: コンパイラは同じ Clang 23.1.8、最適化は LLVM O2、`EMELA_LEAK_CHECK=1`。メタデータ ON/OFF とリンク経路 object（`main.o` + runtime/bundled/host C） / ThinLTO（`main.bc` + runtime/bundled/host C を `-flto=thin`）の行列を、同じ Clang 互換コンパイラと driver フラグ `-std=c11 -O2 -ffp-contract=off -fno-strict-aliasing -pthread -I.` および `-lm` でビルドした。期待結果はチェックイン済みの `.expected` または C 基準（同じ C バックエンドとコンパイラ）から取り、全バリアントで照合した。
+- Codegen は準備済み LIR からの `emit_output` 5 回の最良値で、どのバリアントでも object と ThinLTO bitcode の両方を出力する時間を含む。Link は Clang のコンパイル兼リンク全体を 5 回実行した最良値で、runtime・helper・bundled/host C を毎回コンパイルし `-lm` を付ける（object 行は object、ThinLTO 行は bitcode を `-flto=thin` でリンクする）。Execution は `EMELA_LEAK_CHECK=1` で 5 回実行した中央値。Object / Bitcode は各行のメタデータモードで出力された main ファイルのサイズ、Exe はリンク後の実行ファイルサイズである。
+- このハーネスの Link 列は毎回 C ランタイムのコンパイルを含むビルド全体の時間であり、純粋なリンクフェーズだけの比較ではない。ThinLTO で速く実行ファイルが大幅に小さいのは、Clang の LTO による不要コード除去を含むビルド全体の効果である。
+
+| Program | Metadata | Link | Codegen (ms) | Link (ms) | Object (B) | Bitcode (B) | Exe (B) | Exec (ms) | Result |
+|---|---|---|---:|---:|---:|---:|---:|---:|---|
+| matmul | on | object | 46.32 | 535.13 | 6288 | 14204 | 96528 | 102.13 | ok |
+| matmul | off | object | 45.57 | 539.32 | 6312 | 13324 | 96528 | 103.37 | ok |
+| matmul | on | ThinLTO | 46.32 | 437.16 | 6288 | 14204 | 29328 | 102.82 | ok |
+| matmul | off | ThinLTO | 45.57 | 434.05 | 6312 | 13324 | 29328 | 103.23 | ok |
+| records3 | on | object | 10.63 | 540.07 | 3360 | 6324 | 92400 | 85.30 | ok |
+| records3 | off | object | 10.34 | 540.85 | 3376 | 5924 | 92400 | 85.29 | ok |
+| records3 | on | ThinLTO | 10.63 | 419.17 | 3360 | 6324 | 24752 | 85.36 | ok |
+| records3 | off | ThinLTO | 10.34 | 411.65 | 3376 | 5924 | 24752 | 85.30 | ok |
+| string_append | on | object | 7.11 | 537.76 | 2384 | 5296 | 92432 | 88.13 | ok |
+| string_append | off | object | 6.91 | 542.87 | 2416 | 4984 | 92432 | 87.82 | ok |
+| string_append | on | ThinLTO | 7.11 | 398.44 | 2384 | 5296 | 24672 | 91.62 | ok |
+| string_append | off | ThinLTO | 6.91 | 395.72 | 2416 | 4984 | 24672 | 91.30 | ok |
+| array_pipeline | on | object | 47.61 | 539.32 | 4472 | 14504 | 92400 | 50.32 | ok |
+| array_pipeline | off | object | 45.90 | 542.23 | 4328 | 13212 | 92400 | 58.51 | ok |
+| array_pipeline | on | ThinLTO | 47.61 | 417.19 | 4472 | 14504 | 28920 | 55.41 | ok |
+| array_pipeline | off | ThinLTO | 45.90 | 414.97 | 4328 | 13212 | 28920 | 56.85 | ok |
+| tree | on | object | 13.68 | 537.78 | 3464 | 8372 | 92560 | 74.33 | ok |
+| tree | off | object | 13.31 | 538.55 | 3480 | 7556 | 92560 | 73.33 | ok |
+| tree | on | ThinLTO | 13.68 | 399.59 | 3464 | 8372 | 24784 | 74.21 | ok |
+| tree | off | ThinLTO | 13.31 | 397.08 | 3480 | 7556 | 24784 | 72.93 | ok |
+| bench_loops | on | object | 14.56 | 539.51 | 2392 | 5268 | 92232 | 32.53 | ok |
+| bench_loops | off | object | 14.33 | 537.59 | 2392 | 5084 | 92232 | 32.59 | ok |
+| bench_loops | on | ThinLTO | 14.56 | 399.33 | 2392 | 5268 | 24400 | 32.52 | ok |
+| bench_loops | off | ThinLTO | 14.33 | 396.62 | 2392 | 5084 | 24400 | 32.48 | ok |
+| bench_arrays | on | object | 52.81 | 541.11 | 5128 | 16052 | 96496 | 39.89 | ok |
+| bench_arrays | off | object | 50.67 | 539.46 | 5000 | 14612 | 96496 | 43.11 | ok |
+| bench_arrays | on | ThinLTO | 52.81 | 419.63 | 5128 | 16052 | 29168 | 39.13 | ok |
+| bench_arrays | off | ThinLTO | 50.67 | 420.46 | 5000 | 14612 | 29168 | 40.59 | ok |
+| bench_records | on | object | 8.86 | 538.76 | 2800 | 5644 | 92400 | 176.30 | ok |
+| bench_records | off | object | 8.63 | 541.96 | 2816 | 5320 | 92400 | 176.04 | ok |
+| bench_records | on | ThinLTO | 8.86 | 411.70 | 2800 | 5644 | 24752 | 175.47 | ok |
+| bench_records | off | ThinLTO | 8.63 | 412.29 | 2816 | 5320 | 24752 | 173.96 | ok |
+| body_array | on | object | 24.10 | 539.43 | 4080 | 9144 | 92496 | 49.19 | ok |
+| body_array | off | object | 22.08 | 541.74 | 4000 | 8516 | 92496 | 58.11 | ok |
+| body_array | on | ThinLTO | 24.10 | 423.17 | 4080 | 9144 | 29184 | 49.24 | ok |
+| body_array | off | ThinLTO | 22.08 | 422.27 | 4000 | 8516 | 29184 | 61.28 | ok |
+
+バリアント間の比（9 プログラムの幾何平均）:
+
+| 比較 | Codegen | Link | Exe size | Exec |
+|---|---:|---:|---:|---:|
+| metadata off / on | 0.97x | 1.00x | 1.00x | 1.04x |
+| ThinLTO / object | 1.00x | 0.76x | 0.28x | 1.01x |
+
+- **メタデータ ON/OFF**: メタデータ ON が既定である。OFF/ON の幾何平均は Codegen 0.97x、Link 1.00x、Exe サイズ 1.00x、Exec 1.04x で、メタデータを OFF にするとコンパイルはわずかに速く bitcode は小さく object は同程度かわずかに小さいが、実行時間は平均で約 4% 遅くなる（ON が約 4% 速い）。差が大きいのは `array_pipeline`（object: ON 50.32 ms / OFF 58.51 ms）と `body_array`（object: ON 49.19 ms / OFF 58.11 ms）で、他のワークロードはノイズの範囲でほぼ中立である。ThinLTO でも同じ傾向（`array_pipeline` ON 55.41 ms / OFF 56.85 ms、`body_array` ON 49.24 ms / OFF 61.28 ms）だが、`array_pipeline` の差は object より小さい。全 36 行で出力・終了コードの差はなく、既定を ON のままとする。
+- **ThinLTO / object**: Codegen は 1.00x（全バリアントが同じ `emit_output` で object と bitcode の両方を出力するため）、Exec は 1.01x で実行時間はほぼ中立である。Link は 0.76x（ThinLTO 約 400〜437 ms 対 object 約 535〜542 ms）、Exe サイズは 0.28x（ThinLTO 約 24〜29 KB 対 object 約 92〜96 KB）で、前述のとおりランタイム C のコンパイルを含むビルド全体で ThinLTO が有利になる。両経路の機能は、リークチェック・ASAN・計測ビルド・プロファイリングのテストを含めて検証している。
 
 ## 4. 検証
 
 - `cargo fmt --all --check`: 通過
 - `cargo check --workspace --all-targets`: 通過（警告ゼロ）
-- 全ワークスペースクレートのテスト: `cargo test --workspace --all-targets --no-fail-fast -- --test-threads=4` で 3983 passed / 1 failed / 11 ignored。唯一の失敗は既存の `emela doctor` 並列実行競合（`Text file busy`）で、失敗した doctor テストと `emela-driver --lib` 全体を直列再実行して 133 passed / 0 failed を確認した。`emela-codegen-llvm` は 29 passed / 9 ignored で、**376/376** コーパスパリティ（188 プログラム × `OptLevel::None` / `Default`、`EMELA_LEAK_CHECK=1`）を含む。`emela-codegen-c` の実行テスト・スナップショット・`values`・`sra`、`emela-codegen-wasm`、`emela-lir`、`emela-runtime-c`、`emela-driver`、`emela-cli` のテストも含む。
-- 追加テスト（LLVM / runtime）: `exported_functions_across_the_c_boundary`、`export_handle_argument_is_released_when_a_later_string_is_null`、`export_run_uses_void_repr_and_never_suspends`、`external_string_with_nul_defects_without_converting_a_result`、`external_host_boundary_types_round_trip`、`array_set_uses_the_owned_fast_path`、`aggregate_any_round_trip_does_not_leak`、`alloc_guard_modes_fold_or_read_runtime_guards`、`concatenation_uses_a_stack_slot`、`measurement_build_reports_fast_path_and_concat_allocations`、`test_runner_protocol_and_entry_tests`、`test_main_emits_start_only_when_profiling`、`compile_with_options_honors_the_opt_level`、`metadata_is_conservative_and_accurate`、`metadata_branch_weights_avoid_loops`、`invariant_descriptor_load_is_folded_or_hoisted`、`bitcode_has_magic_target_triple_and_data_layout`、`bitcode_carries_a_thinlto_module_summary`、`bitcode_links_with_clang_thin_lto`、`bitcode_respects_alloc_guard_modes`、`profiling_symbols_and_frame_pointers`、`profiling_symbols_include_state_machine_roles`、E2 の `inline_array_elements_round_trip_and_agree_with_the_boxed_form` / `inline_array_elements_runtime_operations_agree` / `inline_array_elements_allocate_no_object_per_element` / `inline_array_elements_use_the_shared_runtime_contract` / `inline_array_elements_work_when_the_element_type_is_boxed_elsewhere`、`rt_shims::tests::shims_ir_matches_the_runtime_abi`、`abi::tests::allocator_guard_constants_match_the_runtime`、`abi::tests::the_array_descriptor_contract_matches_the_runtime`、`abi::tests::the_any_box_descriptor_contract_matches_the_runtime`
+- 全ワークスペースクレートのテスト（このフォローアップ前）: `cargo test --workspace --all-targets --no-fail-fast -- --test-threads=4` で 3983 passed / 1 failed / 11 ignored。唯一の失敗は既存の `emela doctor` 並列実行競合（`Text file busy`）で、失敗した doctor テストと `emela-driver --lib` 全体を直列再実行して 133 passed / 0 failed を確認した。`emela-codegen-llvm` は 29 passed / 9 ignored で、**376/376** コーパスパリティ（188 プログラム × `OptLevel::None` / `Default`、`EMELA_LEAK_CHECK=1`）を含む。`emela-codegen-c` の実行テスト・スナップショット・`values`・`sra`、`emela-codegen-wasm`、`emela-lir`、`emela-runtime-c`、`emela-driver`、`emela-cli` のテストも含む。
+- 追加テスト（LLVM / runtime）: `exported_functions_across_the_c_boundary`、`export_handle_argument_is_released_when_a_later_string_is_null`、`export_run_uses_void_repr_and_never_suspends`、`external_string_with_nul_defects_without_converting_a_result`、`external_host_boundary_types_round_trip`、`array_set_uses_the_owned_fast_path`、`aggregate_any_round_trip_does_not_leak`、`alloc_guard_modes_fold_or_read_runtime_guards`、`concatenation_uses_a_stack_slot`、`measurement_build_reports_fast_path_and_concat_allocations`、`test_runner_protocol_and_entry_tests`、`test_main_emits_start_only_when_profiling`、`compile_with_options_honors_the_opt_level`、`metadata_is_conservative_and_accurate`、`metadata_branch_weights_avoid_loops`、`invariant_descriptor_load_is_folded_or_hoisted`、`metadata_off_omits_all_metadata`、`metadata_on_keeps_expected_metadata`、`metadata_off_keeps_alloc_guard_modes_working`、`bitcode_has_magic_target_triple_and_data_layout`、`bitcode_carries_a_thinlto_module_summary`、`bitcode_links_with_clang_thin_lto`、`bitcode_respects_alloc_guard_modes`、`profiling_symbols_and_frame_pointers`、`profiling_symbols_include_state_machine_roles`、E2 の `inline_array_elements_round_trip_and_agree_with_the_boxed_form` / `inline_array_elements_runtime_operations_agree` / `inline_array_elements_allocate_no_object_per_element` / `inline_array_elements_use_the_shared_runtime_contract` / `inline_array_elements_work_when_the_element_type_is_boxed_elsewhere`、`rt_shims::tests::shims_ir_matches_the_runtime_abi`、`abi::tests::allocator_guard_constants_match_the_runtime`、`abi::tests::the_array_descriptor_contract_matches_the_runtime`、`abi::tests::the_any_box_descriptor_contract_matches_the_runtime`
 - 追加テスト（driver / CLI）: `build_writes_the_object_runtime_and_executable`、`allocation_stats_build_selects_the_runtime_guard`、`asan_builds_run_on_both_link_paths`、`clang_uses_bitcode_thinlto_and_other_compilers_fall_back_to_the_object`、`clang_thinlto_failure_falls_back_to_the_object_link`、`real_clang_uses_thinlto_and_passes_the_leak_check`、`real_gcc_falls_back_to_the_object_and_passes_the_leak_check`、`profiling_build_uses_profile_flags_and_writes_a_valid_table`、`profiling_with_clang_keeps_profile_flags_and_thinlto`、`real_clang_profile_build_uses_thinlto_and_passes_the_leak_check`、`real_gcc_profile_build_uses_the_object_and_passes_the_leak_check`、`native_symbols_are_the_paths_of_the_functions_and_match_c`、`native_program_is_profiled_and_folds_wrappers`、`native_tests_are_profiled_as_one_run`、`optional_thinlto_follows_the_selected_compiler_and_never_fails_native`、`alloc_guard_is_requested_by_measurement_or_asan_flags`
 - CLI 契約の明示確認: Clang ThinLTO と GCC フォールバックの両経路で build / run / test が成功することを確認した。`--no-opt` の差分は空。プロファイリングの `symbols.tsv` に `Main.main` / `Main.main$entry` が含まれ、割り当て統計の合計はサンプルで 6、driver テストでも確認した。ASAN は Clang で動作し、GCC は `libasan` 不在のため実行できない。仕様差分は空で、`scripts/spec check` の既存 E4108 は本作業に起因しない。
 - ベンチマークは `body_array` を含む 14 プログラム（計算集約 9 + コーパス 5）× 5 バックエンド構成で測定し、全件で C 基準と出力・終了コードを照合した（`EMELA_LEAK_CHECK=1`、§3）。
+- フォローアップ（メタデータ ON/OFF 切り替えと `variants` ベンチの追加）後の検証: `emela-codegen-llvm` ユニットテスト 2/2、`llvm_backend` 統合テスト 32 passed / 11 ignored、全 376 件のコーパスパリティ（`OptLevel::None` / `Default`）が通過した。`cargo check --workspace --all-targets` も通過している。`cargo run -p emela-backend-bench --release -- variants` を実行し、§3.7 の 36 行を取得した。ワークスペース全体のテストはフォローアップ後に再実行しておらず、上記はフォローアップ前の結果である。
 
 ## 5. 残る制約と今後の課題
 
-- **メタデータの保守的範囲**: TBAA は 5 区画の粗い分割で、`em_word` の union や type-punned / runtime view を細かく分けず、closure / string / bytes データには付けない。`!prof` は構造的に低温な経路だけに付き、ループや一般分岐に重みを付けない。`!invariant.load` は `rt_shims.ll` の不変 descriptor フィールドロードに限定する。PGO やより細かいエイリアス解析は対象外。メタデータは常時有効で計測しており、無効時との比較は別途行っていない（直接 lowering と同時に導入されたため両者の寄与も分離していない）。
+- **メタデータの保守的範囲と既定**: TBAA は 5 区画の粗い分割で、`em_word` の union や type-punned / runtime view を細かく分けず、closure / string / bytes データには付けない。`!prof` は構造的に低温な経路だけに付き、ループや一般分岐に重みを付けない。`!invariant.load` は `rt_shims.ll` の不変 descriptor フィールドロードに限定する。PGO やより細かいエイリアス解析は対象外。メタデータは既定で ON（`MetadataMode::On`）であり、ON/OFF の比較は §3.7 で実施した。OFF は Codegen 0.97x・bitcode が小さく object は同程度かわずかに小さい一方、Exec は ON/OFF 比 1.04x（ON が幾何平均で約 4% 速い）で、特に `array_pipeline` と `body_array` で ON が有利だった。全バリアントで出力・終了コードの差はなく、既定を ON のままとする。直接 lowering とメタデータは同じ段階で導入されたため、§3.1〜§3.6 の C 比表では両者の寄与を分離していないが、§3.7 がメタデータ単独の効果を分離している。
 - **`bench_records` の SLP 残差**: LLVM O2 では 2 幅 Float の `Pair` ループが SLP ベクトル化され、`<2 x double>` と shufflevector / extractelement を使う形が O1 のスカラループより遅くなる（C 比 O2 約 1.62x、O1 約 1.00x）。正しさの問題ではなく、SLP の挙動を踏まえた今後の最適化課題である。
-- **固定 C ランタイムと ThinLTO**: ランタイム本体 `emela_runtime.c` は C 資産のまま共有する。プログラムの ThinLTO bitcode とランタイム・host C の `-flto=thin` リンクは Clang 互換の選択コンパイラで行い、非 Clang または ThinLTO リンク失敗時は `main.o` のオブジェクトリンクへフォールバックする。ランタイム自体の Rust 化は別課題。
+- **固定 C ランタイムと ThinLTO**: ランタイム本体 `emela_runtime.c` は C 資産のまま共有する。プログラムの ThinLTO bitcode とランタイム・host C の `-flto=thin` リンクは Clang 互換の選択コンパイラで行い、非 Clang または ThinLTO リンク失敗時は `main.o` のオブジェクトリンクへフォールバックする。§3.7 のハーネス（ランタイム C のコンパイルを含むビルド全体）では ThinLTO は object 比で Link 0.76x・Exe サイズ 0.28x・Exec 1.01x だったが、この Link は純粋なリンクフェーズではない点に注意する。ランタイム自体の Rust 化は別課題。
 - **デバッグ情報 (DWARF)**: LLVM 生成関数の DWARF は未実装。プロファイリングビルドは ELF のパスシンボル、`noinline`、`frame-pointer="all"`、C 側の `-g -fno-omit-frame-pointer`、`symbols.tsv` でスタックを解決する。
 - **C バックエンドの位置付け**: `CoreC` は C 回帰テストとパリティ検証用に残る。`emela-codegen-c` は準備済み LIR からの C 出力公開 API を持たないため、ベンチマークの C 生成時間は Core → LIR 準備を含む（§3.1）。
 - **CLI / 仕様**: `CoreNative` の `Target::Native` と CLI への配線は完了した。追加の観測可能な CLI・言語仕様の変更は `emela-lang/spec` の proposal が必要で、本作業の対象外。

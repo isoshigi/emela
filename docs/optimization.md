@@ -138,7 +138,11 @@ immutable descriptor field loads in `rt_shims.ll`, never to heap headers or slot
 cells, scheduler tables or bins. The runtime shims fold the allocation and cell guards to constant
 zero in a normal build (`AllocGuard::Normal`) and read the runtime's guard constants in
 measurement and ASan builds (`AllocGuard::Runtime`); the driver selects the mode from the C
-compiler flags.
+compiler flags. Metadata is on by default (`MetadataMode::On`) and can be turned off with
+`MetadataMode::Off`; `emela-backend-bench variants` measured that turning metadata off makes
+codegen slightly faster with smaller bitcode but execution about 4% slower geometrically
+(notably on `array_pipeline` and `body_array`), while ThinLTO against object linking gave 0.76x
+link time, 0.28x executable size and 1.01x execution time in that whole-build harness.
 
 The backend emits ThinLTO-ready bitcode with a module summary through LLVM's own pass pipeline
 (`assign-guid`, `embed-bitcode<thinlto;emit-summary>`), without an external LLVM CLI. The driver's
