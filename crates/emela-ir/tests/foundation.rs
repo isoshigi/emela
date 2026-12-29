@@ -32,7 +32,7 @@ fn int_facts() -> Facts {
 
 fn fixture() -> Fixture {
     let mut f = Function::new("guarded", Type::Int);
-    let region = f.add_region("frame", RegionKind::Function);
+    let region = f.add_region("frame", RegionKind::Static);
 
     let a_facts = Facts {
         ty: Type::Array(Box::new(Type::Int)),
@@ -650,7 +650,7 @@ struct RewriteFixture {
 
 fn rewrite_fixture() -> RewriteFixture {
     let mut f = Function::new("rewrite", Type::Int);
-    let region = f.add_region("frame", RegionKind::Function);
+    let region = f.add_region("frame", RegionKind::Static);
     let x = f.alloc_value(
         "x",
         Facts {
@@ -1041,7 +1041,7 @@ fn flow_function(
 ) -> Function {
     let mut f = Function::new("flow", ty);
     let regions: Vec<RegionId> = (0..region_count)
-        .map(|i| f.add_region(SmolStr::from(format!("r{i}")), RegionKind::Function))
+        .map(|i| f.add_region(SmolStr::from(format!("r{i}")), RegionKind::Static))
         .collect();
     let af = arg_facts(&regions);
     let pf = param_facts(&regions);

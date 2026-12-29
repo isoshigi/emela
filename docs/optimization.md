@@ -86,9 +86,11 @@ A separate Plan IR and memory-strategy planner foundation exists in
 [`ir-fact-preserving-plan.md`](ir-fact-preserving-plan.md). It plans ownership, region,
 representation/shape layout, calling convention and memory strategy together under an explicit
 cost model, with guards, explicit per-decision fallbacks, a keep/kill/derive decision log and a
-verifier. It is not connected to the Core/LIR/codegen pipeline below and changes no default
-behaviour; the existing Heap/LIR passes remain in charge until a later integration replaces
-them.
+verifier. It derives proof facts from lowered functions and Core shapes (`analysis.rs`,
+`proofs.rs`) and materialises verified plans into verified Low SSA with explicit conversions,
+aliases, releases, region resets and direct calls (`materialize.rs`). It is not connected to the
+Core/LIR/codegen pipeline below and changes no default behaviour; the existing Heap/LIR passes
+remain in charge until a later integration replaces them.
 
 The WASM backend holds a record or tuple whose leaves are all scalars by value by default: a span
 of locals or parameters, one per leaf, and a flattened call signature (E1 step 6). The measurement
@@ -504,7 +506,7 @@ changing behaviour is not.
 
 | Where | What |
 |---|---|
-| [`crates/emela-ir/src/plan/`](../crates/emela-ir/src/plan/) | The Plan IR and memory-strategy planner foundation: decisions, shape/release plans, guards/fallbacks, direct-call conventions, verifier and reference translation; not wired into the pipeline. The design record is [`ir-fact-preserving-plan.md`](ir-fact-preserving-plan.md). |
+| [`crates/emela-ir/src/plan/`](../crates/emela-ir/src/plan/) | The Plan IR and memory-strategy planner foundation: decisions, shape/release plans, guards/fallbacks, direct-call conventions, proof analysis from lowered functions/Core shapes, verified Low SSA materialisation (`Alias`, `RegionReset`, `DirectCall`), verifier and reference translation; not wired into the pipeline. The design record is [`ir-fact-preserving-plan.md`](ir-fact-preserving-plan.md). |
 | [`crates/emela-core/src/opt/mod.rs`](../crates/emela-core/src/opt/mod.rs) | The Core IR pipeline: the order of the passes, the fixed point, `Stats`, the pass contract, and the stage after monomorphisation. |
 | [`crates/emela-core/src/opt/reduce/`](../crates/emela-core/src/opt/reduce/) | The reduction kernel: `subst`, `zeta`, `beta`, `eta`, `iota`, `rebuild`, `delta`, `fold`, `algebra`, `bounds` and `cse`; and the passes of the group `elementwise`: `flatten`, `project`, `copy`, `dead` and `in_range`. |
 | [`crates/emela-core/src/opt/elementwise.rs`](../crates/emela-core/src/opt/elementwise.rs) | The group that makes one loop of a chain of array operations, after monomorphisation. |

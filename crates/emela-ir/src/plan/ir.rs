@@ -12,7 +12,10 @@ use std::fmt;
 use rustc_hash::FxHashMap;
 use smol_str::SmolStr;
 
-use crate::facts::{ArrayElementLayout, Fact, FactKind, Facts, Ownership, Repr, Row, Scalar, Type};
+use crate::facts::{
+    ArrayElementLayout, Fact, FactKind, Facts, IntRange, Ownership, Repr, Row, Scalar, SizeFact,
+    Type,
+};
 use crate::ir::{
     BlockId, Event, EventKind, Function, InstOp, OrderToken, RegionId, RegionKind, Terminator,
     ValueId,
@@ -865,14 +868,38 @@ pub struct ValueConstraints {
     pub call_can_borrow: bool,
     pub read_only: bool,
     pub fresh_allocation: bool,
+    /// The input value carries a static `Unique` ownership fact.
     pub static_unique: bool,
+    /// The source analysis proves a single owning token and no `Share` use on the value or its
+    /// aliases: a static `Unique` fact free of sharing, a join/loop block parameter whose
+    /// incoming arguments are all proven unique and shared-free, or an alias/conversion of such a
+    /// value. Unknown or shared values stay `false`.
+    pub proven_unique: bool,
+    /// The value participates in a runtime ownership-count observation (`OwnershipUnique` or an
+    /// alias flow from such a use). Removing a `Share` to a non-owning alias or reclaiming the
+    /// value in a region is only safe when this is false.
+    pub ownership_observable: bool,
+    /// A `Share` use of the value has a result that cannot become a non-owning Borrowed alias
+    /// (for example the shared result is dropped, escaped, stored, observed or passes through an
+    /// unsafe function), so the planner must keep an explicit reference-counted `Share`. Region
+    /// reclamation is only selected when this is false.
+    pub share_rc_required: bool,
     pub stored_into_container: bool,
     pub returned: bool,
+    /// Sound integer range established by a value fact or the range analysis. `None` is unknown.
+    pub range: Option<IntRange>,
+    /// Size facts established by the array size facts or the size analysis.
+    pub sizes: Vec<SizeFact>,
 }
 
 impl ValueConstraints {
     pub fn pure_data(&self) -> bool {
         self.obligations.is_pure_data()
+    }
+
+    /// A single owning token that is also free of `Share` aliases.
+    pub fn shared_free(&self) -> bool {
+        self.proven_unique && self.shares == 0
     }
 
     pub fn call_safe(&self) -> bool {

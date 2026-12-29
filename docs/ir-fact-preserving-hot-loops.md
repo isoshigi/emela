@@ -34,8 +34,12 @@ n-body hot-loop slices can be expressed, verified and executed as reference mode
 - a deterministic reference evaluator (`emela_ir::eval`) with outcome reporting and operation
   counts by semantic category.
 
-The new IR is still a single-function fragment. It does not add calls, closures, irreducible
-loops, finalizers, `with` release semantics, handler/fiber state machines or backend lowering.
+The new IR is still a single-function fragment. It does not add closures, irreducible loops,
+finalizer/`with` callback semantics, handler/fiber state machines or backend lowering. The Plan
+IR materialiser adds explicit Low SSA operations `Alias`, `RegionReset` and `DirectCall` with
+verifier and reference-evaluator semantics (see
+[`ir-fact-preserving-plan.md`](ir-fact-preserving-plan.md)); source lowering itself still emits
+only the vocabulary above.
 
 ## 2. Vocabulary and invariants
 
@@ -87,12 +91,29 @@ lowers to `Type::Sum` with `EnumNew`, `EnumTag` and `EnumField`, and `Ref` repre
   the source element layout and size facts on its result. The evaluator retains the nested
   array references held by the copied slots and releases the replaced slot's references.
 - Reading an array out of a record field, sum variant field or array element creates a
-  `Shared` owning reference because the container keeps its own reference; the reference
-  evaluator retains the nested array on `RecordGet`, `EnumField`, `ArrayGet` and
-  `ArrayGetProven`. Every container field or element slot retains the nested array references
-  of the value written to it on `RecordNew`, `EnumNew`, `ArrayFromList`, `ArrayRepeat`,
-  `ArraySetUnique` and `ArraySetCopy`, including duplicate aggregate references, and
-  overwriting a slot releases the old slot's nested references.
+  `Shared` owning reference in source lowering because the container keeps its own reference;
+  the ownership fact on an extraction result determines the Low SSA lifetime rule: a
+  `Shared`/`Owned`/`Unique` owning result is independent of the container's scoped region and
+  survives its reset, while a `Borrowed` or absent-ownership result from a scoped-region
+  container is rejected by the verifier. A non-owning extraction result from a non-region
+  container is a borrowed view whose lifetime is tied to the container token in the consume
+  dataflow: consuming the container with `Drop` or `ArraySetUnique` invalidates later uses and
+  returns of the view, while local uses before consumption and forwarding through `Alias`,
+  `ReprConvert` and branch parameters remain valid. Storing a non-owning view into a record,
+  sum or array slot retains one owning reference to the underlying array object in that slot, so
+  the stored value remains backed after the source container token is consumed while the stored
+  container lives. A `ReprConvert` or array store result may introduce a scoped region fact only
+  on a uniquely owned fresh allocation result; a conversion or array store result that would
+  place an owning extraction, alias, `Share` result, conversion result or other independently
+  owned object in a scoped region is rejected by the verifier, and the evaluator rejects tagging
+  a scoped-region array object unless it is live and has exactly one owner. The reference evaluator retains the nested
+  array on `RecordGet`, `EnumField`, `ArrayGet` and `ArrayGetProven` only when the result facts
+  claim ownership (`Shared`, `Owned` or `Unique`); a non-owning extraction leaves owner counts
+  unchanged. Every
+  container field or element slot retains the nested array references of the value written to
+  it on `RecordNew`, `EnumNew`, `ArrayFromList`, `ArrayRepeat`, `ArraySetUnique` and
+  `ArraySetCopy`, including duplicate aggregate references, and overwriting a slot releases the
+  old slot's nested references.
 - A bounds guard is checked structurally for existence, dominance and the fail-path reachability
   rule above. Its Boolean formula is trusted annotation, not verified to express the bounds
   predicate; `ArrayGetProven` checks range/size fact containment instead.
@@ -215,8 +236,9 @@ compiler lowering, not a backend implementation.
   `Drop` decrements the count and marks the object freed at zero. Records and sums are
   values; array references nested in records, sums and arrays are retained on every
   construction/store slot (`RecordNew`, `EnumNew`, `ArrayFromList`, `ArrayRepeat`,
-  `ArraySetUnique`, `ArraySetCopy`) and on extraction (`RecordGet`, `EnumField`, `ArrayGet`,
-  `ArrayGetProven`), and overwriting a slot releases that old slot's nested references.
+  `ArraySetUnique`, `ArraySetCopy`) and on extraction with an owning result (`RecordGet`,
+  `EnumField`, `ArrayGet`, `ArrayGetProven`), and overwriting a slot releases that old slot's
+  nested references.
   Construction also retains the writer's SSA token, immutable SSA values and dead tokens are
   not released, freed array objects do not cascade release element references, and aggregate
   `Drop` does not release nested references; owner counts are therefore conservative and can

@@ -267,6 +267,24 @@ pub enum InstOp {
     Drop {
         value: ValueId,
     },
+    /// A non-owning alias of an existing value. It creates no additional runtime owner token,
+    /// keeps the value's type and representation, and is used by materialised plans where a
+    /// source `Share` was elided by a proved non-reference-counting decision.
+    Alias {
+        value: ValueId,
+    },
+    /// Reclaims every live object belonging to `region`. It has no result and executes wherever
+    /// the plan placed the region scope reset.
+    RegionReset {
+        region: RegionId,
+    },
+    /// A direct call to another function by name with explicit argument values. The single-function
+    /// verifier checks its local shape; module verification checks the callee signature and
+    /// calling conventions.
+    DirectCall {
+        callee: SmolStr,
+        args: Vec<ValueId>,
+    },
     /// An explicit representation conversion of one value.
     ReprConvert {
         value: ValueId,

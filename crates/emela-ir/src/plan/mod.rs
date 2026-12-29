@@ -6,16 +6,31 @@
 //! explicit fallbacks, release points and a deterministic cost model. The existing compiler
 //! pipeline does not call this module; see `docs/ir-fact-preserving-plan.md`.
 
+mod analysis;
 mod cfg;
 mod execute;
 mod ir;
+mod materialize;
 mod planner;
+mod proofs;
 mod verify;
 
+pub use analysis::{
+    CoreObligationReport, FunctionProofs, analyze_core_function_obligations, analyze_function,
+    analyze_function_with_metadata, analyze_plan_input, core_type_obligations,
+    derive_core_function_metadata, derive_function_metadata, derive_plan_input,
+    derive_plan_input_from_functions, derive_type_obligations,
+};
 pub use execute::{
     PlanExecution, PlanOpCounts, interpret_plan, interpret_plan_with_limit, loop_body_blocks,
     materialize_for_eval, plan_op_counts, plan_op_counts_in_blocks,
 };
 pub use ir::*;
+pub use materialize::{
+    MaterializationStats, MaterializeError, MaterializeErrorKind, MaterializeVerifyError,
+    MaterializedCall, MaterializedConversion, MaterializedFunction, MaterializedModule,
+    materialize_function, materialize_module, verify_materialized_function,
+    verify_materialized_module,
+};
 pub use planner::{plan_function, plan_module, plan_summary};
 pub use verify::{verify_plan, verify_plan_function};

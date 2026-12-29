@@ -136,7 +136,7 @@ pub const CONTRACTS: &[ContractSpec] = &[
     ContractSpec {
         id: ContractId::ArrayGet,
         name: "array_get",
-        semantics: "Reads one element from an array. The guarded instruction needs a dominating in-bounds guard; the proven variant needs an index range fact and an array length fact proving 0 <= index < length. When the element is an array, extraction creates a Shared owning reference and the evaluator retains the nested array reference.",
+        semantics: "Reads one element from an array. The guarded instruction needs a dominating in-bounds guard; the proven variant needs an index range fact and an array length fact proving 0 <= index < length. For a heap-bearing result the ownership fact states whether extraction creates an owning reference (Shared, Owned or Unique) or a non-owning borrowed view of the container token (Borrowed or absent). An owning result is independent of the container token and survives its consumption or scoped-region reset; the evaluator retains one reference for it. A non-owning view is valid only while the container token is live: consuming the container with Drop or ArraySetUnique invalidates uses of the view, and the evaluator does not retain a reference for it. The verifier tracks the view lifetime through Alias, ReprConvert and branch parameters. Storing a non-owning view into a record, sum or array slot retains one owning reference to the underlying array object in that slot, so the stored value stays backed after the source container token is consumed while the stored container lives. A scoped-region container requires an owning extraction result; a non-owning result from a scoped-region container is rejected by the verifier.",
         effects: &[EffectAtom::ReadMemory],
         defects: &[DefectKind::IndexOutOfBounds],
         guards: &[GuardKind::Bounds],
@@ -287,7 +287,7 @@ pub const CONTRACTS: &[ContractSpec] = &[
     ContractSpec {
         id: ContractId::RecordField,
         name: "record_field",
-        semantics: "Reads one field of a record value in field order. When the field is an array, extraction creates a Shared owning reference and the evaluator retains the nested array reference.",
+        semantics: "Reads one field of a record value in field order. For a heap-bearing result the ownership fact states whether extraction creates an owning reference (Shared, Owned or Unique) or a non-owning borrowed view of the container token (Borrowed or absent). An owning result is independent of the container token and survives its consumption or scoped-region reset; the evaluator retains one reference for it. A non-owning view is valid only while the container token is live: consuming the container with Drop or ArraySetUnique invalidates uses of the view, and the evaluator does not retain a reference for it. The verifier tracks the view lifetime through Alias, ReprConvert and branch parameters. Storing a non-owning view into a record, sum or array slot retains one owning reference to the underlying array object in that slot, so the stored value stays backed after the source container token is consumed while the stored container lives. A scoped-region container requires an owning extraction result; a non-owning result from a scoped-region container is rejected by the verifier.",
         effects: &[],
         defects: &[],
         guards: &[],
@@ -352,7 +352,7 @@ pub const CONTRACTS: &[ContractSpec] = &[
     ContractSpec {
         id: ContractId::EnumField,
         name: "enum_field",
-        semantics: "Extracts field index of the given variant from a sum value. The caller reaches this instruction only on paths where the variant matched. When the field is an array, extraction creates a Shared owning reference and the evaluator retains the nested array reference.",
+        semantics: "Extracts field index of the given variant from a sum value. The caller reaches this instruction only on paths where the variant matched. For a heap-bearing result the ownership fact states whether extraction creates an owning reference (Shared, Owned or Unique) or a non-owning borrowed view of the container token (Borrowed or absent). An owning result is independent of the container token and survives its consumption or scoped-region reset; the evaluator retains one reference for it. A non-owning view is valid only while the container token is live: consuming the container with Drop or ArraySetUnique invalidates uses of the view, and the evaluator does not retain a reference for it. The verifier tracks the view lifetime through Alias, ReprConvert and branch parameters. Storing a non-owning view into a record, sum or array slot retains one owning reference to the underlying array object in that slot, so the stored value stays backed after the source container token is consumed while the stored container lives. A scoped-region container requires an owning extraction result; a non-owning result from a scoped-region container is rejected by the verifier.",
         effects: &[],
         defects: &[],
         guards: &[],
@@ -416,6 +416,9 @@ pub fn contract_for_op(op: &InstOp) -> Option<ContractId> {
         InstOp::Const(_)
         | InstOp::Binary { .. }
         | InstOp::Unary { .. }
+        | InstOp::Alias { .. }
+        | InstOp::RegionReset { .. }
+        | InstOp::DirectCall { .. }
         | InstOp::ReprConvert { .. }
         | InstOp::Observe(_) => return None,
     })

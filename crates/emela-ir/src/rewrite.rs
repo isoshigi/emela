@@ -94,7 +94,9 @@ fn replace_uses(f: &mut Function, from: ValueId, to: ValueId) {
                     rw(rhs, from, to);
                 }
                 InstOp::Unary { operand, .. } => rw(operand, from, to),
-                InstOp::FloatNeg { value } | InstOp::Share { value } => rw(value, from, to),
+                InstOp::FloatNeg { value } | InstOp::Share { value } | InstOp::Alias { value } => {
+                    rw(value, from, to)
+                }
                 InstOp::Sqrt { value } => rw(value, from, to),
                 InstOp::ArrayLen { array } => rw(array, from, to),
                 InstOp::ArrayGet {
@@ -162,7 +164,12 @@ fn replace_uses(f: &mut Function, from: ValueId, to: ValueId) {
                 }
                 InstOp::Drop { value } => rw(value, from, to),
                 InstOp::ReprConvert { value, .. } => rw(value, from, to),
-                InstOp::Observe(_) => {}
+                InstOp::DirectCall { args, .. } => {
+                    for arg in args {
+                        rw(arg, from, to);
+                    }
+                }
+                InstOp::RegionReset { .. } | InstOp::Observe(_) => {}
             }
         }
         if let Some(term) = &mut block.term {

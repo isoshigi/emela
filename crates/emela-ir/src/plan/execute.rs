@@ -168,7 +168,14 @@ fn substitute_op(op: &mut crate::ir::InstOp, aliases: &FxHashMap<ValueId, ValueI
         | InstOp::Sqrt { value }
         | InstOp::Share { value }
         | InstOp::Drop { value }
+        | InstOp::Alias { value }
         | InstOp::ReprConvert { value, .. } => rw(value),
+        InstOp::RegionReset { .. } => {}
+        InstOp::DirectCall { args, .. } => {
+            for arg in args {
+                rw(arg);
+            }
+        }
         InstOp::ArrayLen { array } => rw(array),
         InstOp::ArrayGet {
             array,

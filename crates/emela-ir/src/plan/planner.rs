@@ -41,6 +41,8 @@ pub(super) struct Uses {
     pub(super) call_escaping: bool,
     pub(super) call_escape_unknown: bool,
     pub(super) call_can_borrow: bool,
+    pub(super) ownership_observable: bool,
+    pub(super) share_rc_required: bool,
     pub(super) use_blocks: Vec<BlockId>,
     pub(super) branch_arg_targets: Vec<(BlockId, BlockId)>,
 }
@@ -62,6 +64,8 @@ impl Default for Uses {
             call_escaping: false,
             call_escape_unknown: false,
             call_can_borrow: true,
+            ownership_observable: false,
+            share_rc_required: false,
             use_blocks: Vec::new(),
             branch_arg_targets: Vec::new(),
         }
@@ -81,6 +85,7 @@ impl Uses {
             || self.failures > 0
             || self.defect_reads > 0
             || self.shares > 0
+            || self.ownership_observable
             || self.call_mutates
             || (self.passed_to_call > 0 && !self.call_can_borrow)
     }
@@ -105,6 +110,8 @@ impl Uses {
             && !self.call_mutates
             && !self.call_escaping
             && !self.call_escape_unknown
+            && !self.ownership_observable
+            && !self.share_rc_required
             && self.use_blocks.is_empty()
             && self.branch_arg_targets.is_empty()
     }
@@ -156,6 +163,14 @@ pub(super) fn merge_uses(dst: &mut Uses, src: &Uses) -> bool {
         dst.call_can_borrow = false;
         changed = true;
     }
+    if src.ownership_observable && !dst.ownership_observable {
+        dst.ownership_observable = true;
+        changed = true;
+    }
+    if src.share_rc_required && !dst.share_rc_required {
+        dst.share_rc_required = true;
+        changed = true;
+    }
     for block in &src.use_blocks {
         if !dst.use_blocks.contains(block) {
             dst.use_blocks.push(*block);
@@ -177,6 +192,9 @@ pub(super) struct FunctionAnalysis {
     pub(super) obligations: FxHashMap<ValueId, Obligations>,
     pub(super) uses: FxHashMap<ValueId, Uses>,
     pub(super) escape: FxHashMap<ValueId, EscapeState>,
+    pub(super) proven_unique: FxHashMap<ValueId, bool>,
+    pub(super) ranges: FxHashMap<ValueId, Option<crate::facts::IntRange>>,
+    pub(super) sizes: FxHashMap<ValueId, Vec<crate::facts::SizeFact>>,
     pub(super) defs: FxHashMap<ValueId, PendingDef>,
 }
 
@@ -252,30 +270,49 @@ fn local_constraints(f: &Function) -> (ConstraintState, ConstraintState, bool, b
     let mut body_suspend = false;
     let mut host_interaction = false;
     let mut has_with_release = false;
+    let mut has_direct_call = false;
     for (_, block) in f.blocks.iter() {
         if let Some(Terminator::Fail { .. }) = &block.term {
             body_fail = true;
         }
         for inst in &block.insts {
-            if let InstOp::Observe(event) = &inst.op {
-                match event.kind {
+            match &inst.op {
+                InstOp::Observe(event) => match event.kind {
                     EventKind::Suspend => body_suspend = true,
                     EventKind::HostCall => host_interaction = true,
                     EventKind::WithRelease => has_with_release = true,
                     EventKind::Effect(_) => {}
+                },
+                InstOp::DirectCall { .. } => {
+                    has_direct_call = true;
                 }
+                _ => {}
             }
         }
     }
+    let fail = if body_fail {
+        ConstraintState::Known(true)
+    } else if has_direct_call {
+        ConstraintState::Unknown
+    } else {
+        ConstraintState::Known(false)
+    };
+    let suspend = if body_suspend {
+        ConstraintState::Known(true)
+    } else if has_direct_call {
+        ConstraintState::Unknown
+    } else {
+        ConstraintState::Known(false)
+    };
     (
-        ConstraintState::Known(body_fail),
-        ConstraintState::Known(body_suspend),
-        host_interaction,
-        has_with_release,
+        fail,
+        suspend,
+        host_interaction || has_direct_call,
+        has_with_release || has_direct_call,
     )
 }
 
-fn type_obligations(ty: &Type, rules: &[(Type, Obligations)]) -> Obligations {
+pub(super) fn type_obligations(ty: &Type, rules: &[(Type, Obligations)]) -> Obligations {
     let mut result = Obligations::pure_data();
     for (rule_ty, obligations) in rules {
         if rule_ty == ty {
@@ -478,7 +515,10 @@ fn scan_function(f: &Function) -> ScanResult {
                         escape_imp.entry(result).or_default().push(*value);
                     }
                 }
-                InstOp::OwnershipUnique { value } => touch_read(&mut uses, bid, *value),
+                InstOp::OwnershipUnique { value } => {
+                    touch_read(&mut uses, bid, *value);
+                    uses.entry(*value).or_default().ownership_observable = true;
+                }
                 InstOp::StringAppend { lhs, rhs } => {
                     touch_read(&mut uses, bid, *lhs);
                     touch_read(&mut uses, bid, *rhs);
@@ -495,6 +535,22 @@ fn scan_function(f: &Function) -> ScanResult {
                     let u = uses.entry(*value).or_default();
                     u.drops = capped_add(u.drops, 1);
                     u.touch_block(bid);
+                }
+                InstOp::Alias { value } => {
+                    touch_read(&mut uses, bid, *value);
+                    if let Some(result) = inst.result {
+                        escape_imp.entry(result).or_default().push(*value);
+                    }
+                }
+                InstOp::RegionReset { .. } => {}
+                InstOp::DirectCall { args, .. } => {
+                    for arg in args {
+                        let u = uses.entry(*arg).or_default();
+                        u.passed_to_call = capped_add(u.passed_to_call, 1);
+                        u.call_escape_unknown = true;
+                        u.call_can_borrow = false;
+                        u.touch_block(bid);
+                    }
                 }
                 InstOp::ReprConvert { value, .. } => {
                     touch_read(&mut uses, bid, *value);
@@ -618,7 +674,9 @@ fn alias_value_edges(functions: &[FunctionInput]) -> Vec<(usize, ValueId, ValueI
                     continue;
                 };
                 let alias_operand = match &inst.op {
-                    InstOp::Share { value } | InstOp::ReprConvert { value, .. } => Some(*value),
+                    InstOp::Share { value }
+                    | InstOp::Alias { value }
+                    | InstOp::ReprConvert { value, .. } => Some(*value),
                     InstOp::ArraySetUnique { array, .. } => Some(*array),
                     InstOp::ArrayGet { array, .. } | InstOp::ArrayGetProven { array, .. }
                         if f.values[result].facts.ty.holds_heap_reference() =>
@@ -696,6 +754,73 @@ fn propagate_uses(uses: &mut [FxHashMap<ValueId, Uses>], edges: &[(usize, ValueI
     for function_uses in uses.iter_mut() {
         for u in function_uses.values_mut() {
             u.normalize();
+        }
+    }
+}
+
+type ObservableNode = (usize, ValueId);
+type ObservableEdge = (ObservableNode, ObservableNode);
+
+fn propagate_observability(
+    uses: &mut [FxHashMap<ValueId, Uses>],
+    edges: &[ObservableEdge],
+    seeds: &[ObservableNode],
+) {
+    let mut adjacency: FxHashMap<(usize, ValueId), Vec<(usize, ValueId)>> = FxHashMap::default();
+    for (source, target) in edges {
+        adjacency.entry(*source).or_default().push(*target);
+    }
+    let mut queue: VecDeque<(usize, ValueId)> = VecDeque::new();
+    for seed in seeds {
+        let entry = uses[seed.0].entry(seed.1).or_default();
+        if !entry.ownership_observable {
+            entry.ownership_observable = true;
+            queue.push_back(*seed);
+        } else if !queue.contains(seed) {
+            queue.push_back(*seed);
+        }
+    }
+    while let Some(node) = queue.pop_front() {
+        if let Some(targets) = adjacency.get(&node) {
+            for &target in targets {
+                let entry = uses[target.0].entry(target.1).or_default();
+                if !entry.ownership_observable {
+                    entry.ownership_observable = true;
+                    queue.push_back(target);
+                }
+            }
+        }
+    }
+}
+
+fn propagate_share_rc_required(
+    uses: &mut [FxHashMap<ValueId, Uses>],
+    edges: &[ObservableEdge],
+    seeds: &[ObservableNode],
+) {
+    let mut adjacency: FxHashMap<ObservableNode, Vec<ObservableNode>> = FxHashMap::default();
+    for (source, target) in edges {
+        adjacency.entry(*source).or_default().push(*target);
+    }
+    let mut queue: VecDeque<ObservableNode> = VecDeque::new();
+    for seed in seeds {
+        let entry = uses[seed.0].entry(seed.1).or_default();
+        if !entry.share_rc_required {
+            entry.share_rc_required = true;
+            queue.push_back(*seed);
+        } else if !queue.contains(seed) {
+            queue.push_back(*seed);
+        }
+    }
+    while let Some(node) = queue.pop_front() {
+        if let Some(targets) = adjacency.get(&node) {
+            for &target in targets {
+                let entry = uses[target.0].entry(target.1).or_default();
+                if !entry.share_rc_required {
+                    entry.share_rc_required = true;
+                    queue.push_back(target);
+                }
+            }
         }
     }
 }
@@ -888,11 +1013,12 @@ pub(super) fn analyze_input(input: &PlanInput) -> Result<AnalysisResult, PlanErr
 
     // Build branch and alias propagation edges over all functions.
     let branch_edges = branch_edges_of(&input.functions);
+    let alias_edges = alias_value_edges(&input.functions);
     let mut use_edges: Vec<(usize, ValueId, ValueId)> = branch_edges
         .iter()
         .map(|(function, param, arg, _, _)| (*function, *param, *arg))
         .collect();
-    use_edges.extend(alias_value_edges(&input.functions));
+    use_edges.extend(alias_edges.iter().copied());
     use_edges.sort_by_key(|(function, source, target)| {
         (
             *function,
@@ -901,6 +1027,106 @@ pub(super) fn analyze_input(input: &PlanInput) -> Result<AnalysisResult, PlanErr
         )
     });
     use_edges.dedup();
+
+    // Ownership-count observations propagate symmetrically over branch parameters, storage
+    // aliases, direct-call instructions and explicit direct-call edges: a probe on any alias
+    // observes owner counts of the shared storage and disqualifies non-owning Share elision.
+    let mut name_to_function: FxHashMap<&str, Option<usize>> = FxHashMap::default();
+    for (index, function_input) in input.functions.iter().enumerate() {
+        let name = function_input.function.name.as_str();
+        if let Some(existing) = name_to_function.get_mut(name) {
+            *existing = None;
+        } else {
+            name_to_function.insert(name, Some(index));
+        }
+    }
+    let mut observable_edges: Vec<ObservableEdge> = Vec::new();
+    let mut observable_seeds: Vec<ObservableNode> = Vec::new();
+    let push_pair = |edges: &mut Vec<ObservableEdge>, a: (usize, ValueId), b: (usize, ValueId)| {
+        if a != b {
+            edges.push((a, b));
+            edges.push((b, a));
+        } else {
+            edges.push((a, b));
+        }
+    };
+    for (function, param, arg, _, _) in &branch_edges {
+        push_pair(
+            &mut observable_edges,
+            (*function, *param),
+            (*function, *arg),
+        );
+    }
+    for (function, result, source) in &alias_edges {
+        push_pair(
+            &mut observable_edges,
+            (*function, *result),
+            (*function, *source),
+        );
+    }
+    for call in &normalized_inputs {
+        let callee_params = &input.functions[call.callee].function.params;
+        for (arg_index, arg) in call.args.iter().enumerate() {
+            if let Some(param) = callee_params.get(arg_index) {
+                push_pair(
+                    &mut observable_edges,
+                    (call.caller, *arg),
+                    (call.callee, *param),
+                );
+            } else {
+                observable_seeds.push((call.caller, *arg));
+            }
+        }
+    }
+    for (fn_index, function_input) in input.functions.iter().enumerate() {
+        for (_, block) in function_input.function.blocks.iter() {
+            for inst in &block.insts {
+                if let InstOp::DirectCall { callee, args } = &inst.op {
+                    match name_to_function.get(callee.as_str()) {
+                        Some(Some(callee_index)) => {
+                            let callee_params = &input.functions[*callee_index].function.params;
+                            for (arg_index, arg) in args.iter().enumerate() {
+                                if let Some(param) = callee_params.get(arg_index) {
+                                    push_pair(
+                                        &mut observable_edges,
+                                        (fn_index, *arg),
+                                        (*callee_index, *param),
+                                    );
+                                } else {
+                                    observable_seeds.push((fn_index, *arg));
+                                }
+                            }
+                        }
+                        _ => {
+                            for arg in args {
+                                observable_seeds.push((fn_index, *arg));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    {
+        let mut edges = observable_edges.clone();
+        edges.sort_by_key(|((sf, source), (tf, target))| {
+            (
+                *sf,
+                u32::from(source.into_raw()),
+                *tf,
+                u32::from(target.into_raw()),
+            )
+        });
+        edges.dedup();
+        observable_edges = edges;
+    }
+    for (fn_index, function_uses) in base_uses.iter().enumerate() {
+        for (value, inject) in function_uses {
+            if inject.ownership_observable {
+                observable_seeds.push((fn_index, *value));
+            }
+        }
+    }
 
     // Global escape graph: internal edges, branch parameter edges and call edges.
     type Node = (usize, ValueId);
@@ -1085,6 +1311,7 @@ pub(super) fn analyze_input(input: &PlanInput) -> Result<AnalysisResult, PlanErr
     // on the order of the call list.
     let mut uses: Vec<FxHashMap<ValueId, Uses>> = base_uses.clone();
     propagate_uses(&mut uses, &use_edges);
+    propagate_observability(&mut uses, &observable_edges, &observable_seeds);
     loop {
         let mut next = base_uses.clone();
         for call in &derived_calls {
@@ -1121,18 +1348,84 @@ pub(super) fn analyze_input(input: &PlanInput) -> Result<AnalysisResult, PlanErr
             }
         }
         propagate_uses(&mut next, &use_edges);
+        propagate_observability(&mut next, &observable_edges, &observable_seeds);
         if next == uses {
             break;
         }
         uses = next;
     }
 
+    // A Share result can be elided to a non-owning Alias only when it can select the Borrowed
+    // strategy: its read-only proof holds, it does not escape, and the function is safe. Any
+    // other Share use keeps explicit reference counting and disqualifies Region reclamation of
+    // the shared source; the flag propagates over the same storage/branch/call graph.
+    let mut share_rc_seeds: Vec<ObservableNode> = Vec::new();
+    for (fn_index, function_input) in input.functions.iter().enumerate() {
+        let f = &function_input.function;
+        let function_safe = constraints[fn_index].may_fail.is_false()
+            && constraints[fn_index].may_suspend.is_false()
+            && !constraints[fn_index].host_interaction;
+        for (_, block) in f.blocks.iter() {
+            for inst in &block.insts {
+                if let InstOp::Share { value } = &inst.op
+                    && let Some(result) = inst.result
+                {
+                    let result_uses = uses[fn_index].get(&result).cloned().unwrap_or_default();
+                    let result_escape = final_escape[fn_index]
+                        .get(&result)
+                        .copied()
+                        .unwrap_or(EscapeState::Unknown);
+                    let result_obligations = obligations_by_fn[fn_index]
+                        .get(&result)
+                        .copied()
+                        .unwrap_or_default();
+                    let result_borrowable = function_safe
+                        && result_obligations.is_pure_data()
+                        && result_escape == EscapeState::NonEscaping
+                        && result_uses.shares == 0
+                        && result_uses.mutations == 0
+                        && result_uses.drops == 0
+                        && result_uses.stores == 0
+                        && result_uses.returns == 0
+                        && result_uses.failures == 0
+                        && result_uses.defect_reads == 0
+                        && !result_uses.call_mutates
+                        && !result_uses.call_escaping
+                        && !result_uses.call_escape_unknown
+                        && !result_uses.ownership_observable
+                        && result_uses.call_can_borrow;
+                    if !result_borrowable {
+                        share_rc_seeds.push((fn_index, *value));
+                    }
+                }
+            }
+        }
+    }
+    propagate_share_rc_required(&mut uses, &observable_edges, &share_rc_seeds);
+
+    let mut proven_unique_by_fn = Vec::with_capacity(function_count);
+    let mut ranges_by_fn = Vec::with_capacity(function_count);
+    let mut sizes_by_fn = Vec::with_capacity(function_count);
+    for (fn_index, use_map) in uses.iter().enumerate() {
+        let f = &input.functions[fn_index].function;
+        let share_counts: FxHashMap<ValueId, u32> = use_map
+            .iter()
+            .map(|(value, use_info)| (*value, use_info.shares))
+            .collect();
+        proven_unique_by_fn.push(super::proofs::compute_unique_proof(f, &share_counts));
+        let (ranges, sizes) = super::proofs::infer_ranges_and_sizes(f);
+        ranges_by_fn.push(ranges);
+        sizes_by_fn.push(sizes);
+    }
     let analyses = (0..function_count)
         .map(|fn_index| FunctionAnalysis {
             constraints: constraints[fn_index],
             obligations: obligations_by_fn[fn_index].clone(),
             uses: uses[fn_index].clone(),
             escape: final_escape[fn_index].clone(),
+            proven_unique: proven_unique_by_fn[fn_index].clone(),
+            ranges: ranges_by_fn[fn_index].clone(),
+            sizes: sizes_by_fn[fn_index].clone(),
             defs: defs_by_fn[fn_index].clone(),
         })
         .collect();
@@ -1173,6 +1466,9 @@ pub(super) fn value_constraints_for(
         })
         .unwrap_or(false);
     let static_unique = facts.ownership == Some(Ownership::Unique);
+    let proven_unique = analysis.proven_unique.get(&value).copied().unwrap_or(false);
+    let range = analysis.ranges.get(&value).copied().flatten();
+    let sizes = analysis.sizes.get(&value).cloned().unwrap_or_default();
     let read_only = u.mutations == 0
         && u.drops == 0
         && u.stores == 0
@@ -1204,8 +1500,13 @@ pub(super) fn value_constraints_for(
         read_only,
         fresh_allocation,
         static_unique,
+        proven_unique,
+        ownership_observable: u.ownership_observable,
+        share_rc_required: u.share_rc_required,
         stored_into_container: u.stores > 0,
         returned: u.returns > 0,
+        range,
+        sizes,
     }
 }
 
@@ -1966,7 +2267,7 @@ fn decide_strategy(
             && !constraints.call_escaping
             && !constraints.call_escape_unknown
             && (constraints.returned || constraints.mutations > 0));
-    if constraints.static_unique
+    if constraints.proven_unique
         && constraints.shares == 0
         && !constraints.stored_into_container
         && escape_allows_unique
@@ -1990,7 +2291,11 @@ fn decide_strategy(
         candidates.push(Candidate {
             strategy: CandidateStrategy::Unique,
             cost,
-            rule: SmolStr::from("static-unique-ownership"),
+            rule: SmolStr::from(if constraints.static_unique {
+                "static-unique-ownership"
+            } else {
+                "derived-unique-flow"
+            }),
             planned_repr,
         });
     }
@@ -2000,6 +2305,9 @@ fn decide_strategy(
         && !constraints.returned
         && !constraints.call_mutates
         && constraints.call_can_borrow
+        && !constraints.ownership_observable
+        && !constraints.share_rc_required
+        && !constraints.stored_into_container
         && matches!(ty, Type::Array(_) | Type::String)
     {
         if let Some(header) = loop_scope_for(cfg, uses, constraints, def_block) {
@@ -2062,7 +2370,7 @@ fn decide_strategy(
     let reason = if constraints.escape == EscapeState::Unknown {
         FallbackReason::new(FallbackCode::EscapeUnknown, "escape constraint is unknown")
     } else if constraints.escape == EscapeState::Escaping {
-        if constraints.static_unique {
+        if constraints.proven_unique {
             FallbackReason::new(
                 FallbackCode::NotUnique,
                 "unique ownership conflicts with shared or stored uses",
@@ -2183,7 +2491,7 @@ fn decide_aggregate(
             )
         })
         .unwrap_or(false);
-    if constraints.static_unique
+    if constraints.proven_unique
         && constraints.mutations > 0
         && constraints.shares == 0
         && constraints.escape == EscapeState::NonEscaping
@@ -2767,25 +3075,32 @@ fn plan_function_core(
                 }
                 InstOp::Share { value } => {
                     let result = inst.result;
-                    let rc = result
+                    let source_non_owning = pending_by_value[value_index(*value)]
+                        .as_ref()
+                        .map(|pv| {
+                            matches!(
+                                pv.strategy,
+                                StrategyPlan::Selected {
+                                    strategy: MemoryStrategy::Borrowed | MemoryStrategy::Region(_),
+                                    ..
+                                }
+                            ) && !pv.constraints.ownership_observable
+                        })
+                        .unwrap_or(false);
+                    let result_borrowed = result
                         .and_then(|v| pending_by_value[value_index(v)].as_ref())
                         .map(|pv| {
                             matches!(
                                 pv.strategy,
-                                StrategyPlan::RcFallback { .. } | StrategyPlan::Deopt { .. }
-                            )
+                                StrategyPlan::Selected {
+                                    strategy: MemoryStrategy::Borrowed,
+                                    ..
+                                }
+                            ) && !pv.constraints.ownership_observable
                         })
-                        .unwrap_or(false)
-                        || pending_by_value[value_index(*value)]
-                            .as_ref()
-                            .map(|pv| {
-                                matches!(
-                                    pv.strategy,
-                                    StrategyPlan::RcFallback { .. } | StrategyPlan::Deopt { .. }
-                                )
-                            })
-                            .unwrap_or(false);
-                    if rc {
+                        .unwrap_or(false);
+                    let alias_safe = source_non_owning && result_borrowed;
+                    if !alias_safe {
                         ops.push(PlanOp::RcShare {
                             source_index: inst_index,
                             result,

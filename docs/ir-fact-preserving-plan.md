@@ -1,7 +1,8 @@
 # Plan IR and memory-strategy planner: foundation record
 
 Status: implemented as an explicit layer in `crates/emela-ir/src/plan/` and covered by
-`crates/emela-ir/tests/plan.rs` (44 tests) and the real-benchmark integration test
+`crates/emela-ir/tests/plan.rs` (44 tests), `crates/emela-ir/tests/analysis_materialize.rs`
+(60 proof-analysis and materialisation tests), and the real-benchmark integration test
 `crates/emela-driver/tests/ir_fact_plan.rs`. It is not connected to the existing
 Core/LIR/codegen pipeline, changes no compiler or runtime behaviour, and adds nothing to
 `spec/`. The fact vocabulary and SSA fragment it builds on are recorded in
@@ -29,11 +30,11 @@ Low SSA. The implemented Plan IR sits on top of the fact-preserving SSA vocabula
   ownership/region facts, aggregate usage, release plan, guard records, release points,
   calling conventions, direct-call plans, a decision log with fact transitions and fallback
   plans, deterministic statistics and reports.
-- **Not yet a rewrite of the source function:** `PlanFunction.source` is a snapshot of the
-  fact-preserving input (with any planning-created regions appended to its region table). The
-  selected strategies, conversions and release changes are decisions and planned operations in
-  `PlanFunction.blocks`; materialising them into Low SSA and existing LIR passes is a later
-  integration step. The existing compiler pipeline does not call this module.
+- **Materialisation:** `materialize_function` and `materialize_module` turn a verified
+  `PlanFunction`/`PlanModule` into verified executable Low SSA functions and explicit
+  `DirectCall` operations. `PlanFunction.source` remains an immutable snapshot; the materialised
+  function inserts explicit conversions, aliases, RC shares, releases, region resets and
+  direct-call instructions. The existing compiler pipeline does not call this module.
 
 The public surface is in `emela_ir::plan` (`crates/emela-ir/src/plan/mod.rs`):
 
@@ -41,10 +42,21 @@ The public surface is in `emela_ir::plan` (`crates/emela-ir/src/plan/mod.rs`):
   guards, fallbacks, conventions, calls, decisions, statistics and `CostModel`).
 - `planner.rs`: `plan_function`, `plan_module`, `plan_summary` and the decision rules.
 - `verify.rs`: `verify_plan_function`, `verify_plan` (collects every error class).
+- `analysis.rs`: public proof analysis and derived-input API (`analyze_function`,
+  `analyze_function_with_metadata`, `analyze_plan_input`, `derive_function_metadata`,
+  `derive_plan_input`, `derive_plan_input_from_functions`, `derive_type_obligations`,
+  `core_type_obligations`, `analyze_core_function_obligations`,
+  `derive_core_function_metadata`).
+- `materialize.rs`: verified Low SSA materialisation (`materialize_function`,
+  `materialize_module`, `verify_materialized_function`, `verify_materialized_module`,
+  `MaterializedFunction`, `MaterializedModule`, `MaterializedCall`, `MaterializedConversion`,
+  `MaterializeError`, `MaterializationStats`).
 - `execute.rs`: explicit reference translation and interpretation layer
   (`materialize_for_eval`, `interpret_plan`, `interpret_plan_with_limit`,
   `plan_op_counts`, `plan_op_counts_in_blocks`, `loop_body_blocks`).
 - `cfg.rs`: dominance, natural-loop and edge helpers shared by the planner and verifier.
+- `proofs.rs`: shared sound range/size and unique/shared-free proof inference used by the
+  planner, verifier and public analysis.
 
 ## 2. Vocabulary
 
@@ -191,6 +203,76 @@ fail/suspend/host constraints, then branch-parameter use propagation is re-run t
 point. Bounds-deficit `Defect` blocks are not treated as `Fail` edges; they are explicit
 guards/defects preserved by the source fragment.
 
+### 3.2.1 Real proof analyses derived from lowered IR and Core shapes
+
+`plan::analysis` exposes the facts the planner derives instead of requiring hand-built
+annotations:
+
+- **Escape and read-only:** `analyze_function` / `analyze_plan_input` report per-value escape
+  (`NonEscaping`, `Escaping`, `Unknown`), read-only classification, fresh-allocation flags and
+  call-use flags. Escape flows through record/sum/array extraction, container stores, `Share`,
+  `ReprConvert`, `Alias`, branch parameters and interprocedural direct-call edges; an unknown
+  case stays `Unknown` instead of being treated as non-escaping.
+- **Uniqueness and shared-free flow:** a value is `proven_unique` when it carries a static
+  `Unique` fact with no `Share` use on it or its alias flow, or when it is an
+  `Alias`/`ReprConvert` of such a value, or a branch/loop parameter whose incoming arguments are
+  all proven unique and shared-free (a self back edge passing the same token is not a second
+  owner). A static `Unique` fact does not bypass a `Share` use: `proven_unique` is false when any
+  `Share` or alias flow can add an owning reference. `ownership_observable` propagates
+  symmetrically across storage-alias edges (`Share`, `ReprConvert`, `Alias`, `ArraySetUnique`
+  results, and heap-bearing `ArrayGet`/`ArrayGetProven`/`RecordGet`/`EnumField` result/base
+  extraction edges), branch parameter/argument edges and direct-call edges (both
+  `InstOp::DirectCall` by unique callee name and explicit `PlanInput.calls`), so a probe on any
+  alias or callee parameter taints every value sharing its storage; a fresh `ArraySetCopy`
+  result is an independent allocation and is not linked into the source storage component;
+  unresolved direct-call arguments are marked observable conservatively. Unknown or shared
+  values remain `proven_unique = false` and the planner keeps its reference-counted or deopt
+  fallback. In the
+  real lowered n-body functions this proves two derived join parameters unique in
+  `offset_momentum` (four unique values total, one RC fallback value); `attract` proves four
+  static shared-free values and `planets` one. Other static `Unique` values in fannkuch and the
+  n-body functions are disqualified when `Share`/alias flow can add an owner, and fannkuch keeps
+  its explicit `Share` fallback.
+- **Purity, failure, suspension, host and `with` release:** effects and defects rows are derived
+  from actual instruction contracts, result rows, `Observe` events and `Defect`/`Fail`
+  terminators. A `DirectCall` contributes unknown fail/suspend, host interaction and
+  `with`-release conservatively, so a function containing an unresolved call never reports
+  `Known(false)` for fail or suspend. `analyze_plan_input` joins resolved callee effect/defect
+  rows for both `InstOp::DirectCall` (by unique function name) and explicit `PlanInput.calls`
+  (by caller/callee index), unioning rows; unresolved, duplicate or cyclic-only call
+  dependencies stay unknown (`None`). A single-function `derive_function_metadata` only sees
+  direct-call instructions in that body; interprocedural call-site effects/constraints are
+  represented by `analyze_plan_input`. `FunctionProofs` reports the effect/defect union, `pure`,
+  effective `may_fail`/`may_suspend`, `host_interaction` and `has_with_release`.
+  `derive_function_metadata` records derived unknown fail/suspend conservatively for such
+  functions.
+- **Type obligations:** `derive_type_obligations` propagates rules through records, sums and
+  arrays. `core_type_obligations` and `analyze_core_function_obligations` classify monomorphic
+  Core types recursively through arrays, tuples, enum variants and type arguments:
+  `Handler`/`Evidence`/`Cell` propagate `finalizer`, `Any`/`Fn`/external enums and
+  uninstantiated parameters propagate `untracked` (or `unknown` outside a definition), and a
+  `WithBind` with a release marks its type (and containing containers) `with_release`.
+  `derive_core_function_metadata` combines those rules with the lowered-function proof into
+  planner metadata and joins Core `fails`/`suspends` flags.
+- **Ranges and sizes:** `infer_ranges_and_sizes` trusts explicit `Facts::range` and derives ranges
+  from constants, non-wrapping arithmetic, comparisons, `ArrayLen` of established constant sizes
+  and the hull of branch arguments. Loop inductives or arithmetic that do not reach a stable
+  bounded fixed point widen to unknown (`None`). Size facts start from explicit facts and add
+  sound constant lengths for `ArrayFromList`, constant non-negative `ArrayRepeat` and preserved
+  lengths on stores/aliases. Unknown ranges remain `None`; no fact is invented.
+
+`derive_function_metadata` derives escape, `may_fail` and `may_suspend` metadata from the source
+body. `derive_plan_input` enriches supplied metadata without overriding obligations or explicit
+annotations, and `derive_plan_input_from_functions` builds a `PlanInput` from lowered functions
+and calls. The plan verifier re-runs the same analysis and cross-checks recorded `proven_unique`,
+`range`, `sizes`, effects/defects and constraints, so a forged proof is rejected. For
+`ownership_observable`, single-function plan verification requires the recorded value to be at
+least the local source analysis (call-propagated observations may make it conservatively true),
+while full-module `verify_plan` compares the complete fixed-point `ValueConstraints` exactly.
+`MaterializedFunction` does not carry an `ownership_observable` field and
+`verify_materialized_module` does not re-check that plan field; materialisation relies on the
+verified plan and its Low SSA verifier checks.
+
 ### 3.3 Pure-data candidate rules
 
 For pure-data values (no obligations):
@@ -212,13 +294,25 @@ For pure-data values (no obligations):
     call use is a known total, non-escaping read-only call with a
     total/non-suspending/non-escaping function. The planned ownership is `Borrowed` derived
     from the read-only proof.
-  - `Unique` when the input carries a static `Unique` ownership fact (the planner never creates
-    uniqueness without one), the value has no `Share` use, is not stored into a container, and
+  - `Unique` when the value has a proved shared-free uniqueness fact (`proven_unique`, static or
+    derived by the analysis), the value has no `Share` use, is not stored into a container, and
     is either non-escaping or escapes only through a return/consuming in-place mutation with no
-    escaping call. Ownership `Unique` is kept.
+    escaping call. Ownership `Unique` is kept or derived from the listed proof sources.
   - `Region(scope)` when the value is a fresh allocation (`ArrayRepeat`, `ArrayFromList`,
-    `StringAppend`, `ArraySetCopy`), non-escaping, not returned, and its call uses are absent
-    or known total read-only calls. A value defined in a natural loop whose uses — including
+    `StringAppend`, `ArraySetCopy`), non-escaping, not returned, not stored into a container
+    (`stored_into_container` must be false), has no ownership-count observation
+    (`OwnershipUnique` on it or its alias flow; `ownership_observable` is recorded and
+    verified), has no `Share` use that must materialise as `RcShare` (`share_rc_required`
+    propagates over storage/branch/call edges and is false only when every `Share` result is
+    read-only, non-escaping and eligible for the `Borrowed` alias plan), and its call uses are
+    absent or known total read-only calls. A `Share` use is allowed only when
+    `share_rc_required` is false; in that case the plan materialises the share as a non-owning
+    `Alias`. When an ownership-count observation exists (for example a COW `OwnershipUnique`
+    branch), the value is stored into a container, or a `Share` result is dropped/escaped/unsafe
+    and needs `RcShare`, `Region` is rejected and the `Share` is kept as an explicit `RcShare`.
+    A fresh independent `ArraySetCopy` result is not part of the source array's region even when
+    the source is region-allocated; a returned fresh copy is allowed. A region value may flow
+    through an ordinary branch block parameter (SSA forwarding alias). A value defined in a natural loop whose uses — including
     uses of all transitive `Share`/`ReprConvert`/`ArraySetUnique`/heap-extraction aliases and
     aliases carried through branch parameters — stay inside one iteration and which is not
     stored, is not passed to a call and does not cross an iteration boundary gets a
@@ -266,6 +360,157 @@ For pure-data values (no obligations):
 - The fallback plan on every decision is one of `Guarded { guard, fail_block, fallback }`,
   `ReferenceCounted { reason, release_sites }` or `Deopt { reason }`. Missing fallbacks are a
   verifier error.
+
+### 3.5 Low SSA materialisation boundary
+
+`materialize_function` and `materialize_module` are the executable, verified boundary between
+Plan IR and the fact-preserving Low SSA fragment. The materialiser first runs the plan verifier
+and its own fallback/guard/release-emission checks, then builds Low SSA and verifies it with
+`emela_ir::verify`; it never returns a function or module that fails verification.
+
+**Low SSA vocabulary added for materialisation:**
+
+- `InstOp::Alias { value }`: a non-owning alias with the source value's type and representation.
+  It performs no reference-count increment, must claim `Borrowed` (or absent) ownership rather
+  than `Owned`/`Unique`/`Shared`, and must preserve the source's region, range, element layout
+  and size facts. A derived alias provenance must name its source. A borrowed alias remains
+  valid only while its source token is live: `Alias` and `ReprConvert` form an undirected
+  equivalence class in the consume dataflow, so consuming/dropping either a source or its alias
+  invalidates both directions (and through branch/loop paths), and an alias use after source
+  consumption is `UseAfterConsume`. A plan `Alias` is allowed only when source and result
+  are proved non-ownership-observable and the result is a `Borrowed` view; a plan `RcShare`
+  remains `InstOp::Share` whenever sharing/COW or owner-count semantics are observable.
+- `InstOp::RegionReset { region }`: an explicit region reclamation operation with no result. The
+  verifier checks that the region exists, belongs to a value in the function, and has kind
+  `Function` or `LoopIteration`. Region/storage aliases are computed to a fixed point over
+  `ReprConvert`, `Alias`, `Share`, consumed `ArraySetUnique` results and branch parameters.
+  Heap-bearing container extraction results (`ArrayGet`, `ArrayGetProven`, `RecordGet`,
+  `EnumField`) are independent of the container's region component only when the result facts
+  claim ownership. An owning result (`Shared`, `Owned` or `Unique`; source lowering emits
+  `Shared`) denotes a distinct heap element, is not required to be the container's unique owner,
+  and survives the container's reset. A scoped-region container requires an owning extraction
+  result: a non-owning result (`Borrowed` or absent ownership) from a scoped-region container is
+  rejected (`InvalidRegionReset`) even for local uses before reset, and the evaluator does not
+  tag extracted objects with a container region. A non-owning extraction result from a
+  non-region container is a borrowed view valid only while the container token is live: the
+  consume dataflow unites it with the container, `Alias` and `ReprConvert` results join the same
+  lifetime class, and branch parameters/arguments and container aliases preserve the dependency,
+  so using or returning the view after the container is consumed by `Drop` or `ArraySetUnique`
+  is `UseAfterConsume`; local uses before consumption, `Alias` forwarding and branch-parameter
+  forwarding remain valid while the container is live. Storing a non-owning view into a record,
+  sum or array slot retains one owning reference to the underlying array object in that slot, so
+  the stored value stays backed after the source container token is consumed while the stored
+  container lives; a later non-owning extraction from the stored container follows that
+  container's lifetime. A heap-bearing extraction result cannot carry a scoped region fact; such
+  a claim is rejected whether the result is owning or non-owning.
+  Values in a scoped region's storage component may be `Unique` owners, forwarding SSA aliases
+  (block parameters and region-preserving conversions with `Owned`/`Unique` forwarding facts,
+  which do not create a second owner), or non-owning `Borrowed` `Alias` views produced for a
+  non-observable `Share`; direct region-fact values still require `Unique` (or a `Borrowed`
+  alias). Additional owning/shared values (`Shared` `Share` results, unaliased `Shared`/`Owned`
+  values and `None`-ownership values other than non-owning `Borrowed` alias views), storing a
+  region value into an aggregate/array, `Share` with `Shared`, `Drop`, conversion-derived
+  return/fail/defect use, and out-of-loop uses are rejected, and a reset cannot target a
+  multiply-owned or live-owner object. A `ReprConvert` or array store result may introduce a
+  scoped region fact only on a uniquely owned fresh allocation result (`ArrayRepeat`,
+  `ArrayFromList`, `StringAppend`, `ArraySetCopy`); a conversion or array store result that would
+  place an owning extraction result, alias, `Share` result, conversion result or other
+  independently owned object in a scoped region is rejected with `InvalidRegionReset`, and an
+  array store result may carry a scoped region fact only when its array operand already carries
+  the same region or is a uniquely owned fresh allocation with no other region. `ReprConvert`
+  cannot change an existing scoped region id to a different one (region-preserving,
+  fresh-allocation absent-to-region and region-to-absent roundtrips are allowed), and a storage
+  component containing more than one scoped region is rejected.
+  `ArraySetUnique` results alias their consumed source token; `ArraySetCopy` results are fresh,
+  independent allocations and are not linked into the source region component. Legitimate
+  roundtrip conversions, branch-parameter forwarding and non-escaping `Borrowed` alias reads
+  remain valid. A loop-iteration reset is the leading instruction(s) of a natural-loop header and
+  appears once; loop-iteration values are defined inside (not at) the loop header/body and used
+  only within the loop body, and may not cross a branch argument out of the iteration. A
+  function-region reset is at the end of every function exit block after all other instructions,
+  appears once per exit block, and never inside a natural loop. Static/Heap/Host regions cannot
+  be reset.
+- `InstOp::DirectCall { callee, args }`: an explicit direct call with a callee name and argument
+  values. The single-function verifier checks the callee name and argument dominance. The module
+  verifier (`verify_materialized_module`) checks the call record against the callee signature,
+  argument/result types and uniqueness of non-empty function names, scans every function
+  instruction for `DirectCall` and requires exactly one matching record, checks argument
+  convention count and that `Borrowed`/`Region` cannot be result conventions, requires a result
+  slot for non-`Value`/`Unique` results, rejects unrecorded source `DirectCall` instructions,
+  checks specialization agreement, and requires fast ownership conventions (`Borrowed`,
+  `Unique`, `Region`) only when fail/suspend are `Known(false)` and host interaction is false
+  (`Unknown` is not safe). `Value` scalar/inline pass-by-value is not an ownership-cleanup fast
+  convention, matching the planner and plan verifier, so it stays valid on failing, suspending or
+  host calls. Target call ABI and backend code generation remain future work; the reference
+  module evaluator (`eval_module`, `eval_module_traced_with_limit`) gives by-value call
+  semantics: arguments are exported into a fresh callee evaluation and the returned value is
+  imported into the caller.
+
+**What is kept, killed and derived:**
+
+- **Kept:** source type, instruction semantics and evaluation order, source control flow,
+  observation events and order tokens, explicit drops preserved by release points, source `Share`
+  operations selected as `RcShare`, and the input value facts needed by source instructions.
+- **Derived:** every planned representation change becomes an explicit `ReprConvert` with a
+  derived value carrying the planned facts; `PlanOp::Release` becomes an explicit `Drop`,
+  `PlanOp::RcShare` becomes `Share`, `PlanOp::Alias` becomes `Alias`, `PlanOp::Observe` keeps its
+  event, and `PlanOp::RegionReset` becomes `RegionReset`. Dominated instruction and terminator
+  uses are rewritten to the converted values where the consumer accepts the planned
+  representation (array/string consumers, returns, allowed terminator operands); where a source
+  instruction requires its original representation an explicit roundtrip `ReprConvert` is
+  inserted before the instruction or terminator, so converted values feed all consumers and the
+  result still verifies. `Alias` results carry the planned non-owning `Borrowed` ownership merged
+  with the source's region/range/layout/size facts.
+- **Killed:** plan-only decision metadata, strategy labels, cost values, proof strings and fallback
+  decisions stay in the plan report rather than in executable instructions; `PlanOp::ElideDrop`
+  removes a pure-data source `Drop` only when the plan proved a stack/inline/borrowed/region or
+  unique release path. Source values keep their input facts (including contract-required
+  ownership, effects, defects, layout and size facts for `Share` and other primitive contracts),
+  so a verified plan whose result strategy changes e.g. `Share` to `Borrowed` still materialises a
+  contract-valid `Share` result. Planned `Borrowed`/derived `Unique` facts that do not change
+  representation remain plan proofs; representation changes are represented by conversions and
+  roundtrips.
+
+**Fallbacks and guards:** source `Guard` terminators keep their explicit pass and fail branches;
+materialisation refuses a plan guard with a missing branch or fallback. A `Deopt` plan keeps the
+original source operations on the fallback path. A guarded decision keeps its source guard
+branch as the explicit fallback path; no hidden failure is introduced. The materialiser refuses
+plans with missing decision/guard/call fallbacks, dropped finalizer or `with` releases, invalid
+region resets, unsafe fast conventions or unproved fast strategies, with structured
+`MaterializeErrorKind` errors.
+
+**Reference evaluator semantics:** `RegionReset` marks every live heap object tagged with that
+region as freed (owners zero), so later reads observe an ownership defect; `ArrayLen`,
+`OwnershipUnique`, `Alias`, array reads/stores, `Share`, `Drop`, `tag_region` and `export`
+reject freed or unowned arrays with an `OwnershipViolation` defect; `ReprConvert` to a region
+tags the underlying array object with the result value's region fact and rejects tagging a
+freed or unowned object, or a scoped-region object with an owner count other than one, with
+`OwnershipViolation`; heap extraction
+instructions retain one reference to nested array results only when the result facts claim
+ownership (`Shared`, `Owned` or `Unique`), while a non-owning borrowed view does not change
+owner counts, and every container field or element slot construction, repeat, store or copy
+retains the nested array references of its value, including a stored non-owning view, so the
+stored slot keeps that array object live; `Alias` returns the same runtime value with no
+reference-count change;
+`DirectCall` evaluates its arguments, runs the
+callee in a fresh evaluator with by-value arguments, binds the returned value and propagates
+outcomes; `OpCounts` counts aliases, region resets and direct calls. Real finalizer callbacks,
+host calls and shared-heap call ABIs are not modelled by the reference evaluator; release
+ordering is represented by preserved `Drop` and `Observe(WithRelease)` events and compared
+through `eval_traced_with_limit`.
+
+**Supported fragment and structured refusals:** direct-call materialisation requires a call block
+and supports resultless calls, unused result slots, and call result slots used only by dominated
+terminators. Result-slot analysis checks source instructions before conversion insertion, then
+collects the original slot and its materializer-inserted conversion chain; a fresh `DirectCall`
+result replaces dominated terminator uses of converted values with the same type and
+representation, and inserts an explicit roundtrip `ReprConvert` before the terminator when the
+consumer (for example a branch-argument block parameter) requires another representation of the
+same type. A terminator use with a different type or an unavailable conversion is refused.
+A source instruction using the result slot returns `UnsupportedCall`; a representation change
+without a valid `ConversionKind` returns `ConversionImpossible`; any plan or Low SSA verification
+failure returns `PlanInvalid`, `MissingRelease`, `InvalidRegionReset`, `UnsafeConvention`,
+`UnsoundProof` or `VerificationFailed`.
 
 ## 4. Cost model and deterministic selection
 
@@ -417,7 +662,12 @@ kind and message. They check:
   exactly once in every function exit block after all source operations, never in non-exit
   blocks or inside a natural loop; function-region values are not returned/failed/escaping.
   Missing, duplicated, misplaced or unused resets are rejected, as is region drop elision
-  without a reset.
+  without a reset. A scoped-region container requires an owning heap extraction result; a
+  non-owning extraction result from such a container is rejected. A representation conversion or
+  array store result may introduce a scoped region fact only on a uniquely owned fresh
+  allocation result (or preserve a region the input already carries); a conversion, array store
+  result or extraction that would place an independently owned object in a scoped region is
+  rejected.
 - **Release semantics:** every source `Drop` and `Observe(WithRelease)` must have exactly one
   matching release point at the exact source location, value/order/detail and obligation;
   clearing release point records is rejected, as are duplicate or misplaced records.
@@ -477,7 +727,10 @@ trusts:
 
 ### 6.3 Execution/translation layer and limits
 
-`execute.rs` is an explicit reference translation for semantic tests, not a backend:
+`execute.rs` keeps the earlier explicit reference translation for semantic tests, and
+`materialize.rs` is the verified Low SSA materialisation described in §3.5. Neither is a target
+backend. `materialize_for_eval` translates a `PlanFunction` into a fact-preserving `Function` for
+the existing reference evaluator:
 
 - `materialize_for_eval` translates a `PlanFunction` into a fact-preserving `Function` for the
   existing reference evaluator: `Alias` operations are removed and their uses substituted by
@@ -583,36 +836,139 @@ trusts:
   unknown suspension, missing call/convention fallback, wrong result convention,
   finalizer-borrowing call and finalizer-bearing parameter non-RC convention.
 
+`crates/emela-ir/tests/analysis_materialize.rs` (60 tests) covers the proof analyses and
+materialisation:
+
+- escape/read-only proofs through record extraction, returned containers and interprocedural
+  direct calls;
+- unique/shared-free proofs through branch joins, loop header parameters, self back edges,
+  `Share` disqualification and `ReprConvert` aliases, plus planner selection of derived unique
+  strategies;
+- purity, effect/defect rows, fail/suspend/host/defect terminators and events;
+- type obligations through IR records/sums/arrays and monomorphic Core arrays, tuples, enums,
+  `Cell`/`Evidence`/`Any` and `with` release containers;
+- established constant ranges/sizes and unknown loop-inductive ranges, plus deterministic
+  analysis/planning;
+- verified materialisation of pure values, unique stores, read-only aliases, region loops (with
+  explicit `ToRegion`/`RegionReset` and evaluator reset counts), finalizer/`with` release traces,
+  elided pure drops, and direct-call modules with `DirectCall` execution;
+- COW/Share differential probe: a fresh array with `Share`, `OwnershipUnique` and
+  `ArraySetUnique`/`ArraySetCopy` keeps an explicit `Share` in the plan and materialised function
+  and returns `0` as the source does; a forged `Region` plan with an ownership-count observation
+  is rejected; static `Unique` with a `Share` use is not `proven_unique`;
+- direct-call proof probes: resolved effectful/defective callee joins effect/defect rows and
+  unknown fail/suspend, unresolved callees keep rows unknown, and `derive_function_metadata`
+  records unknown constraints; module verifier negatives for unrecorded source `DirectCall`,
+  duplicate function names, wrong convention counts, `Borrowed`/`Region` result conventions,
+  `Unknown` fast-call constraints, resultless non-Value/Unique results and orphan call records;
+- Share contract probe: an `RcFallback` source with a `Borrowed` `Share` result materialises a
+  contract-valid `Share` with `Shared` result ownership and evaluates equally;
+- conversion-consumer probes: Box conversion feeds a return terminator and Region conversion
+  feeds `ArrayLen`, with verification and evaluator equality;
+- Low SSA verifier probes for missing function/loop resets, returned region values,
+  function-region resets inside loops, multiply-owned reset values, alias region/range/ownership
+  violations, and evaluator freed `ArrayLen`/region-tag/export defects;
+- symmetric `ownership_observable` probe across branch parameters, `Share` aliases and
+  `PlanInput.calls` (callee `OwnershipUnique` taints caller argument and keeps `RcShare`),
+  effect/defect proof joins across explicit `PlanInput.calls`, region storage-alias probes
+  (region value stored in returned record, region->ref converted return, region->ref Share,
+  borrowed alias after source `Drop`), a positive region roundtrip-conversion-in-loop verifier
+  and materialiser test, a suspending-callee `Convention::Value` materialisation test, and a
+  converted direct-call result-slot materialisation test; non-observable Region + Share plan
+  materialising a Borrowed Alias; Region container-storage rejection agreed by planner and
+  materialiser; Region source with `ArraySetCopy` returning the independent fresh copy; and
+  undirected consume-alias equivalence (conversion dropped then source used, branch parameter
+  alias dropped then parameter used) plus branch-argument result-slot roundtrip conversion;
+  Region with dropped Share planning `RcShare` and materialising balanced Share/Drop; Region
+  value flowing through an `Owned` block parameter; and rejecting a `ReprConvert` that retags a
+  scoped region id (with evaluator defect confirmation); rejecting a `ReprConvert` that
+  introduces a scoped `Function` or `LoopIteration` region on an owning extraction result
+  (shared-owner repro, new-region and no-explicit-share variants, `Alias`/box-conversion/`Share`
+  intermediate sources) or an `ArraySetUnique` result that introduces a scoped region not
+  carried by its array operand, while a `ReprConvert` introducing a scoped region on a unique
+  fresh allocation still verifies and evaluates; a non-region non-owning extraction view stored
+  into a record or array slot verifies and evaluates with the slot retaining the underlying
+  array after the inner token is dropped and the source container slot is overwritten by
+  `ArraySetUnique`;
+- nested `Array[Array[Int]]` region-extraction probes: a fresh outer array planned as a function
+  region with `ArrayGetProven` and a read-only `Share`/`ArrayLen`, and the same shape planned as
+  a loop-iteration region with `ArrayGet` and `ArrayLen`, both materialise, verify as Low SSA
+  and match the source evaluator outcome with region resets; an extracted `Shared` element
+  returned across an outer function-region reset verifies and evaluates to the live inner array
+  (the independent owning view is not freed by the outer reset), while region container storage
+  rejection remains covered; a forged scoped region fact on the extracted result with `Unique`
+  ownership is rejected;
+- extraction ownership probes: `Borrowed` and absent-ownership extraction results for all four
+  operations (`ArrayGet`, `ArrayGetProven`, `RecordGet`, `EnumField`) from function- and
+  loop-iteration-region containers are rejected with `InvalidRegionReset` whether used locally
+  or returned, including mixed owning and non-owning extraction from the same container, an
+  independent `Shared` owner outside the region, branch-parameter forwarding and two regions
+  sharing an element; owning `Shared`/`Owned`/`Unique` extraction results for all four
+  operations survive function and loop resets and evaluate to the live inner array (including
+  the independent owner and two-region cases); a non-region container with a non-owning
+  extraction result permits local uses before consumption and `Alias`/branch forwarding, rejects
+  uses and returns after `Drop` or `ArraySetUnique` with `UseAfterConsume`, and evaluator probes
+  confirm owning extraction retains nested references while non-owning extraction leaves owner
+  counts unchanged, and storing a non-owning view in a container slot retains a reference to the
+  underlying array; stored and aliased non-owning views from region containers are rejected
+  with the region rule isolated from alias fact errors.
+
 `crates/emela-driver/tests/ir_fact_plan.rs` lowers and plans the real benchmark hot functions:
 fannkuch-redux `run`, `next`, `count_flips`, `flip`, `shift`, `refill` and n-body `planets`,
 `offset_momentum`, `energy$outer`, `attract`, `positions`, `velocities`, `simulate`. Every
-plan verifies. The test compares source and planned-translation reference evaluation for
-fannkuch `run` at `n=5` and n-body `planets`/`offset_momentum`/`energy` initial energy bits
-(`0xbfc5a441459acfc8`). The test asserts zero RC duplicate/release operations in the loop
-bodies of the real lowered n-body functions `planets`, `offset_momentum`, `energy$outer`,
-`attract` and `positions`. Fannkuch `run` currently has 6 `RcShare` operations in its plan (8
-counted across loop-block queries) and 0 release operations because the lowered facts do not
-prove the shared array tokens unique/shared-free; the test asserts those fallback counts.
-Those are planner fallbacks, not claims of a zero-RC proof for unannotated real fannkuch
-shares; the representative tests above pin the zero-RC plan with static unique/borrow facts.
+plan verifies. The test derives metadata with `derive_core_function_metadata`, checks deterministic
+`analyze_function` proofs, materialises every plan with `materialize_function`, verifies every
+materialised function, and compares source, plan-translation and materialised Low SSA traces and
+outcomes. The expected materialised trace is computed from the source trace by removing exactly
+the drop occurrences assigned to a plan-elided release point using per-value release-point
+occurrence order (not by retaining every drop of a value with any preserved point); repeated
+occurrences reuse the last flag for loop executions. Observations, defects, failures and their
+order must match exactly. The mapping uses static release-point order per value; the drivers in
+this test do not mix preserved and elided points for the same value across unordered branches. The materialised benchmark functions evaluate to fannkuch `(11, 7)` at
+`n = 5` and n-body initial, one-iteration and two-iteration energy bits
+`0xbfc5a441459acfc8`, `0xbfc5a43f830e2430` and `0xbfc5a43dbe5b5e1a`. The test asserts zero static
+RC duplicate/release operations in the loop bodies of the real lowered n-body functions
+`planets`, `offset_momentum`, `energy$outer`, `attract` and `positions`; the materialised
+loop-block RC/drop instruction count equals the plan count for every function. It also asserts
+948 dynamic `Share` executions for materialised fannkuch `run` at `n = 5` (source and materialised
+outcomes and traces match).
+Honest residual counts after the ownership-observation guard: all real fannkuch/n-body functions
+plan `Region` 0 because their array functions contain `OwnershipUnique`/COW probes, so
+materialised conversions and region resets are 0 in these real functions. Fannkuch `run` keeps 6
+static `RcShare`/`Share` instructions (8 loop-block fallback operations), 0 releases and 948
+dynamic Share executions at `n = 5`; `next`/`count_flips`/`flip`/`shift`/`refill` keep 3/1/1/1/1
+static Share instructions and 1/1/0/0/0 loop-block fallback operations. N-body
+`planets`/`offset_momentum`/`energy$outer`/`attract`/`positions` have zero static loop RC/drop
+operations, but the materialised functions still contain fallback RC operations outside loops
+(`offset_momentum` 0, `energy$outer` 0, `attract` 1, `positions` 1, `velocities` 2 and `simulate`
+4 static `Share` instructions; `energy$outer` has one materialised `Alias`), so this is not a
+claim that the whole functions are RC-free. The shared-free analysis proves two derived join
+parameters unique in `offset_momentum` (four unique values total, one RC fallback), four static
+shared-free values in `attract`, one in `planets`; static `Unique` values with `Share`/alias flow
+in the other functions are not claimed shared-free, and fannkuch `Share`/COW sharing remains a
+conservative fallback.
 
 ## 8. Remaining integration work
 
-The foundation deliberately does not change the default pipeline. Remaining work for the
-next integration task:
+The foundation deliberately does not change the default pipeline. The real analyses and the
+verified Low SSA materialisation are implemented above; remaining work for the next integration
+task:
 
-- Feed real analysis proofs (ranges, sizes, uniqueness, escape, purity) into
-  `FunctionMetadata`/input facts instead of relying on hand-built facts and annotations.
-- Materialise selected plan operations into the fact-preserving SSA/Low SSA fragment:
-  insert/remove `ReprConvert`, region resets, explicit guard/fallback branches, release
-  operations and call instructions; add calls to the Low SSA fragment and backends.
-- Replace `Share` aliases/RC fallback only when the plan proves value semantics preserved;
-  keep explicit COW/guard fallbacks for unproven shared arrays.
-- Connect the plan layer to the existing Core/LIR/codegen pipeline for the benchmark hot
-  functions and measure real target code; once replacements are complete, retire the
-  equivalent Heap/LIR analyses and passes.
-- Prove region lifetimes and ownership across loops/calls with a stronger verifier
-  (including translation validation for each materialised transformation), and model real
-  finalizer/`with` release actions and host boundaries in execution tests.
+- Connect the materialised Low SSA functions and explicit `DirectCall` operations to target
+  measurement and code generation: define the call ABI/shared-heap contract for each backend,
+  lower `Alias`, `RegionReset` and `DirectCall`, and validate the materialised benchmark hot
+  functions against the existing Core/LIR/codegen path before replacing passes.
+- Replace `Share` aliases/RC fallback only when a stronger proof establishes shared-free
+  semantics; keep explicit COW/guard fallbacks for unproven shared arrays such as the real
+  fannkuch arrays. The current Low SSA region verifier is a structural CFG/fact check (not a
+  runtime reachability proof) and the materialiser keeps source contract facts with explicit
+  roundtrip conversions; evidence/closure/host call models and richer alias/region proofs remain
+  open.
+- Add proof-producing guard elimination (`ArrayGetProven` conversion) and translation validation
+  for each materialised transformation; the current range/size analysis is sound but
+  deliberately conservative for unbounded loops and unknown values.
+- Model real finalizer/`with` release callbacks and host boundaries in execution tests; the
+  current traced evaluator records preserved release/observation order but does not invoke host
+  callbacks.
 - Add per-shape cost measurements so the planning cost model can be calibrated; the current
   costs are deterministic policy units, not measured native costs.

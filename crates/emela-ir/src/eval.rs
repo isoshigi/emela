@@ -5,12 +5,15 @@
 //! - `Int` as wrapping 32-bit two's-complement values, `Bool`, and strict IEEE-754 `Float`
 //!   operations (no reassociation, contraction or reordering);
 //! - arrays as heap objects with explicit owning-reference counts, so `OwnershipUnique`,
-//!   `ArraySetUnique`, `ArraySetCopy`, `Share` and `Drop` behave observably;
+//!   `ArraySetUnique`, `ArraySetCopy`, `Share` and `Drop` behave observably; tagging an array
+//!   object with a scoped (`Function` or `LoopIteration`) region requires a live object with
+//!   exactly one owner, and `RegionReset` marks every live object tagged with that region freed;
 //! - nested array references inside records, sums and arrays: every container field or
 //!   element slot retains the nested array references of the value written to it, reading a
-//!   field or element retains a new reference to any nested array, copying an array retains
-//!   the nested references held by the copied slots, and replacing a slot releases the old
-//!   slot's nested references;
+//!   field or element with an owning (`Shared`, `Owned` or `Unique`) result retains a new
+//!   reference to any nested array while a non-owning borrowed view does not change owner
+//!   counts, copying an array retains the nested references held by the copied slots, and
+//!   replacing a slot releases the old slot's nested references;
 //! - inline records by value and strings by value;
 //! - explicit guards, defects with static, value or structured messages, failures and
 //!   observation counts;
@@ -90,6 +93,9 @@ pub struct OpCounts {
     pub ownership_checks: u64,
     pub string_append: u64,
     pub drops: u64,
+    pub aliases: u64,
+    pub region_resets: u64,
+    pub direct_calls: u64,
     pub conversions: u64,
     pub observations: u64,
     pub branches: u64,
@@ -100,6 +106,39 @@ pub struct OpCounts {
 }
 
 impl OpCounts {
+    /// Adds the counts of another evaluation into this one.
+    pub fn merge(&mut self, other: &OpCounts) {
+        self.instructions += other.instructions;
+        self.constants += other.constants;
+        self.int_ops += other.int_ops;
+        self.float_ops += other.float_ops;
+        self.array_len += other.array_len;
+        self.array_get += other.array_get;
+        self.array_get_proven += other.array_get_proven;
+        self.array_set_unique += other.array_set_unique;
+        self.array_set_copy += other.array_set_copy;
+        self.array_alloc += other.array_alloc;
+        self.record_new += other.record_new;
+        self.record_get += other.record_get;
+        self.enum_new += other.enum_new;
+        self.enum_tag += other.enum_tag;
+        self.enum_field += other.enum_field;
+        self.shares += other.shares;
+        self.ownership_checks += other.ownership_checks;
+        self.string_append += other.string_append;
+        self.drops += other.drops;
+        self.aliases += other.aliases;
+        self.region_resets += other.region_resets;
+        self.direct_calls += other.direct_calls;
+        self.conversions += other.conversions;
+        self.observations += other.observations;
+        self.branches += other.branches;
+        self.bounds_guards += other.bounds_guards;
+        self.ownership_guards += other.ownership_guards;
+        self.other_guards += other.other_guards;
+        self.defects_raised += other.defects_raised;
+    }
+
     /// Total executed guards of all three categories.
     pub fn guards(&self) -> u64 {
         self.bounds_guards + self.ownership_guards + self.other_guards
@@ -113,7 +152,7 @@ impl OpCounts {
     /// A compact line suitable for reporting a baseline or a pre/post comparison.
     pub fn summary(&self) -> String {
         format!(
-            "instr={} int={} float={} len={} aget={} aproven={} aset_u={} aset_c={} alloc={} rec_new={} rec_get={} own_chk={} str_app={} drop={} conv={} obs={} br={} guards(bounds={},own={},other={}) defects={}",
+            "instr={} int={} float={} len={} aget={} aproven={} aset_u={} aset_c={} alloc={} rec_new={} rec_get={} own_chk={} str_app={} drop={} alias={} reset={} call={} conv={} obs={} br={} guards(bounds={},own={},other={}) defects={}",
             self.instructions,
             self.int_ops,
             self.float_ops,
@@ -128,6 +167,9 @@ impl OpCounts {
             self.ownership_checks,
             self.string_append,
             self.drops,
+            self.aliases,
+            self.region_resets,
+            self.direct_calls,
             self.conversions,
             self.observations,
             self.branches,
@@ -213,6 +255,62 @@ pub fn eval_traced_with_limit(
     TracedEvalResult { result, trace }
 }
 
+/// Evaluates function `entry` of a module with direct-call instructions resolved by function name.
+///
+/// A direct call evaluates its arguments by value, runs the callee in a fresh evaluator and binds
+/// the returned value to the call's result. Target calling conventions and a shared heap ABI are
+/// not modelled here; this is the reference differential semantics for materialised call
+/// operations.
+pub fn eval_module(functions: &[Function], entry: usize, args: &[EvalValue]) -> EvalResult {
+    eval_module_with_limit(functions, entry, args, 10_000_000)
+}
+
+/// Module evaluation with an explicit step limit.
+pub fn eval_module_with_limit(
+    functions: &[Function],
+    entry: usize,
+    args: &[EvalValue],
+    max_steps: u64,
+) -> EvalResult {
+    eval_module_inner(functions, entry, args, max_steps, false).result
+}
+
+/// Traced module evaluation with an explicit step limit.
+pub fn eval_module_traced_with_limit(
+    functions: &[Function],
+    entry: usize,
+    args: &[EvalValue],
+    max_steps: u64,
+) -> TracedEvalResult {
+    eval_module_inner(functions, entry, args, max_steps, true)
+}
+
+fn eval_module_inner(
+    functions: &[Function],
+    entry: usize,
+    args: &[EvalValue],
+    max_steps: u64,
+    trace_enabled: bool,
+) -> TracedEvalResult {
+    let Some(function) = functions.get(entry) else {
+        return TracedEvalResult {
+            result: EvalResult {
+                outcome: Outcome::InvalidProgram(format!(
+                    "module entry function index {entry} is out of range"
+                )),
+                counts: OpCounts::default(),
+                steps: 0,
+            },
+            trace: Vec::new(),
+        };
+    };
+    let mut evaluator =
+        Evaluator::new_with_module(function, Some(functions), args, max_steps, trace_enabled);
+    let result = evaluator.run();
+    let trace = evaluator.trace;
+    TracedEvalResult { result, trace }
+}
+
 #[derive(Debug, Clone)]
 enum RVal {
     Int(i32),
@@ -230,6 +328,8 @@ struct ArrayObj {
     elements: Vec<RVal>,
     owners: usize,
     freed: bool,
+    /// The explicit region the object belongs to, when a materialised plan put the value in one.
+    region: Option<RegionId>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -241,6 +341,7 @@ enum GuardRole {
 
 struct Evaluator<'a> {
     f: &'a Function,
+    module: Option<&'a [Function]>,
     env: FxHashMap<ValueId, RVal>,
     heap: Vec<ArrayObj>,
     counts: OpCounts,
@@ -250,13 +351,25 @@ struct Evaluator<'a> {
     guard_roles: FxHashMap<BlockId, GuardRole>,
     trace_enabled: bool,
     trace: Vec<TraceEvent>,
+    call_depth: usize,
 }
 
 impl<'a> Evaluator<'a> {
     fn new(f: &'a Function, args: &[EvalValue], max_steps: u64, trace_enabled: bool) -> Self {
+        Self::new_with_module(f, None, args, max_steps, trace_enabled)
+    }
+
+    fn new_with_module(
+        f: &'a Function,
+        module: Option<&'a [Function]>,
+        args: &[EvalValue],
+        max_steps: u64,
+        trace_enabled: bool,
+    ) -> Self {
         let guard_roles = compute_guard_roles(f);
         let mut evaluator = Evaluator {
             f,
+            module,
             env: FxHashMap::default(),
             heap: Vec::new(),
             counts: OpCounts::default(),
@@ -266,6 +379,7 @@ impl<'a> Evaluator<'a> {
             guard_roles,
             trace_enabled,
             trace: Vec::new(),
+            call_depth: 0,
         };
         for (&param, arg) in f.params.iter().zip(args) {
             let facts = &f.values[param].facts;
@@ -299,58 +413,125 @@ impl<'a> Evaluator<'a> {
                     elements,
                     owners: if shared { 2 } else { 1 },
                     freed: false,
+                    region: None,
                 });
                 RVal::Array(self.heap.len() - 1)
             }
         }
     }
 
-    fn export(&self, value: &RVal) -> EvalValue {
+    fn export(&mut self, value: &RVal) -> Result<EvalValue, Outcome> {
         match value {
-            RVal::Int(v) => EvalValue::Int(*v),
-            RVal::Bool(v) => EvalValue::Bool(*v),
-            RVal::Float(v) => EvalValue::Float(*v),
-            RVal::String(v) => EvalValue::String(v.clone()),
-            RVal::Error(v) => EvalValue::Error(v.clone()),
+            RVal::Int(v) => Ok(EvalValue::Int(*v)),
+            RVal::Bool(v) => Ok(EvalValue::Bool(*v)),
+            RVal::Float(v) => Ok(EvalValue::Float(*v)),
+            RVal::String(v) => Ok(EvalValue::String(v.clone())),
+            RVal::Error(v) => Ok(EvalValue::Error(v.clone())),
             RVal::Record(fields) => {
-                EvalValue::Record(fields.iter().map(|f| self.export(f)).collect())
+                let mut out = Vec::with_capacity(fields.len());
+                for field in fields {
+                    out.push(self.export(field)?);
+                }
+                Ok(EvalValue::Record(out))
             }
-            RVal::Sum { variant, fields } => EvalValue::Sum {
-                variant: *variant,
-                fields: fields.iter().map(|f| self.export(f)).collect(),
-            },
-            RVal::Array(id) => EvalValue::Array(
-                self.heap[*id]
-                    .elements
-                    .iter()
-                    .map(|e| self.export(e))
-                    .collect(),
-            ),
+            RVal::Sum { variant, fields } => {
+                let mut out = Vec::with_capacity(fields.len());
+                for field in fields {
+                    out.push(self.export(field)?);
+                }
+                Ok(EvalValue::Sum {
+                    variant: *variant,
+                    fields: out,
+                })
+            }
+            RVal::Array(id) => {
+                let Some(obj) = self.heap.get(*id) else {
+                    return Err(self.defect(DefectKind::OwnershipViolation, None, None));
+                };
+                if obj.freed || obj.owners == 0 {
+                    return Err(self.defect(DefectKind::OwnershipViolation, None, None));
+                }
+                let elements = obj.elements.clone();
+                let mut out = Vec::with_capacity(elements.len());
+                for element in &elements {
+                    out.push(self.export(element)?);
+                }
+                Ok(EvalValue::Array(out))
+            }
+        }
+    }
+
+    fn ensure_live_value(&mut self, value: &RVal) -> Result<(), Outcome> {
+        match value {
+            RVal::Array(id) => {
+                let Some(obj) = self.heap.get(*id) else {
+                    return Err(self.defect(DefectKind::OwnershipViolation, None, None));
+                };
+                if obj.freed || obj.owners == 0 {
+                    return Err(self.defect(DefectKind::OwnershipViolation, None, None));
+                }
+                Ok(())
+            }
+            RVal::Record(fields) => {
+                for field in fields {
+                    self.ensure_live_value(field)?;
+                }
+                Ok(())
+            }
+            RVal::Sum { fields, .. } => {
+                for field in fields {
+                    self.ensure_live_value(field)?;
+                }
+                Ok(())
+            }
+            _ => Ok(()),
         }
     }
 
     /// Retains one owning reference for every array directly reachable through this value's
     /// aggregate fields, or for the value itself when it is an array. The array's elements are
     /// not traversed: retaining a reference to an array object does not duplicate its elements.
-    fn retain_value_refs(&mut self, value: &RVal) {
+    fn retain_value_refs(&mut self, value: &RVal) -> Result<(), Outcome> {
         match value {
             RVal::Array(id) => {
-                if let Some(obj) = self.heap.get_mut(*id) {
-                    obj.owners += 1;
+                let Some(obj) = self.heap.get_mut(*id) else {
+                    return Err(self.defect(DefectKind::OwnershipViolation, None, None));
+                };
+                if obj.freed || obj.owners == 0 {
+                    return Err(self.defect(DefectKind::OwnershipViolation, None, None));
                 }
+                obj.owners += 1;
+                Ok(())
             }
             RVal::Record(fields) => {
                 for field in fields {
-                    self.retain_value_refs(field);
+                    self.retain_value_refs(field)?;
                 }
+                Ok(())
             }
             RVal::Sum { fields, .. } => {
                 for field in fields {
-                    self.retain_value_refs(field);
+                    self.retain_value_refs(field)?;
                 }
+                Ok(())
             }
-            RVal::Int(_) | RVal::Bool(_) | RVal::Float(_) | RVal::String(_) | RVal::Error(_) => {}
+            RVal::Int(_) | RVal::Bool(_) | RVal::Float(_) | RVal::String(_) | RVal::Error(_) => {
+                Ok(())
+            }
         }
+    }
+
+    /// Whether a heap-bearing extraction result owns its extracted reference. Owning results
+    /// retain one reference; non-owning borrowed views leave owner counts unchanged.
+    fn extraction_result_owns_reference(&self, result: Option<ValueId>) -> bool {
+        result.is_some_and(|value| {
+            let facts = &self.f.values[value].facts;
+            facts.ty.holds_heap_reference()
+                && matches!(
+                    facts.ownership,
+                    Some(Ownership::Owned | Ownership::Unique | Ownership::Shared)
+                )
+        })
     }
 
     /// Releases one owning reference for every array directly reachable through this value's
@@ -453,6 +634,88 @@ impl<'a> Evaluator<'a> {
         self.env.get(&v).cloned()
     }
 
+    fn tag_region(&mut self, value: &RVal, region: RegionId) -> Result<(), Outcome> {
+        if let RVal::Array(id) = value {
+            let scoped = self.f.region_exists(region)
+                && matches!(
+                    self.f.regions[region].kind,
+                    RegionKind::Function | RegionKind::LoopIteration
+                );
+            let Some(obj) = self.heap.get_mut(*id) else {
+                return Err(self.defect(DefectKind::OwnershipViolation, None, None));
+            };
+            if obj.freed || obj.owners == 0 {
+                return Err(self.defect(DefectKind::OwnershipViolation, None, None));
+            }
+            if scoped && obj.owners != 1 {
+                return Err(self.defect(DefectKind::OwnershipViolation, None, None));
+            }
+            if let Some(existing) = obj.region
+                && existing != region
+            {
+                return Err(self.defect(DefectKind::OwnershipViolation, None, None));
+            }
+            obj.region = Some(region);
+        }
+        Ok(())
+    }
+
+    fn region_reset(&mut self, region: RegionId) -> Result<(), Outcome> {
+        for obj in &mut self.heap {
+            if obj.region == Some(region) && !obj.freed {
+                obj.owners = 0;
+                obj.freed = true;
+            }
+        }
+        Ok(())
+    }
+
+    fn call_direct(&mut self, callee: &str, args: &[ValueId]) -> Result<Option<RVal>, Outcome> {
+        let Some(functions) = self.module else {
+            return Err(self.invalid(&format!(
+                "direct call to {callee} requires module evaluation"
+            )));
+        };
+        if self.call_depth >= 64 {
+            return Err(self.invalid("direct call nesting exceeds 64"));
+        }
+        let mut call_args = Vec::with_capacity(args.len());
+        for arg in args {
+            let value = self.value(*arg)?;
+            call_args.push(self.export(&value)?);
+        }
+        let Some(callee_fn) = functions.iter().find(|f| f.name == callee) else {
+            return Err(self.invalid(&format!("direct call target {callee} is not defined")));
+        };
+        if callee_fn.params.len() != call_args.len() {
+            return Err(self.invalid(&format!(
+                "direct call to {callee} passed {} arguments, callee expects {}",
+                call_args.len(),
+                callee_fn.params.len()
+            )));
+        }
+        let remaining = self.max_steps.saturating_sub(self.steps);
+        let mut child = Evaluator::new_with_module(
+            callee_fn,
+            Some(functions),
+            &call_args,
+            remaining,
+            self.trace_enabled,
+        );
+        child.call_depth = self.call_depth + 1;
+        let child_result = child.run();
+        self.steps = self.steps.saturating_add(child.steps);
+        self.counts.merge(&child_result.counts);
+        if self.trace_enabled {
+            self.trace.append(&mut child.trace);
+        }
+        match child_result.outcome {
+            Outcome::Returned(value) => Ok(Some(self.import(&value, false))),
+            Outcome::StepLimit => Err(Outcome::StepLimit),
+            other => Err(other),
+        }
+    }
+
     fn instruction(&mut self, inst: &Instruction) -> Result<(), Outcome> {
         self.counts.instructions += 1;
         let result = match &inst.op {
@@ -527,7 +790,15 @@ impl<'a> Evaluator<'a> {
                 self.counts.array_len += 1;
                 let v = self.value(*array)?;
                 let len = match v {
-                    RVal::Array(id) => self.heap[id].elements.len(),
+                    RVal::Array(id) => {
+                        let Some(obj) = self.heap.get(id) else {
+                            return Err(self.defect(DefectKind::OwnershipViolation, None, None));
+                        };
+                        if obj.freed || obj.owners == 0 {
+                            return Err(self.defect(DefectKind::OwnershipViolation, None, None));
+                        }
+                        obj.elements.len()
+                    }
                     RVal::String(s) => s.len(),
                     _ => return Err(self.invalid("ArrayLen operand is not array or string")),
                 };
@@ -553,7 +824,9 @@ impl<'a> Evaluator<'a> {
                     return Err(self.defect(DefectKind::IndexOutOfBounds, None, None));
                 }
                 let value = self.heap[id].elements[index as usize].clone();
-                self.retain_value_refs(&value);
+                if self.extraction_result_owns_reference(inst.result) {
+                    self.retain_value_refs(&value)?;
+                }
                 Some(value)
             }
             InstOp::ArraySetUnique {
@@ -580,7 +853,7 @@ impl<'a> Evaluator<'a> {
                     return Err(self.defect(DefectKind::IndexOutOfBounds, None, None));
                 }
                 let old = self.heap[id].elements[index as usize].clone();
-                self.retain_value_refs(&value);
+                self.retain_value_refs(&value)?;
                 self.release_value_refs(&old);
                 self.heap[id].elements[index as usize] = value;
                 Some(RVal::Array(id))
@@ -607,15 +880,16 @@ impl<'a> Evaluator<'a> {
                 }
                 let mut copy = elements;
                 for element in &copy {
-                    self.retain_value_refs(element);
+                    self.retain_value_refs(element)?;
                 }
-                self.retain_value_refs(&value);
+                self.retain_value_refs(&value)?;
                 let old = std::mem::replace(&mut copy[index as usize], value);
                 self.release_value_refs(&old);
                 self.heap.push(ArrayObj {
                     elements: copy,
                     owners: 1,
                     freed: false,
+                    region: None,
                 });
                 Some(RVal::Array(self.heap.len() - 1))
             }
@@ -629,7 +903,7 @@ impl<'a> Evaluator<'a> {
                     let count = len as usize;
                     let mut elements = Vec::with_capacity(count);
                     for _ in 0..count {
-                        self.retain_value_refs(&value);
+                        self.retain_value_refs(&value)?;
                         elements.push(value.clone());
                     }
                     elements
@@ -638,6 +912,7 @@ impl<'a> Evaluator<'a> {
                     elements,
                     owners: 1,
                     freed: false,
+                    region: None,
                 });
                 Some(RVal::Array(self.heap.len() - 1))
             }
@@ -646,13 +921,14 @@ impl<'a> Evaluator<'a> {
                 let mut elements = Vec::with_capacity(elems.len());
                 for &e in elems {
                     let value = self.value(e)?;
-                    self.retain_value_refs(&value);
+                    self.retain_value_refs(&value)?;
                     elements.push(value);
                 }
                 self.heap.push(ArrayObj {
                     elements,
                     owners: 1,
                     freed: false,
+                    region: None,
                 });
                 Some(RVal::Array(self.heap.len() - 1))
             }
@@ -661,7 +937,7 @@ impl<'a> Evaluator<'a> {
                 let mut values = Vec::with_capacity(fields.len());
                 for &f in fields {
                     let value = self.value(f)?;
-                    self.retain_value_refs(&value);
+                    self.retain_value_refs(&value)?;
                     values.push(value);
                 }
                 Some(RVal::Record(values))
@@ -674,7 +950,9 @@ impl<'a> Evaluator<'a> {
                             .get(*index)
                             .cloned()
                             .ok_or_else(|| self.invalid("record field out of range"))?;
-                        self.retain_value_refs(&field);
+                        if self.extraction_result_owns_reference(inst.result) {
+                            self.retain_value_refs(&field)?;
+                        }
                         Some(field)
                     }
                     _ => return Err(self.invalid("record get on non-record")),
@@ -698,7 +976,7 @@ impl<'a> Evaluator<'a> {
                 let mut values = Vec::with_capacity(fields.len());
                 for &field in fields {
                     let value = self.value(field)?;
-                    self.retain_value_refs(&value);
+                    self.retain_value_refs(&value)?;
                     values.push(value);
                 }
                 Some(RVal::Sum {
@@ -731,7 +1009,9 @@ impl<'a> Evaluator<'a> {
                             .get(*index)
                             .cloned()
                             .ok_or_else(|| self.invalid("EnumField index out of range"))?;
-                        self.retain_value_refs(&field);
+                        if self.extraction_result_owns_reference(inst.result) {
+                            self.retain_value_refs(&field)?;
+                        }
                         Some(field)
                     }
                     _ => return Err(self.invalid("EnumField operand is not a sum value")),
@@ -740,8 +1020,13 @@ impl<'a> Evaluator<'a> {
             InstOp::OwnershipUnique { value } => {
                 self.counts.ownership_checks += 1;
                 let id = self.array_id(*value)?;
-                let obj = &self.heap[id];
-                Some(RVal::Bool(!obj.freed && obj.owners == 1))
+                let Some(obj) = self.heap.get(id) else {
+                    return Err(self.defect(DefectKind::OwnershipViolation, None, None));
+                };
+                if obj.freed || obj.owners == 0 {
+                    return Err(self.defect(DefectKind::OwnershipViolation, None, None));
+                }
+                Some(RVal::Bool(obj.owners == 1))
             }
             InstOp::StringAppend { lhs, rhs } => {
                 self.counts.string_append += 1;
@@ -782,6 +1067,21 @@ impl<'a> Evaluator<'a> {
                 }
                 None
             }
+            InstOp::Alias { value } => {
+                self.counts.aliases += 1;
+                let v = self.value(*value)?;
+                self.ensure_live_value(&v)?;
+                Some(v)
+            }
+            InstOp::RegionReset { region } => {
+                self.counts.region_resets += 1;
+                self.region_reset(*region)?;
+                None
+            }
+            InstOp::DirectCall { callee, args } => {
+                self.counts.direct_calls += 1;
+                self.call_direct(callee, args)?
+            }
             InstOp::ReprConvert { value, .. } => {
                 self.counts.conversions += 1;
                 Some(self.value(*value)?)
@@ -802,6 +1102,9 @@ impl<'a> Evaluator<'a> {
             let value = result.ok_or_else(|| {
                 self.invalid("instruction has a result value but produced no runtime value")
             })?;
+            if let Some(region) = self.f.values[result_id].facts.region {
+                self.tag_region(&value, region)?;
+            }
             self.env.insert(result_id, value);
         }
         Ok(())
@@ -869,7 +1172,7 @@ impl<'a> Evaluator<'a> {
                 })
             }
             Fail { error, order } => {
-                let value = self.export(&self.value(*error)?);
+                let value = self.export(&self.value(*error)?)?;
                 if self.trace_enabled {
                     self.trace.push(TraceEvent::Fail { order: *order });
                 }
@@ -878,7 +1181,10 @@ impl<'a> Evaluator<'a> {
                     order: *order,
                 })
             }
-            Return { value } => Err(Outcome::Returned(self.export(&self.value(*value)?))),
+            Return { value } => {
+                let exported = self.export(&self.value(*value)?)?;
+                Err(Outcome::Returned(exported))
+            }
             Unreachable => Err(Outcome::Unreachable),
         }
     }

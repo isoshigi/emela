@@ -115,6 +115,12 @@ pub enum ErrorKind {
     FactKillWithoutReason,
     /// A derive transition has the wrong fact kind/value, an empty rule, or bad sources.
     FactDeriveInvalid,
+    /// A non-owning alias instruction changes type/representation or invents an owning claim.
+    InvalidAlias,
+    /// A region reset names an invalid region or is placed outside its region scope.
+    InvalidRegionReset,
+    /// A direct call instruction has an invalid callee name or argument shape.
+    InvalidDirectCall,
 }
 
 /// One violation reported by [`verify`].
@@ -210,6 +216,23 @@ fn natural_scalar_repr(ty: &Type) -> Option<Repr> {
 fn ownership_implies(arg: Ownership, param: Ownership) -> bool {
     arg == param
         || (matches!(arg, Ownership::Unique | Ownership::Shared) && param == Ownership::Owned)
+}
+
+fn ownership_owns_reference(ownership: Option<Ownership>) -> bool {
+    matches!(
+        ownership,
+        Some(Ownership::Owned | Ownership::Unique | Ownership::Shared)
+    )
+}
+
+fn is_fresh_allocation_op(op: &InstOp) -> bool {
+    matches!(
+        op,
+        InstOp::ArrayRepeat { .. }
+            | InstOp::ArrayFromList { .. }
+            | InstOp::StringAppend { .. }
+            | InstOp::ArraySetCopy { .. }
+    )
 }
 
 fn row_contains(outer: &Row, inner: &Row) -> bool {
@@ -349,6 +372,34 @@ fn fact_flow_problems(
         }
     }
     problems
+}
+
+struct UnionFind {
+    parent: Vec<usize>,
+}
+
+impl UnionFind {
+    fn new(len: usize) -> Self {
+        UnionFind {
+            parent: (0..len).collect(),
+        }
+    }
+
+    fn find(&mut self, mut node: usize) -> usize {
+        while self.parent[node] != node {
+            self.parent[node] = self.parent[self.parent[node]];
+            node = self.parent[node];
+        }
+        node
+    }
+
+    fn union(&mut self, a: usize, b: usize) {
+        let ra = self.find(a);
+        let rb = self.find(b);
+        if ra != rb {
+            self.parent[rb] = ra;
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -630,6 +681,7 @@ impl<'a> Checker<'a> {
         self.check_all_value_facts();
         self.check_instructions();
         self.check_terminators();
+        self.check_region_resets();
         self.check_order_tokens();
         self.check_consumption();
         for record in &f.rewrites {
@@ -1537,6 +1589,26 @@ impl<'a> Checker<'a> {
         }
     }
 
+    /// Whether `value` is the result of a fresh allocation instruction with unique ownership.
+    /// Such a value owns a newly created heap object with no other owner, so it is the only kind
+    /// of value on which a scoped region fact may be established.
+    fn is_exclusive_fresh_allocation(&self, value: ValueId) -> bool {
+        if !value_exists_in(self.f, value)
+            || self.f.values[value].facts.ownership != Some(Ownership::Unique)
+        {
+            return false;
+        }
+        matches!(
+            self.defs.get(value_index(value)).copied().flatten(),
+            Some(DefSite::Inst { block, inst })
+                if block_exists_in(self.f, block)
+                    && self.f.blocks[block]
+                        .insts
+                        .get(inst)
+                        .is_some_and(|instruction| is_fresh_allocation_op(&instruction.op))
+        )
+    }
+
     fn guard_derives_from_ownership_unique(&self, guard: ValueId, array: ValueId) -> bool {
         let f = self.f;
         for (_, block) in f.blocks.iter() {
@@ -1993,6 +2065,7 @@ impl<'a> Checker<'a> {
                         guard,
                     } => {
                         let result = self.require_result(inst.result, bid, "ArrayGet");
+                        self.check_extraction_region_fact(bid, result, "ArrayGet");
                         let array_info =
                             self.use_array_operand(*array, point, bid, "ArrayGet array operand");
                         self.use_typed_repr(
@@ -2018,6 +2091,7 @@ impl<'a> Checker<'a> {
                     }
                     InstOp::ArrayGetProven { array, index } => {
                         let result = self.require_result(inst.result, bid, "ArrayGetProven");
+                        self.check_extraction_region_fact(bid, result, "ArrayGetProven");
                         let array_info =
                             self.use_array_operand(*array, point, bid, "ArrayGetProven array");
                         self.use_typed_repr(
@@ -2050,7 +2124,7 @@ impl<'a> Checker<'a> {
                             &Type::Int,
                             Repr::Scalar(Scalar::I32),
                         );
-                        if let Some((_, elem, array_facts)) = &array_info {
+                        if let Some((array_value, elem, array_facts)) = &array_info {
                             if let Some((_, value_facts)) = self.use_value_typed(
                                 *value,
                                 point,
@@ -2072,6 +2146,29 @@ impl<'a> Checker<'a> {
                                 Some(array_facts.repr),
                             );
                             self.check_mutated_array_result(result, bid, array_facts);
+                            if let Some(result_value) = result
+                                && value_exists_in(self.f, result_value)
+                                && let Some(region) = self.f.values[result_value].facts.region
+                                && region_exists_in(self.f, region)
+                                && matches!(
+                                    self.f.regions[region].kind,
+                                    RegionKind::Function | RegionKind::LoopIteration
+                                )
+                                && array_facts.region != Some(region)
+                                && (array_facts.region.is_some()
+                                    || !self.is_exclusive_fresh_allocation(*array_value))
+                            {
+                                self.error(
+                                    Some(bid),
+                                    ErrorKind::InvalidRegionReset,
+                                    format!(
+                                        "array store result {} introduces scoped region #{} not carried by its array operand {}; only a uniquely owned fresh allocation or a value already in the region may have a scoped region fact",
+                                        value_name(self.f, result_value),
+                                        region_index(region),
+                                        value_name(self.f, *array_value)
+                                    ),
+                                );
+                            }
                         }
                     }
                     InstOp::ArraySetCopy {
@@ -2295,6 +2392,7 @@ impl<'a> Checker<'a> {
                     }
                     InstOp::RecordGet { base, index } => {
                         let result = self.require_result(inst.result, bid, "RecordGet");
+                        self.check_extraction_region_fact(bid, result, "RecordGet");
                         if let Some(base_v) =
                             self.use_value(*base, point, Some(bid), "RecordGet base")
                         {
@@ -2466,6 +2564,7 @@ impl<'a> Checker<'a> {
                         index,
                     } => {
                         let result = self.require_result(inst.result, bid, "EnumField");
+                        self.check_extraction_region_fact(bid, result, "EnumField");
                         if let Some(v) = self.use_value(*value, point, Some(bid), "EnumField value")
                             && let Type::Sum(variants) = &self.f.values[v].facts.ty
                         {
@@ -2544,6 +2643,166 @@ impl<'a> Checker<'a> {
                             }
                         }
                     }
+                    InstOp::Alias { value } => {
+                        let result = self.require_result(inst.result, bid, "Alias");
+                        if let Some(v) = self.use_value(*value, point, Some(bid), "Alias operand")
+                            && let Some(rv) = result
+                            && value_exists_in(self.f, rv)
+                        {
+                            let src = self.f.values[v].facts.clone();
+                            let dst = self.f.values[rv].facts.clone();
+                            if src.ty != dst.ty || src.repr != dst.repr {
+                                self.error(
+                                    Some(bid),
+                                    ErrorKind::InvalidAlias,
+                                    format!(
+                                        "alias result {} must keep type {} and representation {}, found {} / {}",
+                                        value_name(self.f, rv),
+                                        src.ty,
+                                        src.repr,
+                                        dst.ty,
+                                        dst.repr
+                                    ),
+                                );
+                            }
+                            if let Some(ownership) = dst.ownership
+                                && ownership != Ownership::Borrowed
+                            {
+                                self.error(
+                                    Some(bid),
+                                    ErrorKind::InvalidAlias,
+                                    format!(
+                                        "alias result {} must be non-owning (Borrowed or absent ownership), found {ownership:?}",
+                                        value_name(self.f, rv)
+                                    ),
+                                );
+                            }
+                            if dst.region != src.region {
+                                self.error(
+                                    Some(bid),
+                                    ErrorKind::InvalidAlias,
+                                    format!(
+                                        "alias result {} region {:?} differs from source {} region {:?}",
+                                        value_name(self.f, rv),
+                                        dst.region,
+                                        value_name(self.f, v),
+                                        src.region
+                                    ),
+                                );
+                            }
+                            if dst.range != src.range {
+                                self.error(
+                                    Some(bid),
+                                    ErrorKind::InvalidAlias,
+                                    format!(
+                                        "alias result {} must preserve the integer range of {}",
+                                        value_name(self.f, rv),
+                                        value_name(self.f, v)
+                                    ),
+                                );
+                            }
+                            if dst.element_layout != src.element_layout {
+                                self.error(
+                                    Some(bid),
+                                    ErrorKind::InvalidAlias,
+                                    format!(
+                                        "alias result {} must preserve the element layout of {}",
+                                        value_name(self.f, rv),
+                                        value_name(self.f, v)
+                                    ),
+                                );
+                            }
+                            if dst.sizes != src.sizes {
+                                self.error(
+                                    Some(bid),
+                                    ErrorKind::InvalidAlias,
+                                    format!(
+                                        "alias result {} must preserve the size facts of {}",
+                                        value_name(self.f, rv),
+                                        value_name(self.f, v)
+                                    ),
+                                );
+                            }
+                            if let Provenance::Derived { sources, .. } = &dst.provenance
+                                && !sources.contains(value)
+                            {
+                                self.error(
+                                    Some(bid),
+                                    ErrorKind::InvalidAlias,
+                                    format!(
+                                        "derived alias result {} must name its source {} in provenance",
+                                        value_name(self.f, rv),
+                                        value_name(self.f, v)
+                                    ),
+                                );
+                            }
+                            if let Some(row) = &dst.effects
+                                && !row.is_empty()
+                            {
+                                self.error(
+                                    Some(bid),
+                                    ErrorKind::InvalidAlias,
+                                    format!(
+                                        "alias result {} cannot claim effects {:?}",
+                                        value_name(self.f, rv),
+                                        row.atoms()
+                                    ),
+                                );
+                            }
+                            if let Some(row) = &dst.defects
+                                && !row.is_empty()
+                            {
+                                self.error(
+                                    Some(bid),
+                                    ErrorKind::InvalidAlias,
+                                    format!(
+                                        "alias result {} cannot claim defects {:?}",
+                                        value_name(self.f, rv),
+                                        row.atoms()
+                                    ),
+                                );
+                            }
+                        }
+                    }
+                    InstOp::RegionReset { region } => {
+                        if let Some(v) = inst.result {
+                            self.error(
+                                Some(bid),
+                                ErrorKind::InvalidRegionReset,
+                                format!(
+                                    "RegionReset defines {}, but a region reset has no result",
+                                    value_name(self.f, v)
+                                ),
+                            );
+                        }
+                        if !region_exists_in(self.f, *region) {
+                            self.error(
+                                Some(bid),
+                                ErrorKind::InvalidRegionReset,
+                                format!(
+                                    "RegionReset names region #{} which is not in the region table",
+                                    region_index(*region)
+                                ),
+                            );
+                        }
+                    }
+                    InstOp::DirectCall { callee, args } => {
+                        if callee.trim().is_empty() {
+                            self.error(
+                                Some(bid),
+                                ErrorKind::InvalidDirectCall,
+                                "DirectCall has an empty callee name".to_string(),
+                            );
+                        }
+                        for (i, arg) in args.iter().enumerate() {
+                            self.use_value(
+                                *arg,
+                                point,
+                                Some(bid),
+                                &format!("direct call argument {i}"),
+                            );
+                        }
+                    }
                     InstOp::ReprConvert { value, to, kind } => {
                         let result = self.require_result(inst.result, bid, "ReprConvert");
                         let input = self.use_value(*value, point, Some(bid), "conversion input");
@@ -2552,6 +2811,44 @@ impl<'a> Checker<'a> {
                         if let (Some(it), Some(rv)) = (&input_ty, result)
                             && value_exists_in(self.f, rv)
                         {
+                            if let Some(input_value) = input {
+                                let input_region = self.f.values[input_value].facts.region;
+                                let output_region = self.f.values[rv].facts.region;
+                                if let (Some(r1), Some(r2)) = (input_region, output_region)
+                                    && r1 != r2
+                                {
+                                    self.error(
+                                        Some(bid),
+                                        ErrorKind::InvalidRegionReset,
+                                        format!(
+                                            "representation conversion changes region #{} to region #{} on {}",
+                                            region_index(r1),
+                                            region_index(r2),
+                                            value_name(self.f, rv)
+                                        ),
+                                    );
+                                }
+                                if input_region.is_none()
+                                    && let Some(region) = output_region
+                                    && region_exists_in(self.f, region)
+                                    && matches!(
+                                        self.f.regions[region].kind,
+                                        RegionKind::Function | RegionKind::LoopIteration
+                                    )
+                                    && !self.is_exclusive_fresh_allocation(input_value)
+                                {
+                                    self.error(
+                                        Some(bid),
+                                        ErrorKind::InvalidRegionReset,
+                                        format!(
+                                            "representation conversion introduces scoped region #{} on {} from {}; only a uniquely owned fresh allocation result may establish a scoped region fact, and extracted, shared, aliased or converted values cannot be placed in a scoped region",
+                                            region_index(region),
+                                            value_name(self.f, rv),
+                                            value_name(self.f, input_value)
+                                        ),
+                                    );
+                                }
+                            }
                             let rt = &self.f.values[rv].facts.ty;
                             if rt != it {
                                 self.error(
@@ -2646,6 +2943,686 @@ impl<'a> Checker<'a> {
                     }
                 }
                 self.check_contract_compliance(bid, inst, point);
+            }
+        }
+    }
+
+    fn check_region_resets(&mut self) {
+        let f = self.f;
+        let mut direct_region_values: FxHashMap<RegionId, Vec<ValueId>> = FxHashMap::default();
+        for (vid, data) in f.values.iter() {
+            if let Some(region) = data.facts.region {
+                direct_region_values.entry(region).or_default().push(vid);
+            }
+        }
+        let exit_blocks: FxHashSet<BlockId> = f
+            .blocks
+            .iter()
+            .filter_map(|(bid, block)| {
+                matches!(
+                    block.term,
+                    Some(
+                        Terminator::Return { .. }
+                            | Terminator::Fail { .. }
+                            | Terminator::Defect(_)
+                            | Terminator::Unreachable
+                    )
+                )
+                .then_some(bid)
+            })
+            .collect();
+        let mut preds: Vec<Vec<BlockId>> = vec![Vec::new(); f.blocks.len()];
+        for (bid, _) in f.blocks.iter() {
+            let bi = block_index(bid);
+            for &target in &self.succ[bi] {
+                preds[block_index(target)].push(bid);
+            }
+        }
+        let mut loops: FxHashMap<BlockId, FxHashSet<BlockId>> = FxHashMap::default();
+        for (bid, _) in f.blocks.iter() {
+            if !self.reachable[block_index(bid)] {
+                continue;
+            }
+            let bi = block_index(bid);
+            for &target in &self.succ[bi] {
+                if !self.reachable[block_index(target)] {
+                    continue;
+                }
+                if self.dom[bi].contains(&target) {
+                    let body = loops.entry(target).or_default();
+                    body.insert(target);
+                    if body.insert(bid) {
+                        let mut stack = vec![bid];
+                        while let Some(node) = stack.pop() {
+                            for &pred in &preds[block_index(node)] {
+                                if self.reachable[block_index(pred)] && body.insert(pred) {
+                                    stack.push(pred);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let in_any_loop = |block: BlockId| loops.values().any(|body| body.contains(&block));
+        let mut function_reset_counts: FxHashMap<RegionId, FxHashMap<BlockId, usize>> =
+            FxHashMap::default();
+        let mut loop_reset_locations: FxHashMap<RegionId, Vec<(BlockId, usize)>> =
+            FxHashMap::default();
+        for (bid, block) in f.blocks.iter() {
+            let mut seen_non_reset = false;
+            for (ii, inst) in block.insts.iter().enumerate() {
+                let InstOp::RegionReset { region } = &inst.op else {
+                    seen_non_reset = true;
+                    continue;
+                };
+                if !region_exists_in(f, *region) {
+                    continue;
+                }
+                if !direct_region_values.contains_key(region) {
+                    self.error(
+                        Some(bid),
+                        ErrorKind::InvalidRegionReset,
+                        format!(
+                            "RegionReset at instruction {ii} targets region #{} that no value belongs to",
+                            region_index(*region)
+                        ),
+                    );
+                }
+                match f.regions[*region].kind {
+                    RegionKind::Function => {
+                        if !exit_blocks.contains(&bid) {
+                            self.error(
+                                Some(bid),
+                                ErrorKind::InvalidRegionReset,
+                                format!(
+                                    "function region #{} reset at instruction {ii} is not in a function exit block",
+                                    region_index(*region)
+                                ),
+                            );
+                        }
+                        if in_any_loop(bid) {
+                            self.error(
+                                Some(bid),
+                                ErrorKind::InvalidRegionReset,
+                                format!(
+                                    "function region #{} reset at instruction {ii} is inside a natural loop",
+                                    region_index(*region)
+                                ),
+                            );
+                        }
+                        *function_reset_counts
+                            .entry(*region)
+                            .or_default()
+                            .entry(bid)
+                            .or_insert(0) += 1;
+                        if block.insts[ii + 1..]
+                            .iter()
+                            .any(|later| !matches!(later.op, InstOp::RegionReset { .. }))
+                        {
+                            self.error(
+                                Some(bid),
+                                ErrorKind::InvalidRegionReset,
+                                format!(
+                                    "function region #{} reset at instruction {ii} precedes a non-reset instruction",
+                                    region_index(*region)
+                                ),
+                            );
+                        }
+                    }
+                    RegionKind::LoopIteration => {
+                        if seen_non_reset {
+                            self.error(
+                                Some(bid),
+                                ErrorKind::InvalidRegionReset,
+                                format!(
+                                    "loop-iteration region #{} reset at instruction {ii} must precede all non-reset instructions in its header block",
+                                    region_index(*region)
+                                ),
+                            );
+                        }
+                        if !loops.contains_key(&bid) {
+                            self.error(
+                                Some(bid),
+                                ErrorKind::InvalidRegionReset,
+                                format!(
+                                    "loop-iteration region #{} reset is not in a natural loop header",
+                                    region_index(*region)
+                                ),
+                            );
+                        }
+                        loop_reset_locations
+                            .entry(*region)
+                            .or_default()
+                            .push((bid, ii));
+                    }
+                    RegionKind::Static | RegionKind::Heap | RegionKind::Host => {
+                        self.error(
+                            Some(bid),
+                            ErrorKind::InvalidRegionReset,
+                            format!(
+                                "region #{} of kind {:?} does not use an explicit reset",
+                                region_index(*region),
+                                f.regions[*region].kind
+                            ),
+                        );
+                    }
+                }
+            }
+        }
+
+        // Propagate region/storage aliases through conversions, aliases, branch parameters and
+        // consumed array stores so an escaped or converted region value cannot bypass the
+        // lifetime checks merely by dropping its region fact. In a conversion or array store
+        // result a scoped region fact may only be introduced on a uniquely owned fresh allocation
+        // result; extracted, shared, aliased and converted values cannot establish a new scoped
+        // region because the underlying object may already have an independent owner.
+        // Heap-bearing extraction results are independent objects only when their facts
+        // claim ownership (Shared, Owned or Unique): such owning results are not linked into the
+        // container's region component and may outlive the container's reset. A non-owning
+        // extraction result (Borrowed or absent ownership) from a scoped-region container is
+        // linked into that component only so the rejection below can locate it; it is not a
+        // supported view of a scoped region. Storing a region value into a container is rejected
+        // directly by `check_region_value_uses`.
+        let mut uf = UnionFind::new(f.values.len());
+        let mut non_owning_extractions: Vec<(ValueId, ValueId)> = Vec::new();
+        let link = |uf: &mut UnionFind, a: Option<ValueId>, b: ValueId| {
+            if let Some(a) = a {
+                uf.union(value_index(a), value_index(b));
+            }
+        };
+        for (source_block, block) in f.blocks.iter() {
+            for inst in &block.insts {
+                let result = inst.result;
+                match &inst.op {
+                    InstOp::Alias { value }
+                    | InstOp::ReprConvert { value, .. }
+                    | InstOp::Share { value } => {
+                        link(&mut uf, result, *value);
+                    }
+                    InstOp::ArraySetUnique { array, .. } => {
+                        // The unique store consumes and returns the same array token.
+                        link(&mut uf, result, *array);
+                    }
+                    InstOp::ArraySetCopy { .. } => {
+                        // ArraySetCopy returns a fresh, independent allocation. Stored region
+                        // values are rejected directly by the store check below, while the
+                        // result is not linked into the source array's region component.
+                    }
+                    InstOp::ArrayRepeat { .. }
+                    | InstOp::ArrayFromList { .. }
+                    | InstOp::RecordNew { .. }
+                    | InstOp::EnumNew { .. } => {
+                        // Container stores are checked directly below; the container itself is
+                        // not an alias of the stored value's storage.
+                    }
+                    InstOp::ArrayGet { array, .. } | InstOp::ArrayGetProven { array, .. } => {
+                        if let Some(result) = result
+                            && value_exists_in(f, result)
+                        {
+                            let facts = &f.values[result].facts;
+                            if facts.ty.holds_heap_reference()
+                                && !ownership_owns_reference(facts.ownership)
+                            {
+                                non_owning_extractions.push((result, *array));
+                                link(&mut uf, Some(result), *array);
+                            }
+                        }
+                    }
+                    InstOp::RecordGet { base, .. } | InstOp::EnumField { value: base, .. } => {
+                        if let Some(result) = result
+                            && value_exists_in(f, result)
+                        {
+                            let facts = &f.values[result].facts;
+                            if facts.ty.holds_heap_reference()
+                                && !ownership_owns_reference(facts.ownership)
+                            {
+                                non_owning_extractions.push((result, *base));
+                                link(&mut uf, Some(result), *base);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(term) = &block.term {
+                for branch in term.branches() {
+                    if block_exists_in(f, branch.target) {
+                        let params = &f.blocks[branch.target].params;
+                        for (param, arg) in params.iter().zip(branch.args.iter()) {
+                            uf.union(value_index(*param), value_index(*arg));
+                        }
+                    }
+                }
+            }
+            let _ = source_block;
+        }
+        let mut root_of: Vec<usize> = vec![0; f.values.len()];
+        for (value, _) in f.values.iter() {
+            root_of[value_index(value)] = uf.find(value_index(value));
+        }
+        let mut component_regions: FxHashMap<usize, Vec<RegionId>> = FxHashMap::default();
+        for (vid, data) in f.values.iter() {
+            if let Some(region) = data.facts.region
+                && region_exists_in(f, region)
+                && matches!(
+                    f.regions[region].kind,
+                    RegionKind::Function | RegionKind::LoopIteration
+                )
+            {
+                let entry = component_regions
+                    .entry(root_of[value_index(vid)])
+                    .or_default();
+                if !entry.contains(&region) {
+                    entry.push(region);
+                }
+            }
+        }
+        for regions in component_regions.values_mut() {
+            regions.sort_by_key(|region| region_index(*region));
+        }
+        let value_has_region = |value: ValueId, region: RegionId| {
+            component_regions
+                .get(&root_of[value_index(value)])
+                .is_some_and(|regions| regions.contains(&region))
+        };
+        for &(result, source) in &non_owning_extractions {
+            if component_regions.contains_key(&root_of[value_index(result)]) {
+                let block = match self.defs[value_index(result)] {
+                    Some(DefSite::Inst { block, .. }) => Some(block),
+                    Some(DefSite::BlockParam(block)) => Some(block),
+                    _ => None,
+                };
+                self.error(
+                    block,
+                    ErrorKind::InvalidRegionReset,
+                    format!(
+                        "non-owning heap extraction result {} from scoped-region container {} is unsupported; a scoped-region container requires an owning extraction result (Shared, Owned or Unique)",
+                        value_name(f, result),
+                        value_name(f, source)
+                    ),
+                );
+            }
+        }
+        let mut alias_results: FxHashSet<ValueId> = FxHashSet::default();
+        let mut conversion_results: FxHashSet<ValueId> = FxHashSet::default();
+        for (_, block) in f.blocks.iter() {
+            for inst in &block.insts {
+                if let Some(result) = inst.result {
+                    if matches!(inst.op, InstOp::Alias { .. }) {
+                        alias_results.insert(result);
+                    }
+                    if matches!(inst.op, InstOp::ReprConvert { .. }) {
+                        conversion_results.insert(result);
+                    }
+                }
+            }
+        }
+        let block_param_values: FxHashSet<ValueId> = f
+            .blocks
+            .iter()
+            .flat_map(|(_, block)| block.params.iter().copied())
+            .collect();
+
+        for regions in component_regions.values() {
+            if regions.len() > 1 {
+                self.error(
+                    None,
+                    ErrorKind::InvalidRegionReset,
+                    format!(
+                        "storage component carries multiple scoped regions {:?}; conversions must preserve or omit an existing region",
+                        regions
+                            .iter()
+                            .map(|region| region_index(*region))
+                            .collect::<Vec<_>>()
+                    ),
+                );
+            }
+        }
+        let mut scoped_regions: Vec<RegionId> =
+            component_regions.values().flatten().copied().collect();
+        scoped_regions.sort_by_key(|region| region_index(*region));
+        scoped_regions.dedup();
+        for region in scoped_regions {
+            if !region_exists_in(f, region) {
+                continue;
+            }
+            let tainted: Vec<ValueId> = f
+                .values
+                .iter()
+                .map(|(value, _)| value)
+                .filter(|value| value_has_region(*value, region))
+                .collect();
+            match f.regions[region].kind {
+                RegionKind::Function => {
+                    if exit_blocks.is_empty() {
+                        self.error(
+                            None,
+                            ErrorKind::InvalidRegionReset,
+                            format!(
+                                "function region #{} has no function exit block for its reset",
+                                region_index(region)
+                            ),
+                        );
+                    }
+                    let counts = function_reset_counts.get(&region);
+                    for exit in &exit_blocks {
+                        let count = counts
+                            .and_then(|per_block| per_block.get(exit))
+                            .copied()
+                            .unwrap_or(0);
+                        if count != 1 {
+                            self.error(
+                                Some(*exit),
+                                ErrorKind::InvalidRegionReset,
+                                format!(
+                                    "function region #{} requires exactly one reset in exit block {}, found {count}",
+                                    region_index(region),
+                                    block_name(f, *exit)
+                                ),
+                            );
+                        }
+                    }
+                    if let Some(per_block) = counts {
+                        for (block, count) in per_block {
+                            if !exit_blocks.contains(block) && *count > 0 {
+                                self.error(
+                                    Some(*block),
+                                    ErrorKind::InvalidRegionReset,
+                                    format!(
+                                        "function region #{} reset appears outside an exit block",
+                                        region_index(region)
+                                    ),
+                                );
+                            }
+                        }
+                    }
+                    for &value in &tainted {
+                        let facts = &f.values[value].facts;
+                        let is_alias_view = facts.ownership == Some(Ownership::Borrowed)
+                            && alias_results.contains(&value);
+                        let is_forwarding =
+                            matches!(facts.ownership, Some(Ownership::Owned | Ownership::Unique))
+                                && (block_param_values.contains(&value)
+                                    || conversion_results.contains(&value));
+                        let owns_direct_region = facts.region.is_some();
+                        let allowed = is_alias_view
+                            || facts.ownership == Some(Ownership::Unique)
+                            || (!owns_direct_region && is_forwarding);
+                        if !allowed {
+                            self.error(
+                                f.blocks
+                                    .iter()
+                                    .find_map(|(bid, block)| {
+                                        block
+                                            .insts
+                                            .iter()
+                                            .any(|inst| inst.result == Some(value))
+                                            .then_some(bid)
+                                    }),
+                                ErrorKind::InvalidRegionReset,
+                                format!(
+                                    "value {} in function region #{} must be uniquely owned, a forwarding SSA alias, a non-owning Borrowed alias, found {:?}; a live or multiply-owned object cannot be reset",
+                                    value_name(f, value),
+                                    region_index(region),
+                                    facts.ownership
+                                ),
+                            );
+                        }
+                    }
+                }
+                RegionKind::LoopIteration => {
+                    let Some(locations) = loop_reset_locations.get(&region) else {
+                        self.error(
+                            None,
+                            ErrorKind::InvalidRegionReset,
+                            format!(
+                                "loop-iteration region #{} has no header reset",
+                                region_index(region)
+                            ),
+                        );
+                        continue;
+                    };
+                    if locations.len() != 1 {
+                        self.error(
+                            None,
+                            ErrorKind::InvalidRegionReset,
+                            format!(
+                                "loop-iteration region #{} requires exactly one header reset, found {}",
+                                region_index(region),
+                                locations.len()
+                            ),
+                        );
+                        continue;
+                    }
+                    let header = locations[0].0;
+                    let Some(body) = loops.get(&header) else {
+                        continue;
+                    };
+                    for &value in &tainted {
+                        let facts = &f.values[value].facts;
+                        let is_alias_view = facts.ownership == Some(Ownership::Borrowed)
+                            && alias_results.contains(&value);
+                        let is_forwarding =
+                            matches!(facts.ownership, Some(Ownership::Owned | Ownership::Unique))
+                                && (block_param_values.contains(&value)
+                                    || conversion_results.contains(&value));
+                        let owns_direct_region = facts.region.is_some();
+                        let allowed = is_alias_view
+                            || facts.ownership == Some(Ownership::Unique)
+                            || (!owns_direct_region && is_forwarding);
+                        if !allowed {
+                            self.error(
+                                None,
+                                ErrorKind::InvalidRegionReset,
+                                format!(
+                                    "value {} in loop-iteration region #{} must be uniquely owned, a forwarding SSA alias, a non-owning Borrowed alias, found {:?}; a live or multiply-owned object cannot be reset",
+                                    value_name(f, value),
+                                    region_index(region),
+                                    facts.ownership
+                                ),
+                            );
+                        }
+                        let def_block = match self.defs[value_index(value)] {
+                            Some(DefSite::Inst { block, .. }) => Some(block),
+                            Some(DefSite::BlockParam(block)) => Some(block),
+                            _ => None,
+                        };
+                        match def_block {
+                            Some(block) if body.contains(&block) && block != header => {}
+                            Some(block) => self.error(
+                                Some(block),
+                                ErrorKind::InvalidRegionReset,
+                                format!(
+                                    "value {} in loop-iteration region #{} is defined outside the loop body or in its header",
+                                    value_name(f, value),
+                                    region_index(region)
+                                ),
+                            ),
+                            None => self.error(
+                                None,
+                                ErrorKind::InvalidRegionReset,
+                                format!(
+                                    "parameter {} cannot belong to loop-iteration region #{}",
+                                    value_name(f, value),
+                                    region_index(region)
+                                ),
+                            ),
+                        }
+                    }
+                    self.check_region_value_uses(
+                        region,
+                        &tainted,
+                        Some((header, body)),
+                        &root_of,
+                        &component_regions,
+                    );
+                    continue;
+                }
+                RegionKind::Static | RegionKind::Heap | RegionKind::Host => continue,
+            }
+            self.check_region_value_uses(region, &tainted, None, &root_of, &component_regions);
+        }
+    }
+
+    fn check_extraction_region_fact(
+        &mut self,
+        block: BlockId,
+        result: Option<ValueId>,
+        what: &str,
+    ) {
+        let f = self.f;
+        let Some(result) = result else {
+            return;
+        };
+        if !value_exists_in(f, result) {
+            return;
+        }
+        let facts = &f.values[result].facts;
+        if !facts.ty.holds_heap_reference() {
+            return;
+        }
+        let Some(region) = facts.region else {
+            return;
+        };
+        if !region_exists_in(f, region)
+            || !matches!(
+                f.regions[region].kind,
+                RegionKind::Function | RegionKind::LoopIteration
+            )
+        {
+            return;
+        }
+        self.error(
+            Some(block),
+            ErrorKind::InvalidRegionReset,
+            format!(
+                "{what} result {} is an extracted heap value and cannot carry scoped region #{}; an owning extraction is independent of the container's reset and a non-owning view borrows the container's lifetime",
+                value_name(f, result),
+                region_index(region)
+            ),
+        );
+    }
+
+    fn check_region_value_uses(
+        &mut self,
+        region: RegionId,
+        values: &[ValueId],
+        loop_scope: Option<(BlockId, &FxHashSet<BlockId>)>,
+        _root_of: &[usize],
+        _component_regions: &FxHashMap<usize, Vec<RegionId>>,
+    ) {
+        let f = self.f;
+        let tainted: FxHashSet<ValueId> = values.iter().copied().collect();
+        for &value in values {
+            for (bid, block) in f.blocks.iter() {
+                for (ii, inst) in block.insts.iter().enumerate() {
+                    let stored_operands: Vec<ValueId> = match &inst.op {
+                        InstOp::RecordNew { fields } | InstOp::EnumNew { fields, .. } => {
+                            fields.clone()
+                        }
+                        InstOp::ArrayFromList { elems } => elems.clone(),
+                        InstOp::ArrayRepeat { value, .. } => vec![*value],
+                        InstOp::ArraySetUnique { value, .. }
+                        | InstOp::ArraySetCopy { value, .. } => vec![*value],
+                        _ => Vec::new(),
+                    };
+                    if stored_operands.contains(&value) {
+                        self.error(
+                            Some(bid),
+                            ErrorKind::InvalidRegionReset,
+                            format!(
+                                "region value {} cannot be stored into an aggregate or array; resetting region #{} would leave a live or dangling owner",
+                                value_name(f, value),
+                                region_index(region)
+                            ),
+                        );
+                    }
+                    let uses = inst_used_values(inst);
+                    if !uses.contains(&value) {
+                        continue;
+                    }
+                    if let Some((header, body)) = loop_scope
+                        && (!body.contains(&bid) || bid == header)
+                    {
+                        self.error(
+                            Some(bid),
+                            ErrorKind::InvalidRegionReset,
+                            format!(
+                                "value {} in loop-iteration region #{} is used at instruction {ii} outside its loop body",
+                                value_name(f, value),
+                                region_index(region)
+                            ),
+                        );
+                    }
+                    match &inst.op {
+                        InstOp::Share { value: shared } if *shared == value => self.error(
+                            Some(bid),
+                            ErrorKind::InvalidRegionReset,
+                            format!(
+                                "region value {} cannot be shared; resetting region #{} would leave a live owner",
+                                value_name(f, value),
+                                region_index(region)
+                            ),
+                        ),
+                        InstOp::Drop { value: dropped } if *dropped == value => self.error(
+                            Some(bid),
+                            ErrorKind::InvalidRegionReset,
+                            format!(
+                                "region value {} cannot have an explicit Drop in addition to region #{} reset",
+                                value_name(f, value),
+                                region_index(region)
+                            ),
+                        ),
+                        _ => {}
+                    }
+                }
+                if let Some(term) = &block.term {
+                    let uses = term_used_values(term);
+                    for branch in term.branches() {
+                        if branch.args.contains(&value)
+                            && let Some((header, body)) = loop_scope
+                            && (!body.contains(&bid)
+                                || bid == header
+                                || !body.contains(&branch.target)
+                                || branch.target == header)
+                        {
+                            self.error(
+                                Some(bid),
+                                ErrorKind::InvalidRegionReset,
+                                format!(
+                                    "region value {} crosses out of its loop iteration through a branch argument",
+                                    value_name(f, value)
+                                ),
+                            );
+                        }
+                    }
+                    match term {
+                        Terminator::Return { .. } | Terminator::Fail { .. } => {
+                            if uses.contains(&value) {
+                                self.error(
+                                    Some(bid),
+                                    ErrorKind::InvalidRegionReset,
+                                    format!(
+                                        "region value {} must not escape through a return or fail terminator",
+                                        value_name(f, value)
+                                    ),
+                                );
+                            }
+                        }
+                        Terminator::Defect(_) if uses.iter().any(|used| tainted.contains(used)) => {
+                            self.error(
+                                Some(bid),
+                                ErrorKind::InvalidRegionReset,
+                                format!(
+                                    "region value {} must not be used by a defect message",
+                                    value_name(f, value)
+                                ),
+                            );
+                        }
+                        _ => {}
+                    }
+                }
             }
         }
     }
@@ -2876,6 +3853,86 @@ impl<'a> Checker<'a> {
                 }
             }
         }
+        // Alias and conversion results denote the same token as their operand in both
+        // directions: consuming either one consumes the whole alias equivalence class.
+        let mut alias_uf = UnionFind::new(f.values.len());
+        // Lifetime dependencies also follow branch parameters and non-owning heap extraction
+        // views to their container token. They are used to reject borrowed-view uses after a
+        // container consume without treating branch parameters as consumed ownership tokens.
+        let mut lifetime_uf = UnionFind::new(f.values.len());
+        for (_, block) in f.blocks.iter() {
+            for inst in &block.insts {
+                let Some(result) = inst.result else {
+                    continue;
+                };
+                match &inst.op {
+                    InstOp::Alias { value } | InstOp::ReprConvert { value, .. } => {
+                        alias_uf.union(value_index(result), value_index(*value));
+                        lifetime_uf.union(value_index(result), value_index(*value));
+                    }
+                    InstOp::ArrayGet { array, .. } | InstOp::ArrayGetProven { array, .. }
+                        if value_exists_in(f, result)
+                            && f.values[result].facts.ty.holds_heap_reference()
+                            && !ownership_owns_reference(f.values[result].facts.ownership) =>
+                    {
+                        lifetime_uf.union(value_index(result), value_index(*array));
+                    }
+                    InstOp::RecordGet { base, .. } | InstOp::EnumField { value: base, .. }
+                        if value_exists_in(f, result)
+                            && f.values[result].facts.ty.holds_heap_reference()
+                            && !ownership_owns_reference(f.values[result].facts.ownership) =>
+                    {
+                        lifetime_uf.union(value_index(result), value_index(*base));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        for (_, block) in f.blocks.iter() {
+            if let Some(term) = &block.term {
+                for branch in term.branches() {
+                    if !block_exists_in(f, branch.target) {
+                        continue;
+                    }
+                    let params = &f.blocks[branch.target].params;
+                    for (param, arg) in params.iter().zip(branch.args.iter()) {
+                        if value_exists_in(f, *param)
+                            && value_exists_in(f, *arg)
+                            && f.values[*param].facts.ty.holds_heap_reference()
+                        {
+                            lifetime_uf.union(value_index(*param), value_index(*arg));
+                        }
+                    }
+                }
+            }
+        }
+        let mut component_members: FxHashMap<usize, Vec<ValueId>> = FxHashMap::default();
+        for (value, _) in f.values.iter() {
+            let root = alias_uf.find(value_index(value));
+            component_members.entry(root).or_default().push(value);
+        }
+        let mut lifetime_members: FxHashMap<usize, Vec<ValueId>> = FxHashMap::default();
+        let mut lifetime_root: Vec<usize> = vec![0; f.values.len()];
+        for (value, _) in f.values.iter() {
+            let root = lifetime_uf.find(value_index(value));
+            lifetime_root[value_index(value)] = root;
+            lifetime_members.entry(root).or_default().push(value);
+        }
+        let is_borrow_view = |value: ValueId| {
+            value_exists_in(f, value)
+                && f.values[value].facts.ty.holds_heap_reference()
+                && !ownership_owns_reference(f.values[value].facts.ownership)
+        };
+        let mut consumed_with_aliases: FxHashMap<ValueId, Vec<ValueId>> = FxHashMap::default();
+        for (_, block) in f.blocks.iter() {
+            for inst in &block.insts {
+                for consumed in consumed_operands(&inst.op) {
+                    let root = alias_uf.find(value_index(consumed));
+                    let members = component_members.get(&root).cloned().unwrap_or_default();
+                    consumed_with_aliases.insert(consumed, members);
+                }
+            }
+        }
         let mut entry_sets: Vec<FxHashSet<ValueId>> = vec![FxHashSet::default(); nblocks];
         loop {
             let mut changed = false;
@@ -2891,6 +3948,9 @@ impl<'a> Checker<'a> {
                     }
                     for v in consumed_operands(&inst.op) {
                         state.insert(v);
+                        if let Some(aliases) = consumed_with_aliases.get(&v) {
+                            state.extend(aliases.iter().copied());
+                        }
                     }
                 }
                 for &target in &succ[bi] {
@@ -2911,6 +3971,12 @@ impl<'a> Checker<'a> {
             }
         }
 
+        let view_invalidated = |value: ValueId, state: &FxHashSet<ValueId>| {
+            is_borrow_view(value)
+                && lifetime_members
+                    .get(&lifetime_root[value_index(value)])
+                    .is_some_and(|members| members.iter().any(|member| state.contains(member)))
+        };
         for (bid, block) in f.blocks.iter() {
             let mut state = entry_sets[block_index(bid)].clone();
             for param in &block.params {
@@ -2927,6 +3993,15 @@ impl<'a> Checker<'a> {
                                 value_name(f, v)
                             ),
                         );
+                    } else if view_invalidated(v, &state) {
+                        self.error(
+                            Some(bid),
+                            ErrorKind::UseAfterConsume,
+                            format!(
+                                "instruction {ii} uses borrowed view {} after its container token was consumed",
+                                value_name(f, v)
+                            ),
+                        );
                     }
                 }
                 if let Some(result) = inst.result {
@@ -2934,6 +4009,9 @@ impl<'a> Checker<'a> {
                 }
                 for v in consumed_operands(&inst.op) {
                     state.insert(v);
+                    if let Some(aliases) = consumed_with_aliases.get(&v) {
+                        state.extend(aliases.iter().copied());
+                    }
                 }
             }
             if let Some(term) = &block.term {
@@ -2944,6 +4022,15 @@ impl<'a> Checker<'a> {
                             ErrorKind::UseAfterConsume,
                             format!(
                                 "terminator uses {} after its ownership token was consumed",
+                                value_name(f, v)
+                            ),
+                        );
+                    } else if view_invalidated(v, &state) {
+                        self.error(
+                            Some(bid),
+                            ErrorKind::UseAfterConsume,
+                            format!(
+                                "terminator uses borrowed view {} after its container token was consumed",
                                 value_name(f, v)
                             ),
                         );
@@ -3113,7 +4200,7 @@ fn consumed_operands(op: &InstOp) -> Vec<ValueId> {
         .collect()
 }
 
-fn inst_used_values(inst: &Instruction) -> Vec<ValueId> {
+pub(crate) fn inst_used_values(inst: &Instruction) -> Vec<ValueId> {
     match &inst.op {
         InstOp::Const(_) | InstOp::Observe(_) => Vec::new(),
         InstOp::Binary { lhs, rhs, .. } | InstOp::FloatBinary { lhs, rhs, .. } => {
@@ -3157,12 +4244,14 @@ fn inst_used_values(inst: &Instruction) -> Vec<ValueId> {
             vec![*base]
         }
         InstOp::StringAppend { lhs, rhs } => vec![*lhs, *rhs],
-        InstOp::Drop { value } => vec![*value],
+        InstOp::Drop { value } | InstOp::Alias { value } => vec![*value],
+        InstOp::RegionReset { .. } => Vec::new(),
+        InstOp::DirectCall { args, .. } => args.clone(),
         InstOp::ReprConvert { value, .. } => vec![*value],
     }
 }
 
-fn term_used_values(term: &Terminator) -> Vec<ValueId> {
+pub(crate) fn term_used_values(term: &Terminator) -> Vec<ValueId> {
     let mut used = Vec::new();
     match term {
         Terminator::Br(branch) => used.extend(branch.args.iter().copied()),

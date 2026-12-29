@@ -22,8 +22,9 @@
 //!   for hot-loop models.
 //! - [`plan`]: the Plan IR and memory-strategy planner foundation: combined ownership, region,
 //!   representation, calling-convention and release decisions, keep/kill/derive transitions,
-//!   guards/fallbacks, a plan verifier and an explicit reference translation layer. It is not
-//!   connected to the compiler pipeline yet.
+//!   guards/fallbacks, proof analysis from lowered functions and Core shapes, a plan verifier,
+//!   verified Low SSA materialisation with explicit region resets and direct call operations, and
+//!   an explicit reference translation layer. It is not connected to the compiler pipeline yet.
 
 pub mod contracts;
 pub mod eval;
@@ -38,8 +39,9 @@ pub use contracts::{
     CONTRACTS, ContractId, ContractSpec, GuardKind, OwnershipContract, contract, contract_for_op,
 };
 pub use eval::{
-    EvalResult, EvalValue, OpCounts, Outcome, TraceEvent, TracedEvalResult, eval, eval_traced,
-    eval_traced_with_limit, eval_with_limit,
+    EvalResult, EvalValue, OpCounts, Outcome, TraceEvent, TracedEvalResult, eval, eval_module,
+    eval_module_traced_with_limit, eval_module_with_limit, eval_traced, eval_traced_with_limit,
+    eval_with_limit,
 };
 pub use facts::*;
 pub use from_core::{LowerError, LowerErrorKind, lower_function, lower_monomorphic};

@@ -835,7 +835,7 @@ fn sqrt_is_pure_external_ieee_operation() {
 #[test]
 fn arrays_records_strings_and_guards_evaluate_and_count() {
     let mut b = B::new("array_ops", Type::Int);
-    let region = b.region("loop", RegionKind::LoopIteration);
+    let region = b.region("loop", RegionKind::Heap);
     let mut elem_facts = int_facts();
     elem_facts.range = Some(IntRange::new(0, 10).unwrap());
     let elem_param = b.param("elem", elem_facts);
@@ -1444,7 +1444,7 @@ fn loops_carry_range_size_ownership_region_and_layout_facts() {
     // size and element-layout facts around the loop.
     let build_loop = |ownership: Ownership| {
         let mut b = B::new("array_loop", Type::Int);
-        let region = b.region("iter", RegionKind::LoopIteration);
+        let region = b.region("iter", RegionKind::Heap);
         let n = b.param("n", {
             let mut f = int_facts();
             f.range = Some(IntRange::new(0, 3).unwrap());

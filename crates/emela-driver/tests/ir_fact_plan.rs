@@ -5,10 +5,13 @@ use std::path::{Path, PathBuf};
 
 use emela_driver::{Input, Lower, OsFs, Target, check};
 use emela_ir::plan::{
-    CostModel, FunctionMetadata, PlanFunction, interpret_plan, loop_body_blocks, plan_function,
-    plan_op_counts, plan_op_counts_in_blocks, verify_plan_function,
+    CostModel, MaterializedFunction, PlanFunction, analyze_function, derive_core_function_metadata,
+    interpret_plan, loop_body_blocks, materialize_function, plan_function, plan_op_counts,
+    plan_op_counts_in_blocks, verify_materialized_function, verify_plan_function,
 };
-use emela_ir::{EvalValue, Function, OpCounts, Outcome, eval_with_limit, lower_function, verify};
+use emela_ir::{
+    EvalValue, Function, InstOp, OpCounts, Outcome, eval_traced_with_limit, lower_function, verify,
+};
 
 fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
@@ -63,8 +66,58 @@ fn lower_named(core: &emela_core::Module, name: &str) -> Function {
     f
 }
 
-fn plan_and_verify(f: &Function) -> PlanFunction {
-    let plan = plan_function(f, &FunctionMetadata::new(), &CostModel::default())
+fn plan_and_verify(
+    core: &emela_core::Module,
+    name: &str,
+    f: &Function,
+) -> (PlanFunction, MaterializedFunction) {
+    let id = find_fn(core, name);
+    let metadata = derive_core_function_metadata(core, id, f)
+        .unwrap_or_else(|e| panic!("deriving metadata for {} failed: {e}", f.name));
+    let proofs = analyze_function(f).unwrap_or_else(|e| panic!("analyzing {} failed: {e}", f.name));
+    let proofs_again = analyze_function(f).expect("analysis is deterministic");
+    assert_eq!(
+        proofs, proofs_again,
+        "analysis must be deterministic for {}",
+        f.name
+    );
+    assert_eq!(proofs.name, f.name);
+    let read_only = proofs
+        .values
+        .values()
+        .filter(|constraints| constraints.read_only)
+        .count();
+    let proven_unique = proofs
+        .values
+        .values()
+        .filter(|constraints| constraints.proven_unique)
+        .count();
+    let static_unique = proofs
+        .values
+        .values()
+        .filter(|constraints| constraints.static_unique)
+        .count();
+    let ranged = proofs
+        .values
+        .values()
+        .filter(|constraints| constraints.range.is_some())
+        .count();
+    let sized = proofs
+        .values
+        .values()
+        .filter(|constraints| !constraints.sizes.is_empty())
+        .count();
+    let escaping = proofs
+        .values
+        .values()
+        .filter(|constraints| constraints.escape == emela_ir::plan::EscapeState::Escaping)
+        .count();
+    let unknown_escape = proofs
+        .values
+        .values()
+        .filter(|constraints| constraints.escape == emela_ir::plan::EscapeState::Unknown)
+        .count();
+    let plan = plan_function(f, &metadata, &CostModel::default())
         .unwrap_or_else(|e| panic!("planning {} failed: {e}", f.name));
     verify_plan_function(&plan).unwrap_or_else(|errors| {
         panic!(
@@ -84,8 +137,13 @@ fn plan_and_verify(f: &Function) -> PlanFunction {
             loop_rc_ops += plan_op_counts_in_blocks(&plan, &blocks).rc_or_drop_ops();
         }
     }
+    let materialized = materialize_function(&plan)
+        .unwrap_or_else(|e| panic!("materialising {} failed: {e}", f.name));
+    verify_materialized_function(&materialized)
+        .unwrap_or_else(|errors| panic!("materialised {} failed verification: {errors:?}", f.name));
+    let materialized_loop_rc = materialized_loop_rc_ops(&materialized);
     eprintln!(
-        "plan {}: values={} stack={} inline={} borrowed={} unique={} region={} rc={} deopts={} rc_dups={} releases={} aliases={} loop_rc_ops={}",
+        "plan {}: values={} stack={} inline={} borrowed={} unique={} region={} rc={} deopts={} rc_dups={} releases={} aliases={} loop_rc_ops={} | proofs: read_only={} proven_unique={} static_unique={} ranged={} sized={} escaping={} unknown_escape={} pure={} | materialised: conversions={} aliases={} rc_shares={} releases={} resets={} loop_rc_ops={}",
         f.name,
         plan.values.len(),
         plan.stats.stack_values,
@@ -99,29 +157,141 @@ fn plan_and_verify(f: &Function) -> PlanFunction {
         counts.release_ops,
         counts.aliases,
         loop_rc_ops,
+        read_only,
+        proven_unique,
+        static_unique,
+        ranged,
+        sized,
+        escaping,
+        unknown_escape,
+        proofs.pure,
+        materialized.conversions.len(),
+        materialized
+            .function
+            .blocks
+            .iter()
+            .flat_map(|(_, block)| &block.insts)
+            .filter(|inst| matches!(inst.op, InstOp::Alias { .. }))
+            .count(),
+        materialized
+            .function
+            .blocks
+            .iter()
+            .flat_map(|(_, block)| &block.insts)
+            .filter(|inst| matches!(inst.op, InstOp::Share { .. }))
+            .count(),
+        materialized
+            .function
+            .blocks
+            .iter()
+            .flat_map(|(_, block)| &block.insts)
+            .filter(|inst| matches!(inst.op, InstOp::Drop { .. }))
+            .count(),
+        materialized
+            .function
+            .blocks
+            .iter()
+            .flat_map(|(_, block)| &block.insts)
+            .filter(|inst| matches!(inst.op, InstOp::RegionReset { .. }))
+            .count(),
+        materialized_loop_rc,
     );
-    plan
+    assert_eq!(
+        materialized_loop_rc, loop_rc_ops,
+        "materialised loop RC/drop instructions must match the plan fallback count"
+    );
+    (plan, materialized)
+}
+
+fn materialized_loop_rc_ops(materialized: &MaterializedFunction) -> u32 {
+    let source = &materialized.function;
+    let mut total = 0u32;
+    for (bid, _) in source.blocks.iter() {
+        if let Some(blocks) = loop_body_blocks(source, bid) {
+            for (block_id, block) in source.blocks.iter() {
+                if blocks.contains(&block_id) {
+                    total += block
+                        .insts
+                        .iter()
+                        .filter(|inst| {
+                            matches!(inst.op, InstOp::Share { .. } | InstOp::Drop { .. })
+                        })
+                        .count() as u32;
+                }
+            }
+        }
+    }
+    total
 }
 
 fn int_array(values: impl IntoIterator<Item = i32>) -> EvalValue {
     EvalValue::Array(values.into_iter().map(EvalValue::Int).collect())
 }
 
-fn outcome(source: &Function, plan: &PlanFunction, args: &[EvalValue], limit: u64) -> Outcome {
-    let source_result = eval_with_limit(source, args, limit);
+fn outcome(
+    source: &Function,
+    plan: &PlanFunction,
+    materialized: &MaterializedFunction,
+    args: &[EvalValue],
+    limit: u64,
+) -> (Outcome, OpCounts) {
+    let source_result = eval_traced_with_limit(source, args, limit);
     let planned = interpret_plan(&plan, args);
     assert_eq!(
-        planned.result.result.outcome, source_result.outcome,
+        planned.result.result.outcome, source_result.result.outcome,
         "planned translation must match the reference evaluator"
     );
+    let low_result = eval_traced_with_limit(&materialized.function, args, limit);
+    assert_eq!(
+        low_result.result.outcome, source_result.result.outcome,
+        "materialised Low SSA must match the reference evaluator"
+    );
     eprintln!(
-        "  eval {}: {} planned_rc_dups={} planned_releases={}",
+        "  eval {}: {} planned_rc_dups={} planned_releases={} low_rc_shares={} low_drops={} low_resets={}",
         source.name,
         OpCounts::summary(&planned.eval_counts),
         planned.plan_counts.rc_dups,
         planned.plan_counts.release_ops,
+        low_result.result.counts.shares,
+        low_result.result.counts.drops,
+        low_result.result.counts.region_resets,
     );
-    planned.result.result.outcome
+    // Observation, defect and failure events and their order are preserved exactly. A source
+    // Drop is preserved unless its release point was explicitly proved elidable; the expected
+    // materialised trace removes exactly those elided drops.
+    let mut drop_flags: std::collections::HashMap<emela_ir::ValueId, Vec<bool>> =
+        std::collections::HashMap::new();
+    for point in &plan.release_points {
+        if let emela_ir::plan::ReleaseKind::Drop { value } = point.kind {
+            drop_flags.entry(value).or_default().push(point.preserved);
+        }
+    }
+    let mut drop_occurrence: std::collections::HashMap<emela_ir::ValueId, usize> =
+        std::collections::HashMap::new();
+    let expected_trace: Vec<_> = source_result
+        .trace
+        .iter()
+        .filter_map(|event| match event {
+            emela_ir::TraceEvent::Drop { value } => {
+                let flags = drop_flags.get(value);
+                let index = drop_occurrence.entry(*value).or_insert(0);
+                let preserved = flags
+                    .and_then(|flags| flags.get(*index).copied().or_else(|| flags.last().copied()))
+                    .unwrap_or(true);
+                *index += 1;
+                preserved.then(|| event.clone())
+            }
+            _ => Some(event.clone()),
+        })
+        .collect();
+    assert_eq!(
+        low_result.trace, expected_trace,
+        "materialised observations, defects and preserved/elided drops must match the source order"
+    );
+    (
+        source_result.result.outcome,
+        low_result.result.counts.clone(),
+    )
 }
 
 #[test]
@@ -130,8 +300,8 @@ fn real_fannkuch_and_nbody_core_functions_plan_and_verify() {
     let mut fannkuch_plans = Vec::new();
     for name in ["run", "next", "count_flips", "flip", "shift", "refill"] {
         let f = lower_named(&fannkuch, name);
-        let plan = plan_and_verify(&f);
-        fannkuch_plans.push((f, plan));
+        let (plan, materialized) = plan_and_verify(&fannkuch, name, &f);
+        fannkuch_plans.push((f, plan, materialized));
     }
     let n = 5usize;
     let run = &fannkuch_plans[0];
@@ -144,7 +314,7 @@ fn real_fannkuch_and_nbody_core_functions_plan_and_verify() {
         EvalValue::Int(0),
         EvalValue::Int(0),
     ];
-    let result = outcome(&run.0, &run.1, &args, 50_000_000);
+    let (result, run_low_counts) = outcome(&run.0, &run.1, &run.2, &args, 50_000_000);
     match result {
         Outcome::Returned(EvalValue::Record(ref fields)) => {
             assert_eq!(
@@ -166,26 +336,37 @@ fn real_fannkuch_and_nbody_core_functions_plan_and_verify() {
         8,
         "fannkuch run fallback RC operations in loop blocks"
     );
+    assert_eq!(
+        run_low_counts.shares, 948,
+        "fannkuch run n=5 materialised dynamic Share executions"
+    );
+    assert_eq!(run_low_counts.drops, 0);
 
     let nbody = benchmark_core("benchmark/problems/n-body/emela");
     let planets = lower_named(&nbody, "planets");
-    let planets_plan = plan_and_verify(&planets);
-    let planets_out = outcome(&planets, &planets_plan, &[], 1_000_000);
+    let (planets_plan, planets_mat) = plan_and_verify(&nbody, "planets", &planets);
+    let (planets_out, _) = outcome(&planets, &planets_plan, &planets_mat, &[], 1_000_000);
     let Outcome::Returned(bodies) = planets_out else {
         panic!("planets did not return");
     };
     let offset = lower_named(&nbody, "offset_momentum");
-    let offset_plan = plan_and_verify(&offset);
-    let offset_out = outcome(&offset, &offset_plan, &[bodies.clone()], 1_000_000);
+    let (offset_plan, offset_mat) = plan_and_verify(&nbody, "offset_momentum", &offset);
+    let (offset_out, _) = outcome(
+        &offset,
+        &offset_plan,
+        &offset_mat,
+        &[bodies.clone()],
+        1_000_000,
+    );
     let Outcome::Returned(bodies) = offset_out else {
         panic!("offset_momentum did not return");
     };
     let energy = lower_named(&nbody, "energy$outer");
-    let energy_plan = plan_and_verify(&energy);
+    let (energy_plan, energy_mat) = plan_and_verify(&nbody, "energy$outer", &energy);
     let attract = lower_named(&nbody, "attract");
-    let attract_plan = plan_and_verify(&attract);
+    let (attract_plan, _attract_mat) = plan_and_verify(&nbody, "attract", &attract);
     let positions = lower_named(&nbody, "positions");
-    let positions_plan = plan_and_verify(&positions);
+    let (positions_plan, _positions_mat) = plan_and_verify(&nbody, "positions", &positions);
     for (name, source, plan) in [
         ("planets", &planets, &planets_plan),
         ("offset_momentum", &offset, &offset_plan),
@@ -203,25 +384,69 @@ fn real_fannkuch_and_nbody_core_functions_plan_and_verify() {
         EvalValue::Array(values) => values.len() as i32,
         _ => panic!("bodies is not an array"),
     };
-    let energy_out = outcome(
+    let (energy_out, _) = outcome(
         &energy,
         &energy_plan,
+        &energy_mat,
         &[
             EvalValue::Int(n_bodies),
-            bodies,
+            bodies.clone(),
             EvalValue::Int(0),
             EvalValue::Float(0.0),
         ],
         5_000_000,
     );
-    let Outcome::Returned(EvalValue::Float(energy)) = energy_out else {
+    let Outcome::Returned(EvalValue::Float(energy_value)) = energy_out else {
         panic!("energy did not return a float");
     };
-    assert_eq!(energy.to_bits(), 0xbfc5a441459acfc8u64);
+    assert_eq!(energy_value.to_bits(), 0xbfc5a441459acfc8u64);
+    let mut simulate_pair = None;
+    let mut velocities_pair = None;
     for name in ["velocities", "simulate"] {
         let f = lower_named(&nbody, name);
-        let _ = plan_and_verify(&f);
+        let pair = plan_and_verify(&nbody, name, &f);
+        if name == "simulate" {
+            simulate_pair = Some((f, pair));
+        } else {
+            velocities_pair = Some((f, pair));
+        }
     }
+    let (simulate, (simulate_plan, simulate_mat)) = simulate_pair.expect("simulate lowered");
+    for (iterations, expected_bits) in
+        [(1i32, 0xbfc5a43f830e2430u64), (2i32, 0xbfc5a43dbe5b5e1au64)]
+    {
+        let (sim_out, _) = outcome(
+            &simulate,
+            &simulate_plan,
+            &simulate_mat,
+            &[bodies.clone(), EvalValue::Int(iterations)],
+            5_000_000,
+        );
+        let Outcome::Returned(simulated_bodies) = sim_out else {
+            panic!("simulate did not return bodies");
+        };
+        let (simulated_energy, _) = outcome(
+            &energy,
+            &energy_plan,
+            &energy_mat,
+            &[
+                EvalValue::Int(n_bodies),
+                simulated_bodies,
+                EvalValue::Int(0),
+                EvalValue::Float(0.0),
+            ],
+            5_000_000,
+        );
+        let Outcome::Returned(EvalValue::Float(value)) = simulated_energy else {
+            panic!("simulated energy did not return a float");
+        };
+        assert_eq!(
+            value.to_bits(),
+            expected_bits,
+            "materialised n-body energy after {iterations} simulation iteration(s)"
+        );
+    }
+    let _ = velocities_pair.expect("velocities lowered");
 }
 
 fn loop_rc_ops(source: &Function, plan: &PlanFunction) -> u32 {

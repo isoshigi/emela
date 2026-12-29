@@ -9,7 +9,7 @@
 use super::cfg::Cfg;
 use super::ir::*;
 use super::planner::{analyze_input, value_constraints_for};
-use crate::facts::{FactKind, Ownership, Type};
+use crate::facts::{Fact, FactKind, Ownership, Type};
 use crate::ir::{BlockId, DefectMessage, EventKind, InstOp, RegionKind, Terminator, ValueId};
 
 struct Verifier<'a> {
@@ -195,13 +195,30 @@ impl<'a> Verifier<'a> {
             }
             if recorded_vc.fresh_allocation != expected_vc.fresh_allocation
                 || recorded_vc.static_unique != expected_vc.static_unique
+                || recorded_vc.proven_unique != expected_vc.proven_unique
                 || recorded_vc.stored_into_container != expected_vc.stored_into_container
                 || recorded_vc.returned != expected_vc.returned
+                || recorded_vc.range != expected_vc.range
+                || recorded_vc.sizes != expected_vc.sizes
             {
                 self.error(
                     self.value_subject(plan_value.value),
                     PlanErrorKind::ConstraintMismatch,
-                    "recorded value classification disagrees with the source analysis",
+                    "recorded value classification, range or size proof disagrees with the source analysis",
+                );
+            }
+            if expected_vc.ownership_observable && !recorded_vc.ownership_observable {
+                self.error(
+                    self.value_subject(plan_value.value),
+                    PlanErrorKind::ConstraintMismatch,
+                    "recorded ownership-observation constraint is weaker than the source analysis",
+                );
+            }
+            if expected_vc.share_rc_required && !recorded_vc.share_rc_required {
+                self.error(
+                    self.value_subject(plan_value.value),
+                    PlanErrorKind::ConstraintMismatch,
+                    "recorded reference-counted Share constraint is weaker than the source analysis",
                 );
             }
             if !escape_at_least(recorded_vc.escape, expected_vc.escape) {
@@ -1875,13 +1892,13 @@ impl<'a> Verifier<'a> {
                                 "unique strategy requires function constraints with no fail, suspend or host interaction",
                             );
                         }
-                        if planned.input_facts.ownership != Some(Ownership::Unique)
+                        if !planned.constraints.proven_unique
                             || planned.planned_facts.ownership != Some(Ownership::Unique)
                         {
                             self.error(
                                 subject,
                                 PlanErrorKind::OwnershipAgreement,
-                                "unique strategy requires a static Unique ownership fact",
+                                "unique strategy requires a static or derived shared-free uniqueness proof and planned Unique ownership",
                             );
                         }
                         if planned.constraints.shares > 0
@@ -1894,15 +1911,36 @@ impl<'a> Verifier<'a> {
                                 "unique strategy is not justified for shared, stored or unknown-escape value",
                             );
                         }
-                        let ownership_kept = planned.fact_transitions.iter().any(|transition| {
+                        let ownership_kept = planned.input_facts.ownership
+                            == Some(Ownership::Unique)
+                            && planned.fact_transitions.iter().any(|transition| {
+                                transition.kind == FactKind::Ownership
+                                    && transition.action == PlanFactAction::Keep
+                            });
+                        let ownership_derived = planned.fact_transitions.iter().any(|transition| {
                             transition.kind == FactKind::Ownership
-                                && transition.action == PlanFactAction::Keep
+                                && matches!(
+                                    &transition.action,
+                                    PlanFactAction::Derive {
+                                        fact: Fact::Ownership(Ownership::Unique),
+                                        proof,
+                                        sources,
+                                    } if !proof.trim().is_empty() && !sources.is_empty()
+                                )
                         });
-                        if !ownership_kept {
+                        if planned.input_facts.ownership == Some(Ownership::Unique) {
+                            if !ownership_kept {
+                                self.error(
+                                    subject,
+                                    PlanErrorKind::OwnershipAgreement,
+                                    "unique strategy must keep the static Unique ownership fact",
+                                );
+                            }
+                        } else if !ownership_derived {
                             self.error(
                                 subject,
                                 PlanErrorKind::OwnershipAgreement,
-                                "unique strategy must keep the static Unique ownership fact",
+                                "derived unique strategy must record a Derived Unique ownership transition",
                             );
                         }
                     }
@@ -1933,11 +1971,14 @@ impl<'a> Verifier<'a> {
                             || planned.constraints.returned
                             || planned.constraints.call_escaping
                             || planned.constraints.call_escape_unknown
+                            || planned.constraints.ownership_observable
+                            || planned.constraints.share_rc_required
+                            || planned.constraints.stored_into_container
                         {
                             self.error(
                                 subject,
                                 PlanErrorKind::RegionLifetime,
-                                "region strategy requires a fresh non-escaping allocation",
+                                "region strategy requires a fresh non-escaping, non-stored allocation with no ownership-count observation or reference-counted Share use",
                             );
                         }
                     }
@@ -2576,6 +2617,34 @@ impl<'a> Verifier<'a> {
                                 subject.clone(),
                                 PlanErrorKind::InvalidOperation,
                                 "Alias plan op index is out of range",
+                            );
+                        }
+                        let source_plan = self.plan_value(*value);
+                        let result_plan = result.and_then(|r| self.plan_value(r));
+                        let source_non_owning = source_plan.is_some_and(|pv| {
+                            matches!(
+                                pv.strategy,
+                                StrategyPlan::Selected {
+                                    strategy: MemoryStrategy::Borrowed | MemoryStrategy::Region(_),
+                                    ..
+                                }
+                            ) && !pv.constraints.ownership_observable
+                        });
+                        let result_borrowed = result_plan.is_some_and(|pv| {
+                            matches!(
+                                pv.strategy,
+                                StrategyPlan::Selected {
+                                    strategy: MemoryStrategy::Borrowed,
+                                    ..
+                                }
+                            ) && !pv.constraints.ownership_observable
+                                && pv.planned_facts.ownership == Some(Ownership::Borrowed)
+                        });
+                        if !(source_non_owning && result_borrowed) {
+                            self.error(
+                                subject.clone(),
+                                PlanErrorKind::UnsoundDropDecision,
+                                "Alias elides Share only when both values are proved non-ownership-observable and the result is a Borrowed view",
                             );
                         }
                     }
@@ -3282,7 +3351,13 @@ fn fallback_has_rc(fallback: &FallbackPlan) -> bool {
 fn inst_operand_values(op: &InstOp) -> Vec<(ValueId, &'static str)> {
     let mut out = Vec::new();
     match op {
-        InstOp::Const(_) | InstOp::Observe(_) => {}
+        InstOp::Const(_) | InstOp::Observe(_) | InstOp::RegionReset { .. } => {}
+        InstOp::Alias { value } => out.push((*value, "aliased operand")),
+        InstOp::DirectCall { args, .. } => {
+            for arg in args {
+                out.push((*arg, "call argument"));
+            }
+        }
         InstOp::Binary { lhs, rhs, .. } | InstOp::FloatBinary { lhs, rhs, .. } => {
             out.push((*lhs, "operand"));
             out.push((*rhs, "operand"));

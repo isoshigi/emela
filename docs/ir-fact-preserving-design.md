@@ -99,7 +99,11 @@ Per-kind rules when a value is replaced or rewritten:
   replacement that changes ownership must not silently Keep it.
 - **Region**: Keep only if the same `RegionId` is present. A region fact is killed when storage is
   no longer tied to that region, and derived when an allocation, copy or conversion places the
-  result in a known region. Every referenced region must exist.
+  result in a known region. A conversion or array store result may introduce a scoped (`Function`
+  or `LoopIteration`) region fact only on a uniquely owned fresh allocation result (or preserve
+  the same region already carried by the input); it cannot place an independently owned
+  extracted, shared, aliased or converted object in a scoped region. Every referenced region must
+  exist.
 - **Range**: Keep only for the identical interval. A narrower or otherwise changed interval is
   derived from its proof sources (guard, arithmetic rule, loop induction); shifting, wrapping or
   unknown arithmetic kills the old range. The verifier checks the transition structure, not
@@ -218,9 +222,11 @@ Instructions are total computations, observation events, or conversions:
   `Inline` (any non-inline source to `InlineAggregate`), `ToRef` (any non-ref source to `Ref`),
   or `ToRegion` (any non-region source to `Region`). The source and result types agree, the
   target representation differs from the source, the conversion kind agrees with the
-  target/source, and the result's provenance is `Derived` naming the input. Type and
-  Representation facts are not freely rewritten through `replace_value`; conversion is the
-  explicit operation.
+  target/source, and the result's provenance is `Derived` naming the input. Introducing a
+  scoped region fact on the result is accepted only when the input already carries the same
+  region or is a uniquely owned fresh allocation result; otherwise the conversion is rejected
+  with `InvalidRegionReset`. Type and Representation facts are not freely rewritten through
+  `replace_value`; conversion is the explicit operation.
 - The hot-loop extension adds the vocabulary needed by the hot-loop slices: strict IEEE-754 `FloatBinary`
   (`Add`, `Sub`, `Mul`, `Div`, comparisons), `FloatNeg` (sign-bit negation without arithmetic
   reassociation) and pure external `Sqrt` (no reassociation, contraction or reordering; `Eq` is
@@ -320,8 +326,24 @@ the fact unmentioned. The crate is the Low SSA contract plus the shared vocabula
 boundary mappings will use; it does not implement Core/Shape conversion. The Plan IR foundation
 in `crates/emela-ir/src/plan/` sits above this vocabulary and records ownership, region,
 representation, calling-convention and memory-strategy decisions with a keep/kill/derive decision
-log, guards/fallbacks and release points; it is not yet applied to the source function or wired
-into Core/LIR/codegen. Its vocabulary, cost model, proofs and remaining integration work are in
+log, guards/fallbacks and release points. Its proof analysis derives planner facts from lowered
+functions and Core shapes (including direct-call effect/defect joins and conservative unknown
+constraints, shared-free uniqueness flow, and nested type obligations), and its verified
+materialisation emits Low SSA with explicit `ReprConvert`, `Alias`, `Drop`, `Share`, `Observe`,
+`RegionReset` and `DirectCall` operations. The Low SSA verifier checks strict scoped-region lifetimes across storage aliases
+(allowing `Unique` owners, forwarding SSA block parameters/conversions and non-owning
+`Borrowed` alias views while owning `Shared`/`Owned`/`Unique` extraction results remain
+independent and scoped-region containers require owning extraction results, rejecting region
+retagging and scoped-region introduction on extracted, shared, aliased or converted values,
+and treating fresh `ArraySetCopy` results independently), undirected
+`Alias`/`ReprConvert` consumption equivalence, borrowed-view container lifetime in the consume
+dataflow for non-region extraction results (including `Alias`, `ReprConvert` and
+branch-parameter forwarding, with container slots retaining stored values), and non-owning alias
+fact preservation; the reference evaluator rejects freed-object reads, exports and scoped-region
+tagging of multiply-owned objects, and retains nested references only for owning heap extraction
+results while container slots always retain stored values.
+It is not yet wired into Core/LIR/codegen. Its vocabulary, cost model, proofs, materialisation
+boundary and remaining integration work are in
 [`ir-fact-preserving-plan.md`](ir-fact-preserving-plan.md).
 
 ## 6. Verifier checks, tests, and deliberate limits
@@ -452,9 +474,11 @@ Deliberately not in this change:
 - No full Core / Shape IR implementation or automatic boundary mapping. Plan IR is implemented
   as a separate foundation layer with a verifier and reference translation, not yet applied to
   the pipeline or target lowering.
-- No interprocedural Low SSA call vocabulary, finalizer/`with` execution semantics, ownership
-  or region balance proof beyond the structural Plan verifier, effects/handler state machines,
-  or backend lowering. Plan IR represents direct monomorphic call conventions, release-point
-  obligations and explicit guards/fallbacks as planning decisions only.
+- No target call ABI/backend lowering for the plan vocabulary, finalizer/`with` callback
+  execution semantics, ownership or region balance proof beyond the structural verifiers and
+  reference evaluator, or effects/handler state machines. The Low SSA fragment now has explicit
+  `Alias`, `RegionReset` and `DirectCall` operations with verifier and reference-evaluator
+  semantics; `DirectCall` uses by-value reference semantics and target codegen remains future
+  work.
 - No replacement of existing analyses (`Values`, `ArrayElementForm`, `sizes`, `ranges`,
   ownership, effects) yet; their facts are the source vocabulary this design consolidates.
