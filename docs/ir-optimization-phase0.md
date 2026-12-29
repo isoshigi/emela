@@ -285,7 +285,11 @@ Origins on this base (all deliberate, all at boundaries):
   `fn() -> any`).
 
 Measurement (final Core dumps of the 291 attempted builds, 4,702
-loop-containing functions): **no user hot loop body contains `Any`**.
+loop-containing functions; searched with `phase0_any.py` (§9), which
+counts type-token `any` occurrences per function chunk — a function is
+hot when its chunk contains `loop(` or `recur(`, and the identifier
+`List.any` is excluded): **in the dumps searched, no user hot loop body
+contains `Any`**.
 The only two hot functions containing `Any` tokens are
 `suspending_fold`/`suspending_map` in `range_fold_map`, and there the
 `Any` sits in the nested `Tasks` handler lambda (executed once per
@@ -293,9 +297,10 @@ The only two hot functions containing `Any` tokens are
 `Any` anywhere in user code. Total `Any` tokens corpus-wide: 378, almost
 all in duplicated scheduler/runtime copies.
 
-**Verdict: the Phase 3 gate for `Any` tracking is not triggered.** There
-is no evidence of `Any` leaking onto hot paths; the boundary uses are
-cold (per task start / per export call) and their cost is a word-sized
+**Verdict: the Phase 3 gate for `Any` tracking is not triggered.** In
+the dumps searched there is no evidence of `Any` leaking onto hot
+paths; the boundary uses are cold (per task start / per export call)
+and their cost is a word-sized
 boxed channel that the runtime already pays by design.
 
 ## 7. Phase 1 probes
@@ -445,3 +450,17 @@ rounds, wasmtime fuel and peak pages): the record-array probe regresses
 +25–28% in CPU time. The E2 default flip that was integrated after Phase 0
 was therefore reverted to off (opt-in). This addendum does not change any
 conclusion above; §7.2's No-Go stands as written.
+
+## Addendum (2026-12-29): §5 and §7.1 implemented during integration
+
+Two Phase 1 items above were implemented during the IR optimisation
+integration. §5's recommendation (run β after mono-δ) is in
+`after_monomorphization` in `crates/emela-core/src/opt/mod.rs`: β
+applies the let-bound lambdas δ copied in, before the forwarding and
+fusion laws run again on what δ and β exposed. §7.1's defaults were
+settled by the measurement in `docs/ir-optimization-bounds-cse.md`:
+`bounds` was turned on in `Rules::default`, and `cse` was left off
+(no demonstrated benefit; see the `cse` field in
+`crates/emela-core/src/opt/mod.rs`). This addendum does not change any
+conclusion above; §5's Go (small) and §7.1's evidence stand as
+written.
