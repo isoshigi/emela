@@ -464,7 +464,7 @@ fn direct_call_names(e: &Expr, m: &Module, out: &mut Vec<String>) {
     e.for_each_child(&mut |c| direct_call_names(c, m, out));
 }
 
-/// The probe shape of `docs/ir-optimization-phase0.md` §5: the effect-polymorphic wrapper
+/// The probe shape measured in `docs/ir-optimization-measurement.md` §5: the effect-polymorphic wrapper
 /// `apply` is left as a call before monomorphisation, δ copies it into the loop afterwards, and
 /// the copy leaves a let-bound lambda and an indirect call that only β removes. β runs once in
 /// the post-δ block, after ζ stripped δ's parameter bindings and before the Option fusions run
