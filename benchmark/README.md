@@ -29,3 +29,26 @@ main に push するたびに `.github/workflows/bench.yml` が全問を計測�
 ## 問題を足す
 
 `problems/<名前>/` に `c/main.c`，`js/main.mjs`，`emela/` を置き，`run.py` の `SIZES` に足す．サイズは最初の引数で受け取る．
+
+## IR fact-preserving measurement additions
+
+- `benchmark/corpus/` contains the input-dependent performance corpus (List/Map,
+  strings, numeric arrays, closures, effects/tasks, WASM/JS); see its README for
+  each program, arguments and validation.
+- `benchmark/ir-measurement/classify_residual.py` classifies residual work in
+  hot loops against the hand-written C baselines in
+  `benchmark/ir-measurement/baselines/`, using generated C, real Core IR dumps
+  and Core/LIR stats collected through the compiler's env-gated
+  `IRMEASURE_STATS`/`IRMEASURE_DUMP_CORE` instrumentation.
+- `benchmark/ir-measurement/emela_vs_c.py` compares Emela native hot loops with
+  those baselines (valid/invalid-argument agreement, interleaved whole-program
+  and startup-subtracted timing, static instructions/loads/stores/code size,
+  deterministic basic-block proxy, optional `perf`; `--strict` is here).
+- `benchmark/ir-measurement/run_corpus.py` with `benchmark/corpus/cases.json`
+  checks, builds and runs the input-dependent corpus on requested targets and
+  checks cross-target output agreement.
+- Method, reproduction commands and limitations are in
+  `docs/ir-fact-preserving-measurement.md`; pass an explicit
+  `IR_MEASURE_OUT=/tmp/...` so generated artifacts stay out of the tree.
+
+`./run.py` remains the supported full benchmark harness for C/JS/WASM/native.

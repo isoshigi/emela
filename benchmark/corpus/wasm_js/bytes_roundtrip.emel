@@ -1,0 +1,55 @@
+# Bytes/String encoding and decoding round trip with runtime inputs.
+#
+# Inputs: [tokens] [rounds] [modulus]
+#   tokens  number of numeric tokens in the text (default 512)
+#   rounds  rounds of encode/hex/decode (default 20)
+#   modulus modulus applied to token values (default 251)
+# Output: one checksum line.
+#
+# The text, byte length and modulus depend on arguments; encode/decode and hex
+# conversions run in a loop so the WASM/JS host lowering is exercised.
+
+import Std.Bytes.{Bytes}
+import Std.Console.{Console}
+import Std.Process.{Args, Process}
+
+fn arg_int(index: Int, fallback: Int) uses { Args } {
+  args <- Args
+  args.get(index) match {
+    Some(text) -> Int.parse(text) escape { _ -> fallback }
+    None       -> fallback
+  }
+}
+
+fn build_text(tokens: Int, modulus: Int) -> String {
+  parts = List.map(List.range(0, tokens), |i| Int.to_string((i * 13) % modulus))
+  List.join(parts, "\u{00E9}")
+}
+
+fn main() {
+  with Process() {
+    console <- Console
+    tokens = arg_int(0, 512)
+    rounds = arg_int(1, 20)
+    modulus = arg_int(2, 251)
+    text = build_text(tokens, modulus)
+    checksum = loop go(round: 0, acc: 0) {
+      if round >= rounds {
+        acc
+      } else {
+        bytes = Bytes.encode_utf8(text)
+        hexed = Bytes.to_hex(bytes)
+        decoded = Bytes.from_hex(hexed) match {
+          Some(value) -> value
+          None        -> Bytes.empty()
+        }
+        roundtrip = Bytes.decode_utf8(decoded) match {
+          Some(value) -> value
+          None        -> ""
+        }
+        go(round + 1, acc + Bytes.size(decoded) + String.byte_size(roundtrip) + String.byte_size(hexed))
+      }
+    }
+    console.print_line(Int.to_string(checksum))
+  }
+}

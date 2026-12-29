@@ -1,0 +1,45 @@
+# List traversal/filter/map/append workload.
+#
+# Inputs: [length] [rounds]
+#   length list length (default 2000)
+#   rounds rounds of traversal (default 10)
+# Output: one checksum line.
+#
+# `length` and `rounds` are runtime arguments; the filtered and mapped lists are
+# built from them.
+
+import Std.Console.{Console}
+import Std.Process.{Args, Process}
+
+fn arg_int(index: Int, fallback: Int) -> Int uses { Args } {
+  args <- Args
+  args.get(index) match {
+    Some(text) -> Int.parse(text) escape { _ -> fallback }
+    None       -> fallback
+  }
+}
+
+fn run(length: Int, rounds: Int) -> Int {
+  base = List.range(0, length)
+  filtered = List.filter(base, |x| x % 3 != 0)
+  mapped = List.map(filtered, |x| x * 2 + 1)
+  loop go(round: 0, acc: 0) {
+    if round >= rounds {
+      acc
+    } else {
+      tail_part = List.take(List.reverse(mapped), 48)
+      block = List.append(tail_part, List.range(0, 16))
+      partial = List.fold(block, from: 0, f: |s, v| s + v + round)
+      go(round + 1, acc + partial + List.length(mapped))
+    }
+  }
+}
+
+fn main() {
+  with Process() {
+    console <- Console
+    length = arg_int(0, 2000)
+    rounds = arg_int(1, 10)
+    console.print_line(Int.to_string(run(length, rounds)))
+  }
+}

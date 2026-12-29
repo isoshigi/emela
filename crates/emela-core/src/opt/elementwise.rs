@@ -145,6 +145,8 @@ fn rounds(m: &mut Module, cx: &mut Context, f: FnId, body: &mut Expr, options: O
         }
         if options.laws.array_compose {
             let done = fusion::array_compose(m, cx, &facts, body);
+            // `array_compose` is reported once in the elementwise aggregate line below (and as a
+            // summary field in fusion-stats), not as a separate core rule line.
             round.array_compose += done.applied;
             round.deopt += done.deopt;
             check(m, f, body);

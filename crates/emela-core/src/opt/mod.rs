@@ -265,6 +265,7 @@ pub mod elementwise;
 pub mod fusion;
 pub(crate) mod handlers;
 pub mod r#loop;
+pub(crate) mod measure;
 pub mod reduce;
 pub(crate) mod suspension;
 #[cfg(test)]
@@ -719,11 +720,14 @@ pub fn run_with(m: &mut Module, core_fns: &CoreFns, options: Options) -> Stats {
         // contributes nothing to the sweep.
         if rules.zeta {
             let done = reduce::zeta(m);
+            measure::emit_rule("zeta", done.applied, done.deopt);
             sweep.zeta += done.applied;
             sweep.deopt += done.deopt;
             check(m);
         }
-        sweep.merge(r#loop::unswitch(m));
+        let unswitched = r#loop::unswitch(m);
+        measure::emit_rule("unswitch", unswitched.hoist, 0);
+        sweep.merge(unswitched);
         check(m);
         // The fusion laws run in the registry's order, which is the order of the table above.
         // `fusion::run` adds their counters and verifies after each law that runs.
@@ -733,62 +737,75 @@ pub fn run_with(m: &mut Module, core_fns: &CoreFns, options: Options) -> Stats {
         // simplify the condition) for the reason in the pipeline docs.
         if rules.bounds {
             let done = reduce::bounds(m);
+            measure::emit_rule("bounds", done.applied, done.deopt);
             sweep.bounds += done.applied;
             sweep.deopt += done.deopt;
             check(m);
         }
         // The loops lowering and the fusions built are all here, and bounds-check elimination
         // has read the fused loops as they were written; δ copies the loops this leaves.
-        sweep.merge(r#loop::invariant_vars(m));
+        let invariants = r#loop::invariant_vars(m);
+        measure::emit_rule("invariant-vars", invariants.invariant_vars, 0);
+        sweep.merge(invariants);
         check(m);
         // δ keeps the inliner's place after the fusions, for the reason in the pipeline docs. β
         // runs after it so that it applies the lambdas that survive the expansion and the ones a
         // copy brought in.
         if rules.delta {
             let done = reduce::delta(m, core_fns);
+            measure::emit_rule("delta", done.applied, done.deopt);
             sweep.delta += done.applied;
             sweep.deopt += done.deopt;
             check(m);
         }
         if rules.beta {
             let done = reduce::beta(m);
+            measure::emit_rule("beta", done.applied, done.deopt);
             sweep.beta += done.applied;
             sweep.deopt += done.deopt;
             check(m);
         }
         if rules.iota {
             let done = reduce::iota(m);
+            measure::emit_rule("iota", done.applied, done.deopt);
             sweep.iota += done.applied;
             sweep.deopt += done.deopt;
             check(m);
         }
         if rules.rebuild {
             let done = reduce::rebuild(m);
+            measure::emit_rule("rebuild", done.applied, 0);
             sweep.rebuild += done.applied;
             check(m);
         }
-        sweep.merge(r#loop::split_vars(m));
+        let split = r#loop::split_vars(m);
+        measure::emit_rule("split-vars", split.split_vars, 0);
+        sweep.merge(split);
         check(m);
         if rules.fold {
             let done = reduce::fold(m);
+            measure::emit_rule("fold", done.applied, done.deopt);
             sweep.constant += done.applied;
             sweep.deopt += done.deopt;
             check(m);
         }
         if rules.algebra {
             let done = reduce::algebra(m);
+            measure::emit_rule("algebra", done.applied, done.deopt);
             sweep.algebra += done.applied;
             sweep.deopt += done.deopt;
             check(m);
         }
         if rules.cse {
             let done = reduce::cse(m);
+            measure::emit_rule("cse", done.applied, done.deopt);
             sweep.cse += done.applied;
             sweep.deopt += done.deopt;
             check(m);
         }
         if rules.eta {
             let done = reduce::eta(m);
+            measure::emit_rule("eta", done.applied, done.deopt);
             sweep.eta += done.applied;
             sweep.deopt += done.deopt;
             check(m);
@@ -853,12 +870,14 @@ pub(crate) fn after_monomorphization(
     let mut stats = fusion::after_monomorphization(m, core_fns, options.laws);
     if !stats.is_empty() && rules.zeta {
         let done = reduce::zeta(m);
+        measure::emit_rule("zeta", done.applied, done.deopt);
         stats.zeta += done.applied;
         stats.deopt += done.deopt;
         check(m);
     }
     if rules.delta {
         let done = reduce::delta(m, core_fns);
+        measure::emit_rule("mono-delta", done.applied, done.deopt);
         stats.delta += done.applied;
         stats.deopt += done.deopt;
         check(m);
@@ -868,6 +887,7 @@ pub(crate) fn after_monomorphization(
             // Option fusions run again on what δ exposed (see [`fusion::after_monomorphization`]).
             if rules.zeta {
                 let done = reduce::zeta(m);
+                measure::emit_rule("zeta", done.applied, done.deopt);
                 stats.zeta += done.applied;
                 stats.deopt += done.deopt;
                 check(m);
@@ -879,6 +899,7 @@ pub(crate) fn after_monomorphization(
             let mut beta_changed = false;
             if rules.beta {
                 let done = reduce::beta(m);
+                measure::emit_rule("beta", done.applied, done.deopt);
                 beta_changed = done.applied > 0;
                 stats.beta += done.applied;
                 stats.deopt += done.deopt;
@@ -889,15 +910,20 @@ pub(crate) fn after_monomorphization(
             stats.merge(fused);
             if changed && rules.zeta {
                 let done = reduce::zeta(m);
+                measure::emit_rule("zeta", done.applied, done.deopt);
                 stats.zeta += done.applied;
                 stats.deopt += done.deopt;
                 check(m);
             }
         }
     }
-    stats.merge(elementwise::run(m, options));
+    let elementwise = elementwise::run(m, options);
+    measure::emit_elementwise(&elementwise);
+    stats.merge(elementwise);
     check(m);
-    stats.ceval += ceval::ceval(m);
+    let ceval_applied = ceval::ceval(m);
+    measure::emit_rule("ceval", ceval_applied, 0);
+    stats.ceval += ceval_applied;
     check(m);
     stats
 }

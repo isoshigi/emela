@@ -1,0 +1,47 @@
+# Numeric array construction and reduction (map + fold) over runtime inputs.
+#
+# Inputs: [length] [rounds] [weight]
+#   length array length (default 8192)
+#   rounds number of mapped-reduction passes (default 50)
+#   weight integer Float multiplier numerator, weight / 4 (default 3)
+# Output: one rounded checksum line.
+#
+# Each round maps the array with a closure that captures a runtime factor and
+# folds the result; the size and repetitions come from the arguments.
+
+import Std.Array.{Array}
+import Std.Console.{Console}
+import Std.Process.{Args, Process}
+
+fn arg_int(index: Int, fallback: Int) -> Int uses { Args } {
+  args <- Args
+  args.get(index) match {
+    Some(text) -> Int.parse(text) escape { _ -> fallback }
+    None       -> fallback
+  }
+}
+
+fn base_array(length: Int) -> Array[Float] {
+  Array.from_list(List.map(List.range(0, length), |i| Float.from_int(i % 17) * 0.125 + 0.5))
+}
+
+fn main() {
+  with Process() {
+    console <- Console
+    length = arg_int(0, 8192)
+    rounds = arg_int(1, 50)
+    weight = arg_int(2, 3)
+    factor = Float.from_int(weight) / 4.0
+    base = base_array(length)
+    total = loop go(round: 0, acc: 0.0) {
+      if round >= rounds {
+        acc
+      } else {
+        scaled = Array.map(base, |value| value * factor + 0.125)
+        partial = Array.fold(scaled, 0.0, |s, value| s + value * value)
+        go(round + 1, acc + partial)
+      }
+    }
+    console.print_line(Int.to_string(Float.round(total * 100.0)))
+  }
+}

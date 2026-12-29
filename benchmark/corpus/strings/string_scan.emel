@@ -1,0 +1,59 @@
+# String building, splitting, searching and appending over runtime inputs.
+#
+# Inputs: [tokens] [rounds] [separator]
+#   tokens    number of numeric tokens joined into the string (default 2000)
+#   rounds    passes of split/search/append (default 20)
+#   separator token separator, a string argument (default ":")
+# Output: "<byte size> <checksum>".
+#
+# Both the text and the separator depend on the arguments; the text is built and
+# split with the intrinsic string operations at run time.
+
+import Std.Console.{Console}
+import Std.Process.{Args, Process}
+
+fn arg_int(index: Int, fallback: Int) -> Int uses { Args } {
+  args <- Args
+  args.get(index) match {
+    Some(text) -> Int.parse(text) escape { _ -> fallback }
+    None       -> fallback
+  }
+}
+
+fn arg_string(index: Int, fallback: String) -> String uses { Args } {
+  args <- Args
+  args.get(index) match {
+    Some(text) -> text
+    None       -> fallback
+  }
+}
+
+fn build_text(tokens: Int, separator: String) -> String {
+  pieces = List.map(List.range(0, tokens), |i| Int.to_string(i % 97))
+  List.join(pieces, separator)
+}
+
+fn main() {
+  with Process() {
+    console <- Console
+    tokens = arg_int(0, 2000)
+    rounds = arg_int(1, 20)
+    separator = arg_string(2, ":")
+    text = build_text(tokens, separator)
+    checksum = loop go(round: 0, acc: 0) {
+      if round >= rounds {
+        acc
+      } else {
+        parts = String.split(text, separator)
+        found = List.fold(
+          parts,
+          from: 0,
+          f: |n, part| n + String.byte_size(part) + (if String.contains(part, "7") { 1 } else { 0 }),
+        )
+        appended = String.append(text, separator)
+        go(round + 1, acc + found + String.byte_size(appended))
+      }
+    }
+    console.print_line("#{String.byte_size(text)} #{checksum}")
+  }
+}

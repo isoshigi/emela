@@ -1,0 +1,50 @@
+# Float multiply/add loop and array reads; used by the residual classification
+# harness to exercise the mandatory Float bit-exact contract (-ffp-contract=off)
+# with an input-dependent repetition count.
+
+import Std.Array.{Array}
+import Std.Console.{Console}
+import Std.Process.{Args, Process}
+
+fn size_arg() -> Int uses { Args } {
+  args <- Args
+  args.get(0) match {
+    Some(text) -> Int.parse(text) escape { _ -> 20 }
+    None       -> 20
+  }
+}
+
+fn at(a: Array[Float], i: Int) -> Float {
+  Array.get(a, i) match {
+    Some(x) -> x
+    None    -> panic("out of range")
+  }
+}
+
+fn dot(a: Array[Float], b: Array[Float]) -> Float {
+  loop go(i: 0, acc: 0.0) {
+    if i >= Array.size(a) {
+      acc
+    } else {
+      go(i + 1, acc + at(a, i) * at(b, i) + 0.125)
+    }
+  }
+}
+
+fn main() {
+  with Process() {
+    console <- Console
+    reps = size_arg()
+    n = 1000
+    a = Array.from_list(List.range(0, n).map(|i| Float.from_int(i % 19) * 0.375 + 0.5))
+    b = Array.from_list(List.range(0, n).map(|i| Float.from_int(i % 23) * 0.25 - 1.0))
+    total = loop go(round: 0, acc: 0.0) {
+      if round >= reps {
+        acc
+      } else {
+        go(round + 1, acc + dot(a, b))
+      }
+    }
+    console.print_line(Int.to_string(Float.round(total * 1000000.0)))
+  }
+}

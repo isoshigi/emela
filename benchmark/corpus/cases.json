@@ -1,0 +1,56 @@
+{
+  "schema": 1,
+  "description": "Input-dependent corpus cases. `args` are the measurement inputs; `smoke_args` are the small inputs used by benchmark/corpus/README.md validation.",
+  "cases": {
+    "list_map/map_update_sweep.emel": {
+      "description": "Map insert/update/remove sweeps and lookup checksum",
+      "args": ["512", "4"],
+      "smoke_args": ["20", "2"]
+    },
+    "list_map/list_pipeline.emel": {
+      "description": "List filter/map/reverse/append/fold pipeline",
+      "args": ["2000", "10"],
+      "smoke_args": ["100", "3"]
+    },
+    "strings/string_scan.emel": {
+      "description": "String join/split/contains/append scan with a runtime separator",
+      "args": ["2000", "20", ":"],
+      "smoke_args": ["20", "3", ","]
+    },
+    "numeric/array_axpy.emel": {
+      "description": "Array[Float] axpy update with Array.set in a loop",
+      "args": ["4096", "50", "7"],
+      "smoke_args": ["64", "3", "5"]
+    },
+    "numeric/array_reduce.emel": {
+      "description": "Array[Float] map through a capturing closure plus fold",
+      "args": ["8192", "50", "3"],
+      "smoke_args": ["64", "3", "5"]
+    },
+    "closures/closure_pipeline.emel": {
+      "description": "Captured closures called through a higher-order apply",
+      "args": ["256", "50", "11"],
+      "smoke_args": ["8", "3", "5"]
+    },
+    "effects_tasks/handler_chain.emel": {
+      "description": "Custom handler scopes with observable release counts",
+      "args": ["500", "20"],
+      "smoke_args": ["10", "3"]
+    },
+    "effects_tasks/task_workers.emel": {
+      "description": "Task groups started/joined per round",
+      "args": ["4", "2000", "10"],
+      "smoke_args": ["2", "20", "2"]
+    },
+    "wasm_js/boundary_tasks_strings.emel": {
+      "description": "Task[String] boundary plus String/Bytes encoding checks",
+      "args": ["4", "200", "5"],
+      "smoke_args": ["2", "10", "2"]
+    },
+    "wasm_js/bytes_roundtrip.emel": {
+      "description": "Bytes encode/hex/decode UTF-8 round trip",
+      "args": ["512", "20", "251"],
+      "smoke_args": ["20", "2", "17"]
+    }
+  }
+}

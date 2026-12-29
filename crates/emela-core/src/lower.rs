@@ -293,6 +293,7 @@ pub fn lower_with(
     let mut stats = crate::opt::run(&mut cx.module, &cx.core_fns, optimize);
     let (Some(target), Roots::Exported | Roots::Public | Roots::Tests) = (input.language, roots)
     else {
+        crate::opt::measure::finalize(&cx.module, &stats);
         return Ok(Lowered {
             module: cx.module,
             tests,
@@ -344,7 +345,9 @@ pub fn lower_with(
     // f(x) }`) becomes a candidate; δ left it alone before monomorphisation because of its set
     // type parameters. The rule keeps its budget and counter; see `opt::reduce::delta`.
     if optimize {
-        stats.handlers += resolve_handlers(&mut mono);
+        let handlers = resolve_handlers(&mut mono);
+        crate::opt::measure::emit_rule("handlers", handlers, 0);
+        stats.handlers += handlers;
         let core_fns = post_mono_core_fns(&mono.origins, &cx.core_fns);
         stats.merge(crate::opt::after_monomorphization(
             &mut mono.module,
@@ -356,6 +359,7 @@ pub fn lower_with(
         Roots::Tests => mono.roots,
         _ => Vec::new(),
     };
+    crate::opt::measure::finalize(&mono.module, &stats);
     Ok(Lowered {
         module: mono.module,
         tests,

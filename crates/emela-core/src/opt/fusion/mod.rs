@@ -57,7 +57,7 @@
 //! that law; the next law is the first one the cap stops.
 
 use crate::ir::Module;
-use crate::opt::{CoreFns, PassStats, Stats};
+use crate::opt::{CoreFns, PassStats, Stats, measure};
 
 mod array;
 mod compose;
@@ -279,26 +279,37 @@ pub(super) fn after_monomorphization(m: &mut Module, core_fns: &CoreFns, laws: L
     if laws.option_or || laws.array_get_match || laws.bytes_option_or || laws.bytes_get_match {
         let mut forwarded = 0;
         crate::opt::each_body(m, &mut |_, e| forwarded += forward::forward(e, core_fns));
+        measure::emit_rule("forward", forwarded, 0);
         stats.forward += forwarded;
     }
     if laws.option_or {
-        stats.merge(option::option_or(m, core_fns).stats);
+        let done = option::option_or(m, core_fns);
+        measure::emit_rule("option_or", done.applied, done.stats.deopt);
+        stats.merge(done.stats);
         super::check(m);
     }
     if laws.array_get_match {
-        stats.merge(option::array_get_match(m, core_fns).stats);
+        let done = option::array_get_match(m, core_fns);
+        measure::emit_rule("array_get_match", done.applied, done.stats.deopt);
+        stats.merge(done.stats);
         super::check(m);
     }
     if laws.bytes_option_or {
-        stats.merge(option::bytes_option_or(m, core_fns).stats);
+        let done = option::bytes_option_or(m, core_fns);
+        measure::emit_rule("bytes_option_or", done.applied, done.stats.deopt);
+        stats.merge(done.stats);
         super::check(m);
     }
     if laws.bytes_get_match {
-        stats.merge(option::bytes_get_match(m, core_fns).stats);
+        let done = option::bytes_get_match(m, core_fns);
+        measure::emit_rule("bytes_get_match", done.applied, done.stats.deopt);
+        stats.merge(done.stats);
         super::check(m);
     }
     if laws.array_map {
-        stats.merge(array::map(m, core_fns).stats);
+        let done = array::map(m, core_fns);
+        measure::emit_rule("array_map", done.applied, done.stats.deopt);
+        stats.merge(done.stats);
         super::check(m);
     }
     stats
@@ -320,6 +331,7 @@ pub fn run_with_budget(
     if budget > 0 {
         let mut forwarded = 0;
         crate::opt::each_body(m, &mut |_, e| forwarded += forward::forward(e, core_fns));
+        measure::emit_rule("forward", forwarded, 0);
         applied += forwarded;
         stats.forward += forwarded;
     }
@@ -333,9 +345,11 @@ pub fn run_with_budget(
         }
         if applied >= budget {
             stats.deopt += 1;
+            measure::emit_rule(law.rule_id(), 0, 1);
             continue;
         }
         let done = body(m, core_fns);
+        measure::emit_rule(law.rule_id(), done.applied, done.stats.deopt);
         applied += done.applied;
         stats.merge(done.stats);
         super::check(m);
