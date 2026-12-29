@@ -1,0 +1,37 @@
+//! Fact-preserving SSA IR foundation.
+//!
+//! This crate is the foundation of the intermediate representation described in
+//! `docs/ir-fact-preserving-design.md`. It defines the fact vocabulary, a small explicit
+//! control-flow SSA function, the keep / kill / derive rewrite contract, and a verifier that
+//! reports every violation instead of stopping at the first one.
+//!
+//! The representation is deliberately a fragment: total scalar instructions, explicit guards
+//! and defects, observation events with order tokens, explicit representation conversions,
+//! and facts attached to SSA values. It is not connected to the existing Core or LIR pipelines
+//! yet and changes no observable behaviour.
+//!
+//! # Reading the crate
+//!
+//! - [`facts`]: the ten kinds of fact, their domains, and rewrite contracts.
+//! - [`contracts`]: the data-driven primitive contract registry.
+//! - [`ir`]: functions, blocks, instructions, terminators, events and regions.
+//! - [`verify`]: well-formedness, fact integrity, guard proof, contract, ownership-use
+//!   and rewrite-contract checks.
+//! - [`rewrite`]: value replacement with an explicit fact transition record.
+//! - [`eval`]: the deterministic reference evaluator and operation counts for hot-loop models.
+
+pub mod contracts;
+pub mod eval;
+pub mod facts;
+pub mod ir;
+pub mod rewrite;
+pub mod verify;
+
+pub use contracts::{
+    CONTRACTS, ContractId, ContractSpec, GuardKind, OwnershipContract, contract, contract_for_op,
+};
+pub use eval::{EvalResult, EvalValue, OpCounts, Outcome, eval, eval_with_limit};
+pub use facts::*;
+pub use ir::*;
+pub use rewrite::replace_value;
+pub use verify::{ErrorKind, VerifyError, verify, verify_function};

@@ -507,6 +507,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "emela-ir"
+version = "0.29.3"
+dependencies = [
+ "emela-core",
+ "la-arena",
+ "rustc-hash 2.1.3",
+ "smol_str",
+]
+
+[[package]]
 name = "emela-lir"
 version = "0.29.3"
 dependencies = [

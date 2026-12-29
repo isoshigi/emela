@@ -512,6 +512,7 @@ changing behaviour is not.
 | [`crates/emela-lir/src/analysis/owned_append.rs`](../crates/emela-lir/src/analysis/owned_append.rs) | The shared analysis of `String.append(a, b)` immediately followed by `Drop(a)`, consumed by the C backend to emit `em_string_append_owned`. |
 | [`crates/emela-lir/src/array.rs`](../crates/emela-lir/src/array.rs) | Shared array element representation (`ArrayElementForm`, `ArrayElementLayout`): word vs inline all-scalar layout, consumed by the C and WASM emitters. |
 | [`crates/emela-lir/src/symbols.rs`](../crates/emela-lir/src/symbols.rs) | The shared profiling `Symbol` / `Symbols` naming and roles. |
+| [`crates/emela-ir/`](../crates/emela-ir/) | Foundation of the fact-preserving SSA IR (facts, explicit guards/defects/events/conversions, keep/kill/derive rewrite contracts and verifier); design and limits in [`ir-fact-preserving-design.md`](ir-fact-preserving-design.md). |
 | [`crates/emela-codegen-c/`](../crates/emela-codegen-c/) | The C backend: representation and layout; a canonical switch is one C `switch` with a label per key. |
 | [`crates/emela-codegen-wasm/`](../crates/emela-codegen-wasm/) | The WASM backend: representation (records and tuples by value by default, array elements inline with `aggregate_arrays` when it is set, off by default, using the shared `ArrayElementForm`), dead code elimination, and the switch encoding (`br_table` or the chain of `if`s, chosen from the canonical keys). `WasmOptions::boxed()` restores the pre-E1-step-6 representation. |
 
