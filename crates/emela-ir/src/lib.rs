@@ -18,20 +18,29 @@
 //! - [`verify`]: well-formedness, fact integrity, guard proof, contract, ownership-use
 //!   and rewrite-contract checks.
 //! - [`rewrite`]: value replacement with an explicit fact transition record.
-//! - [`eval`]: the deterministic reference evaluator and operation counts for hot-loop models.
+//! - [`eval`]: the deterministic reference evaluator, traced evaluation and operation counts
+//!   for hot-loop models.
+//! - [`plan`]: the Plan IR and memory-strategy planner foundation: combined ownership, region,
+//!   representation, calling-convention and release decisions, keep/kill/derive transitions,
+//!   guards/fallbacks, a plan verifier and an explicit reference translation layer. It is not
+//!   connected to the compiler pipeline yet.
 
 pub mod contracts;
 pub mod eval;
 pub mod facts;
 pub mod from_core;
 pub mod ir;
+pub mod plan;
 pub mod rewrite;
 pub mod verify;
 
 pub use contracts::{
     CONTRACTS, ContractId, ContractSpec, GuardKind, OwnershipContract, contract, contract_for_op,
 };
-pub use eval::{EvalResult, EvalValue, OpCounts, Outcome, eval, eval_with_limit};
+pub use eval::{
+    EvalResult, EvalValue, OpCounts, Outcome, TraceEvent, TracedEvalResult, eval, eval_traced,
+    eval_traced_with_limit, eval_with_limit,
+};
 pub use facts::*;
 pub use from_core::{LowerError, LowerErrorKind, lower_function, lower_monomorphic};
 pub use ir::*;

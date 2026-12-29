@@ -36,6 +36,17 @@ impl Type {
     pub fn is_integer(&self) -> bool {
         matches!(self, Type::Int)
     }
+
+    /// Whether a value of this type can carry a nested heap or reference value (array, string,
+    /// sum payload or a record containing one). Scalar and pure inline records are values and
+    /// do not refer to separate storage.
+    pub fn holds_heap_reference(&self) -> bool {
+        match self {
+            Type::String | Type::Array(_) | Type::Sum(_) | Type::Error => true,
+            Type::Record(fields) => fields.iter().any(Type::holds_heap_reference),
+            Type::Int | Type::Bool | Type::Float => false,
+        }
+    }
 }
 
 impl fmt::Display for Type {

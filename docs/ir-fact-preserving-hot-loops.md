@@ -4,8 +4,10 @@ Status: implemented in `crates/emela-ir` and covered by `crates/emela-ir/tests/h
 This document records the hot-loop extension inside the IR crate. A separate monomorphic Core
 lowering slice using this vocabulary for the real benchmark hot functions is implemented in
 `crates/emela-ir/src/from_core.rs` and recorded in
-[`ir-fact-preserving-core-lowering.md`](ir-fact-preserving-core-lowering.md); it is not wired
-into the compiler pipeline yet.
+[`ir-fact-preserving-core-lowering.md`](ir-fact-preserving-core-lowering.md). A Plan IR and
+memory-strategy planner foundation on top of these facts and hot-loop models is recorded in
+[`ir-fact-preserving-plan.md`](ir-fact-preserving-plan.md); it does not replace the reference
+models or wire into the compiler pipeline yet.
 
 ## 1. Scope
 
@@ -361,3 +363,8 @@ they do not execute the Emela compiler or replace the existing LIR pipeline.
   output/host operations, finalizers, `with` release order, suspend/fail landings,
   strings/show), or document where a lower layer handles them, before wiring the new lowering
   into the compiler pipeline.
+- The Plan IR foundation (`crates/emela-ir/src/plan/`) currently plans these shapes with
+  explicit element layouts, borrow/unique/region/RC strategies, release points and direct-call
+  conventions and verifies the decisions, but its operations are not yet materialised into the
+  fragment or used by the existing LIR passes; see
+  [`ir-fact-preserving-plan.md`](ir-fact-preserving-plan.md) for the exact boundary.

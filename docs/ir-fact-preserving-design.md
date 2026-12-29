@@ -5,8 +5,10 @@ Status: design record and implemented foundation. The crate is `crates/emela-ir`
 Emela observable behaviour, and does not add or change anything in `spec/`. A separate
 monomorphic Core lowering slice for the fannkuch/n-body hot functions now lives in
 `crates/emela-ir/src/from_core.rs` and is documented in
-[`ir-fact-preserving-core-lowering.md`](ir-fact-preserving-core-lowering.md); the rest of the
-Core / Shape / Plan layers and pipeline integration are not implemented there.
+[`ir-fact-preserving-core-lowering.md`](ir-fact-preserving-core-lowering.md). A Plan IR and
+memory-strategy planner foundation lives in `crates/emela-ir/src/plan/` and is documented in
+[`ir-fact-preserving-plan.md`](ir-fact-preserving-plan.md); the rest of the Core / Shape
+layers and pipeline integration are not implemented there.
 
 This record states the concrete vocabulary and rules of the foundation. The existing
 optimisation architecture is in [`optimization.md`](optimization.md).
@@ -315,7 +317,12 @@ At every boundary the mapping states, for each fact present on the upper value, 
 value keeps it, kills it with a reason, or derives a lower fact from it. A lower layer may omit a
 fact only when its typed value representation has no slot for it (a typed kill); it may not leave
 the fact unmentioned. The crate is the Low SSA contract plus the shared vocabulary that the
-boundary mappings will use; it does not implement Core/Shape/Plan conversion.
+boundary mappings will use; it does not implement Core/Shape conversion. The Plan IR foundation
+in `crates/emela-ir/src/plan/` sits above this vocabulary and records ownership, region,
+representation, calling-convention and memory-strategy decisions with a keep/kill/derive decision
+log, guards/fallbacks and release points; it is not yet applied to the source function or wired
+into Core/LIR/codegen. Its vocabulary, cost model, proofs and remaining integration work are in
+[`ir-fact-preserving-plan.md`](ir-fact-preserving-plan.md).
 
 ## 6. Verifier checks, tests, and deliberate limits
 
@@ -371,6 +378,10 @@ external `sqrt` validation, and structured recursion/unsupported-feature errors,
 `crates/emela-driver/tests/ir_fact_core_lowering.rs` performs the real benchmark differential
 checks; both are described in
 [`ir-fact-preserving-core-lowering.md`](ir-fact-preserving-core-lowering.md).
+`crates/emela-ir/tests/plan.rs` unit-tests the Plan IR planner, verifier, reference translation
+and deterministic reports, and `crates/emela-driver/tests/ir_fact_plan.rs` plans the real lowered
+benchmark functions and compares planned-translation evaluation with the reference evaluator;
+both are described in [`ir-fact-preserving-plan.md`](ir-fact-preserving-plan.md).
 
 The integration tests in `crates/emela-ir/tests/foundation.rs` cover an accepted program with
 explicit guard/defect, observation events, conversions, regions, ownership, ranges and size
@@ -438,8 +449,12 @@ Deliberately not in this change:
   separate lowering module and test API.
 - No hot-loop optimization (bounds/COW check removal, unique arrays, aggregate arrays, fusion,
   specialization).
-- No full Core / Shape / Plan IR implementation or automatic boundary mapping.
-- No interprocedural facts, call contracts, ownership/region balance checking, finalizers,
-  effects/handler state machines, or backend lowering.
+- No full Core / Shape IR implementation or automatic boundary mapping. Plan IR is implemented
+  as a separate foundation layer with a verifier and reference translation, not yet applied to
+  the pipeline or target lowering.
+- No interprocedural Low SSA call vocabulary, finalizer/`with` execution semantics, ownership
+  or region balance proof beyond the structural Plan verifier, effects/handler state machines,
+  or backend lowering. Plan IR represents direct monomorphic call conventions, release-point
+  obligations and explicit guards/fallbacks as planning decisions only.
 - No replacement of existing analyses (`Values`, `ArrayElementForm`, `sizes`, `ranges`,
   ownership, effects) yet; their facts are the source vocabulary this design consolidates.

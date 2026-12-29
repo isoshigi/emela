@@ -28,6 +28,7 @@
 use std::fmt;
 
 use rustc_hash::{FxHashMap, FxHashSet};
+use smol_str::SmolStr;
 
 use crate::facts::{DefectKind, Ownership};
 use crate::ir::*;
@@ -152,6 +153,37 @@ pub struct EvalResult {
     pub steps: u64,
 }
 
+/// An ordered observable event recorded by the traced reference evaluator.
+///
+/// The trace records observation events (including `with` releases), explicit `Drop` releases,
+/// and defect/failure terminators in execution order. It is used to compare release and
+/// observation ordering without changing the default evaluator's result type.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TraceEvent {
+    Observation {
+        kind: EventKind,
+        order: OrderToken,
+        detail: Option<SmolStr>,
+    },
+    Drop {
+        value: ValueId,
+    },
+    Defect {
+        kind: DefectKind,
+        order: OrderToken,
+    },
+    Fail {
+        order: OrderToken,
+    },
+}
+
+/// The result of [`eval_traced`]: the ordinary evaluation result and the ordered trace.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TracedEvalResult {
+    pub result: EvalResult,
+    pub trace: Vec<TraceEvent>,
+}
+
 /// Evaluates `f` with `args` using the default step limit.
 pub fn eval(f: &Function, args: &[EvalValue]) -> EvalResult {
     eval_with_limit(f, args, 10_000_000)
@@ -159,8 +191,26 @@ pub fn eval(f: &Function, args: &[EvalValue]) -> EvalResult {
 
 /// Evaluates `f` with `args`, stopping with [`Outcome::StepLimit`] after `max_steps`.
 pub fn eval_with_limit(f: &Function, args: &[EvalValue], max_steps: u64) -> EvalResult {
-    let mut evaluator = Evaluator::new(f, args, max_steps);
+    let mut evaluator = Evaluator::new(f, args, max_steps, false);
     evaluator.run()
+}
+
+/// Evaluates `f` with `args` using the default step limit and records an ordered trace of
+/// observations, drops, defects and failures.
+pub fn eval_traced(f: &Function, args: &[EvalValue]) -> TracedEvalResult {
+    eval_traced_with_limit(f, args, 10_000_000)
+}
+
+/// Traced evaluation with an explicit step limit.
+pub fn eval_traced_with_limit(
+    f: &Function,
+    args: &[EvalValue],
+    max_steps: u64,
+) -> TracedEvalResult {
+    let mut evaluator = Evaluator::new(f, args, max_steps, true);
+    let result = evaluator.run();
+    let trace = evaluator.trace;
+    TracedEvalResult { result, trace }
 }
 
 #[derive(Debug, Clone)]
@@ -198,10 +248,12 @@ struct Evaluator<'a> {
     max_steps: u64,
     arg_count: usize,
     guard_roles: FxHashMap<BlockId, GuardRole>,
+    trace_enabled: bool,
+    trace: Vec<TraceEvent>,
 }
 
 impl<'a> Evaluator<'a> {
-    fn new(f: &'a Function, args: &[EvalValue], max_steps: u64) -> Self {
+    fn new(f: &'a Function, args: &[EvalValue], max_steps: u64, trace_enabled: bool) -> Self {
         let guard_roles = compute_guard_roles(f);
         let mut evaluator = Evaluator {
             f,
@@ -212,6 +264,8 @@ impl<'a> Evaluator<'a> {
             max_steps,
             arg_count: args.len(),
             guard_roles,
+            trace_enabled,
+            trace: Vec::new(),
         };
         for (&param, arg) in f.params.iter().zip(args) {
             let facts = &f.values[param].facts;
@@ -705,6 +759,9 @@ impl<'a> Evaluator<'a> {
             }
             InstOp::Drop { value } => {
                 self.counts.drops += 1;
+                if self.trace_enabled {
+                    self.trace.push(TraceEvent::Drop { value: *value });
+                }
                 match self.value(*value)? {
                     RVal::Array(id) => {
                         let (freed, owners) = {
@@ -731,7 +788,13 @@ impl<'a> Evaluator<'a> {
             }
             InstOp::Observe(event) => {
                 self.counts.observations += 1;
-                let _ = event;
+                if self.trace_enabled {
+                    self.trace.push(TraceEvent::Observation {
+                        kind: event.kind,
+                        order: event.order,
+                        detail: event.detail.clone(),
+                    });
+                }
                 None
             }
         };
@@ -793,6 +856,12 @@ impl<'a> Evaluator<'a> {
             Defect(defect) => {
                 let message = self.defect_message(&defect.message)?;
                 self.counts.defects_raised += 1;
+                if self.trace_enabled {
+                    self.trace.push(TraceEvent::Defect {
+                        kind: defect.kind,
+                        order: defect.order,
+                    });
+                }
                 Err(Outcome::Defect {
                     kind: defect.kind,
                     order: Some(defect.order),
@@ -801,6 +870,9 @@ impl<'a> Evaluator<'a> {
             }
             Fail { error, order } => {
                 let value = self.export(&self.value(*error)?);
+                if self.trace_enabled {
+                    self.trace.push(TraceEvent::Fail { order: *order });
+                }
                 Err(Outcome::Failed {
                     error: value,
                     order: *order,
