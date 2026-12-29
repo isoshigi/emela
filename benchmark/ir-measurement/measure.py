@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
-"""Phase 0 measurement. Builds benchmarks + corpus, records sizes,
+"""IR optimisation measurement. Builds benchmarks + corpus, records sizes,
 build times, and interleaved runtime medians at max size. Deterministic outputs are JSON."""
 import json, os, random, statistics, subprocess, sys, tempfile, time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-WT = Path(os.environ.get("PHASE0_WT", "."))  # repository root
-OUT = Path(os.environ.get("PHASE0_OUT", "phase0-results")); OUT.mkdir(parents=True, exist_ok=True)
-EMELA = os.environ.get("PHASE0_EMELA", "target/debug/emela")
+WT = Path(os.environ.get("IR_MEASURE_WT", "."))  # repository root
+OUT = Path(os.environ.get("IR_MEASURE_OUT", "ir-measurement-results")); OUT.mkdir(parents=True, exist_ok=True)
+EMELA = os.environ.get("IR_MEASURE_EMELA", "target/debug/emela")
 CC = "cc"
 CPU = "-march=native"
 VARIANTS = {
@@ -148,7 +148,7 @@ def main():
                 print(f"corpus {label} {target}: {ok}/{len(res)} built", flush=True)
         data["corpus"] = corpus
 
-    outname = f"phase0-{mode}.json"
+    outname = f"ir-measurement-{mode}.json"
     (OUT/outname).write_text(json.dumps(data, indent=1)+"\n")
     print("wrote", OUT/outname)
 

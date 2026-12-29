@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
-"""Collect PHASE0_STATS / dump lines per program build.
-Usage: phase0_stats.py <label> <target> [workers]
+"""Collect IRMEASURE_STATS / dump lines per program build.
+Usage: collect_stats.py <label> <target> [workers]
 Programs: benchmark projects (3 + empty), codegen-c corpus (209), opt corpus (70), probes (4)."""
 import json, os, re, subprocess, sys
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-WT = Path(os.environ.get("PHASE0_WT", "."))  # repository root
-EMELA = os.environ.get("PHASE0_EMELA", "target/debug/emela")
-OUT = Path(os.environ.get("PHASE0_OUT", "phase0-results")); OUT.mkdir(parents=True, exist_ok=True)
+WT = Path(os.environ.get("IR_MEASURE_WT", "."))  # repository root
+EMELA = os.environ.get("IR_MEASURE_EMELA", "target/debug/emela")
+OUT = Path(os.environ.get("IR_MEASURE_OUT", "ir-measurement-results")); OUT.mkdir(parents=True, exist_ok=True)
 DUMPS = OUT / "dumps"; DUMPS.mkdir(exist_ok=True)
 
 def programs():
@@ -19,7 +19,7 @@ def programs():
         out.append((f"codegen-{f.stem}", f))
     for f in sorted((WT/"crates/emela-driver/tests/programs/opt").glob("*.emel")):
         out.append((f"opt-{f.stem}", f))
-    for f in sorted(Path(os.environ.get("PHASE0_PROBES", WT / "benchmark" / "phase0" / "probes")).glob("probe_*.emel")):
+    for f in sorted(Path(os.environ.get("IR_MEASURE_PROBES", WT / "benchmark" / "ir-measurement" / "probes")).glob("probe_*.emel")):
         out.append((f"probe-{f.stem}", f))
     return out
 
@@ -27,10 +27,10 @@ def build_one(job):
     name, path, target = job
     outdir = OUT/f"stats-{target}"/name; outdir.mkdir(parents=True, exist_ok=True)
     dump = DUMPS/f"{name}-{target}.core.txt"
-    env = dict(os.environ, PHASE0_STATS="1", PHASE0_DUMP_CORE=str(dump))
+    env = dict(os.environ, IRMEASURE_STATS="1", IRMEASURE_DUMP_CORE=str(dump))
     d = subprocess.run([EMELA, "build", "--target", target, "--out-dir", str(outdir), str(path)],
                        capture_output=True, text=True, env=env)
-    lines = [l for l in d.stderr.splitlines() if l.startswith("PHASE0")]
+    lines = [l for l in d.stderr.splitlines() if l.startswith("IRMEASURE")]
     art = outdir/("main.wasm" if target=="wasm" else "main.mjs")
     return name, {"rc": d.returncode, "bytes": art.stat().st_size if art.exists() else None,
                   "stats_lines": lines,

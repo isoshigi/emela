@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Aggregate PHASE0 stats lines from a stats-*.json (phase0_stats.py output)."""
+"""Aggregate IRMEASURE stats lines from a stats-*.json (collect_stats.py output)."""
 import json, re, sys
 from collections import Counter, defaultdict
 
@@ -16,21 +16,21 @@ def aggregate(path):
     for name, rec in d.items():
         pa, pd = Counter(), Counter()
         for line in rec.get("stats_lines", []):
-            m = re.match(r"PHASE0 core (\S+) applied=(\d+) deopt=(\d+)$", line)
+            m = re.match(r"IRMEASURE core (\S+) applied=(\d+) deopt=(\d+)$", line)
             if m:
                 rule, a, de = m.group(1), int(m.group(2)), int(m.group(3))
                 core_app[rule]+=a; core_deopt[rule]+=de; pa[rule]+=a; pd[rule]+=de; continue
-            m = re.match(r"PHASE0 core fusion-stats \[([0-9, ]+)\]$", line)
+            m = re.match(r"IRMEASURE core fusion-stats \[([0-9, ]+)\]$", line)
             if m:
                 # cumulative within sweep; use max per program later - approximate by taking last
                 vals=[int(x) for x in m.group(1).split(",")]
                 per_prog.setdefault(name,{})["fusion_last"]=vals; continue
-            m = re.match(r"PHASE0 core elementwise applied=(\d+) deopt=(\d+) flatten=(\d+) project=(\d+) copy=(\d+) dead=(\d+) in_range=(\d+) array_compose=(\d+)$", line)
+            m = re.match(r"IRMEASURE core elementwise applied=(\d+) deopt=(\d+) flatten=(\d+) project=(\d+) copy=(\d+) dead=(\d+) in_range=(\d+) array_compose=(\d+)$", line)
             if m:
                 for k,v in zip(["flatten","project","copy","dead","in_range","array_compose"], m.groups()[2:]):
                     mono[k]+=int(v)
                 mono["elementwise_deopt"]+=int(m.group(2)); continue
-            m = re.match(r"PHASE0 lir-(flow|mid|heap) Stats \{ (.+) \}$", line)
+            m = re.match(r"IRMEASURE lir-(flow|mid|heap) Stats \{ (.+) \}$", line)
             if m:
                 for fm in re.finditer(r"(\w+): (\d+)", m.group(2)):
                     f, v = fm.group(1), int(fm.group(2))
