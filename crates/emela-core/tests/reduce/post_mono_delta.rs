@@ -652,7 +652,8 @@ fn main() {
 
 /// A lambda used twice is not expanded: β's precondition of exactly one use holds after
 /// monomorphisation too, even though the post-δ β pass runs in the same module (it expands the
-/// `apply` call in `main`).
+/// `apply` call in `main`). δ expands `twice` into `main` before monomorphisation, so the
+/// twice-used lambda is the one `main` holds.
 #[test]
 fn a_lambda_used_twice_is_not_expanded_after_monomorphisation() {
     let files = [(
@@ -682,8 +683,8 @@ fn main() {
         before_stats.beta,
         dump(&m)
     );
-    assert_eq!(lambdas_in_family(&m, "twice"), 1, "{}", dump(&m));
-    assert_eq!(indirect_in_family(&m, "twice"), 2, "{}", dump(&m));
+    assert_eq!(lambdas_in_family(&m, "main"), 1, "{}", dump(&m));
+    assert_eq!(indirect_in_family(&m, "main"), 2, "{}", dump(&m));
 }
 
 /// A recursive generic function is left recursive by δ (it is on a call cycle and its tail call
