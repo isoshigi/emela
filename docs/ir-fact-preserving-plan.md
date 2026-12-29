@@ -3,10 +3,13 @@
 Status: implemented as an explicit layer in `crates/emela-ir/src/plan/` and covered by
 `crates/emela-ir/tests/plan.rs` (44 tests), `crates/emela-ir/tests/analysis_materialize.rs`
 (60 proof-analysis and materialisation tests), and the real-benchmark integration test
-`crates/emela-driver/tests/ir_fact_plan.rs`. It is not connected to the existing
-Core/LIR/codegen pipeline, changes no compiler or runtime behaviour, and adds nothing to
-`spec/`. The fact vocabulary and SSA fragment it builds on are recorded in
-[`ir-fact-preserving-design.md`](ir-fact-preserving-design.md),
+`crates/emela-driver/tests/ir_fact_plan.rs`. An explicit non-default C emission path for the
+materialised Low SSA is implemented in `emela-codegen-c::low`, recorded in
+[`ir-fact-preserving-low-ssa-c.md`](ir-fact-preserving-low-ssa-c.md) and covered by
+`crates/emela-codegen-c/tests/low.rs` and `crates/emela-driver/tests/ir_fact_low_c.rs`. The
+Plan IR and its C path are not connected to the existing Core/LIR/codegen pipeline, change no
+compiler or runtime behaviour, and add nothing to `spec/`. The fact vocabulary and SSA fragment
+they build on are recorded in [`ir-fact-preserving-design.md`](ir-fact-preserving-design.md),
 [`ir-fact-preserving-hot-loops.md`](ir-fact-preserving-hot-loops.md) and
 [`ir-fact-preserving-core-lowering.md`](ir-fact-preserving-core-lowering.md).
 
@@ -441,8 +444,11 @@ and its own fallback/guard/release-emission checks, then builds Low SSA and veri
   `Unique`, `Region`) only when fail/suspend are `Known(false)` and host interaction is false
   (`Unknown` is not safe). `Value` scalar/inline pass-by-value is not an ownership-cleanup fast
   convention, matching the planner and plan verifier, so it stays valid on failing, suspending or
-  host calls. Target call ABI and backend code generation remain future work; the reference
-  module evaluator (`eval_module`, `eval_module_traced_with_limit`) gives by-value call
+  host calls. The explicit non-default C path in `emela-codegen-c::low` emits `DirectCall` with
+  the materialised call records and a shared-heap pointer ABI (see
+  [`ir-fact-preserving-low-ssa-c.md`](ir-fact-preserving-low-ssa-c.md)); target call ABIs for
+  the default backends and the final unique/region transfer contract remain future work. The
+  reference module evaluator (`eval_module`, `eval_module_traced_with_limit`) gives by-value call
   semantics: arguments are exported into a fresh callee evaluation and the returned value is
   imported into the caller.
 
@@ -746,7 +752,11 @@ the existing reference evaluator:
   traces for finalizer/`with` fallback ordering.
 - The evaluator does not run real finalizer callbacks, suspend or execute host calls; finalizer
   and `with` release semantics in this foundation are represented by preserved release points,
-  obligations and ordered observation/drop events. No target code is generated from a plan.
+  obligations and ordered observation/drop events. No target code is generated from a plan by
+  this evaluator or by the default compiler pipeline; the separate explicit C emission path in
+  `emela-codegen-c::low` generates C for verified materialised Low SSA functions (see
+  [`ir-fact-preserving-low-ssa-c.md`](ir-fact-preserving-low-ssa-c.md)) and likewise records
+  ordered events rather than invoking callbacks.
 
 ## 7. Tests and evidence
 
@@ -951,13 +961,26 @@ conservative fallback.
 ## 8. Remaining integration work
 
 The foundation deliberately does not change the default pipeline. The real analyses and the
-verified Low SSA materialisation are implemented above; remaining work for the next integration
-task:
+verified Low SSA materialisation are implemented above, and an explicit native C emission path
+for the materialised Low SSA is implemented in `emela-codegen-c::low` and recorded in
+[`ir-fact-preserving-low-ssa-c.md`](ir-fact-preserving-low-ssa-c.md). That path emits
+deterministic C for the supported fragment, has its own minimal runtime shim, and is validated
+against the evaluator and existing native path for the benchmark hot functions and synthetic
+fixtures; it is not wired into the default compiler. Remaining work:
 
-- Connect the materialised Low SSA functions and explicit `DirectCall` operations to target
-  measurement and code generation: define the call ABI/shared-heap contract for each backend,
-  lower `Alias`, `RegionReset` and `DirectCall`, and validate the materialised benchmark hot
-  functions against the existing Core/LIR/codegen path before replacing passes.
+- Replace the default pipeline in a controlled integration: connect the materialised Low SSA
+  functions and explicit `DirectCall` operations to the existing Core/LIR/codegen path, keep
+  the fallback until whole-program differential checks pass, and only then remove old passes.
+  WASM/JS lowering and the remaining language features (effects, handlers, closures, host
+  boundaries, error construction) are still outside both the evaluator slice and the C path.
+- Finalize the shared-heap call ABI/ownership contract for each backend: the C path passes
+  array references through its shared context without implicit retain/release at call
+  boundaries, while the reference evaluator deep-copies arguments and returns; array results,
+  unique/region transfers and owner-count observations across calls need an agreed target
+  contract and more differential tests.
+- Model real finalizer/`with` release callbacks and host call boundaries; the C path preserves
+  and tests ordered `Observe(WithRelease)`/`Drop` trace events but does not execute callbacks,
+  and the reference evaluator likewise only records order.
 - Replace `Share` aliases/RC fallback only when a stronger proof establishes shared-free
   semantics; keep explicit COW/guard fallbacks for unproven shared arrays such as the real
   fannkuch arrays. The current Low SSA region verifier is a structural CFG/fact check (not a
@@ -967,8 +990,7 @@ task:
 - Add proof-producing guard elimination (`ArrayGetProven` conversion) and translation validation
   for each materialised transformation; the current range/size analysis is sound but
   deliberately conservative for unbounded loops and unknown values.
-- Model real finalizer/`with` release callbacks and host boundaries in execution tests; the
-  current traced evaluator records preserved release/observation order but does not invoke host
-  callbacks.
-- Add per-shape cost measurements so the planning cost model can be calibrated; the current
-  costs are deterministic policy units, not measured native costs.
+- Extend the C path's canonical value layout if target work needs real boxed/ref/region storage
+  for non-array values (currently `ReprConvert` is an explicit value-preserving conversion and
+  region tag boundary), and add per-shape cost measurements so the planning cost model can be
+  calibrated; the current costs are deterministic policy units, not measured native costs.

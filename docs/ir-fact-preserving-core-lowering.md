@@ -297,10 +297,12 @@ Core/LIR/codegen path and its observable output are unchanged. The reasons are c
 - The fragment has no output/host-call, failure/`escape`, `with`/release, handler, fiber, lambda,
   or general string/show operation vocabulary, so it cannot yet replace the whole-program
   benchmark entry points; the tests lower the hot functions and compare them with the old path.
-- The new lowering is a reference evaluator and verifier slice, not a C/WASM/JS backend. Wiring
-  it into `emela-core`/`emela-lir`/codegen before backend contract implementation and reachable
-  whole-program coverage would create a second unvalidated code path; an env-gated pipeline hook
-  was therefore not added.
+- The new lowering is a reference evaluator and verifier slice, not a C/WASM/JS backend. A
+  separate explicit C emission path for the tested Low SSA materialisation exists in
+  `emela-codegen-c::low` (see [`ir-fact-preserving-low-ssa-c.md`](ir-fact-preserving-low-ssa-c.md)),
+  but it is not wired into `emela-core`/`emela-lir`/codegen: doing that before backend contract
+  implementation and reachable whole-program coverage would create a second unvalidated code
+  path; an env-gated pipeline hook was therefore not added.
 - This slice deliberately does not perform fact-producing analyses or guard removal. The next
   steps are range/size/loop-invariant proof production, `ArrayGetProven` conversion with
   translation validation, ownership/`Drop` balancing (including aggregate destruction that

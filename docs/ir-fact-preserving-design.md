@@ -7,8 +7,10 @@ monomorphic Core lowering slice for the fannkuch/n-body hot functions now lives 
 `crates/emela-ir/src/from_core.rs` and is documented in
 [`ir-fact-preserving-core-lowering.md`](ir-fact-preserving-core-lowering.md). A Plan IR and
 memory-strategy planner foundation lives in `crates/emela-ir/src/plan/` and is documented in
-[`ir-fact-preserving-plan.md`](ir-fact-preserving-plan.md); the rest of the Core / Shape
-layers and pipeline integration are not implemented there.
+[`ir-fact-preserving-plan.md`](ir-fact-preserving-plan.md); an explicit non-default C emission
+path for its verified Low SSA is in `emela-codegen-c::low` and documented in
+[`ir-fact-preserving-low-ssa-c.md`](ir-fact-preserving-low-ssa-c.md). The rest of the Core /
+Shape layers and pipeline integration are not implemented there.
 
 This record states the concrete vocabulary and rules of the foundation. The existing
 optimisation architecture is in [`optimization.md`](optimization.md).
@@ -478,7 +480,9 @@ Deliberately not in this change:
   execution semantics, ownership or region balance proof beyond the structural verifiers and
   reference evaluator, or effects/handler state machines. The Low SSA fragment now has explicit
   `Alias`, `RegionReset` and `DirectCall` operations with verifier and reference-evaluator
-  semantics; `DirectCall` uses by-value reference semantics and target codegen remains future
-  work.
+  semantics; `DirectCall` uses by-value reference semantics in the evaluator. A separate
+  non-default C emission path for verified materialised Low SSA exists in `emela-codegen-c::low`
+  ([`ir-fact-preserving-low-ssa-c.md`](ir-fact-preserving-low-ssa-c.md)); default target codegen
+  and the final shared-heap call contract remain future work.
 - No replacement of existing analyses (`Values`, `ArrayElementForm`, `sizes`, `ranges`,
   ownership, effects) yet; their facts are the source vocabulary this design consolidates.

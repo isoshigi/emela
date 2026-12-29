@@ -415,6 +415,7 @@ name = "emela-codegen-c"
 version = "0.29.3"
 dependencies = [
  "emela-core",
+ "emela-ir",
  "emela-lir",
  "emela-resolve",
  "emela-syntax",
@@ -423,6 +424,7 @@ dependencies = [
  "la-arena",
  "libtest-mimic",
  "rustc-hash 2.1.3",
+ "smol_str",
 ]
 
 [[package]]

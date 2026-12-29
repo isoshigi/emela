@@ -88,9 +88,14 @@ representation/shape layout, calling convention and memory strategy together und
 cost model, with guards, explicit per-decision fallbacks, a keep/kill/derive decision log and a
 verifier. It derives proof facts from lowered functions and Core shapes (`analysis.rs`,
 `proofs.rs`) and materialises verified plans into verified Low SSA with explicit conversions,
-aliases, releases, region resets and direct calls (`materialize.rs`). It is not connected to the
-Core/LIR/codegen pipeline below and changes no default behaviour; the existing Heap/LIR passes
-remain in charge until a later integration replaces them.
+aliases, releases, region resets and direct calls (`materialize.rs`). A separate explicit C
+emission path for the materialised Low SSA exists in `emela-codegen-c::low`
+(`crates/emela-codegen-c/src/low.rs`) with its own minimal runtime shim; it is recorded in
+[`ir-fact-preserving-low-ssa-c.md`](ir-fact-preserving-low-ssa-c.md) and validated against the
+evaluator and existing native path for the benchmark hot functions and synthetic fixtures. It
+is not connected to the Core/LIR/codegen pipeline below and changes no default behaviour; the
+existing Heap/LIR passes and `emela_runtime.c` remain in charge until a later integration
+replaces them.
 
 The WASM backend holds a record or tuple whose leaves are all scalars by value by default: a span
 of locals or parameters, one per leaf, and a flattened call signature (E1 step 6). The measurement
@@ -525,7 +530,7 @@ changing behaviour is not.
 | [`crates/emela-lir/src/array.rs`](../crates/emela-lir/src/array.rs) | Shared array element representation (`ArrayElementForm`, `ArrayElementLayout`): word vs inline all-scalar layout, consumed by the C and WASM emitters. |
 | [`crates/emela-lir/src/symbols.rs`](../crates/emela-lir/src/symbols.rs) | The shared profiling `Symbol` / `Symbols` naming and roles. |
 | [`crates/emela-ir/`](../crates/emela-ir/) | Foundation of the fact-preserving SSA IR (facts, explicit guards/defects/events/conversions, keep/kill/derive rewrite contracts and verifier); design and limits in [`ir-fact-preserving-design.md`](ir-fact-preserving-design.md). |
-| [`crates/emela-codegen-c/`](../crates/emela-codegen-c/) | The C backend: representation and layout; a canonical switch is one C `switch` with a label per key. |
+| [`crates/emela-codegen-c/`](../crates/emela-codegen-c/) | The C backend: representation and layout; a canonical switch is one C `switch` with a label per key. Its `low` module is the explicit non-default fact-preserving Low SSA C emission path with a dedicated runtime shim (`emela_low_runtime.{h,c}`); design record in [`ir-fact-preserving-low-ssa-c.md`](ir-fact-preserving-low-ssa-c.md). |
 | [`crates/emela-codegen-wasm/`](../crates/emela-codegen-wasm/) | The WASM backend: representation (records and tuples by value by default, array elements inline with `aggregate_arrays` when it is set, off by default, using the shared `ArrayElementForm`), dead code elimination, and the switch encoding (`br_table` or the chain of `if`s, chosen from the canonical keys). `WasmOptions::boxed()` restores the pre-E1-step-6 representation. |
 
 A pass's rustdoc states the contract; the module rustdoc states the pipeline and the fixed

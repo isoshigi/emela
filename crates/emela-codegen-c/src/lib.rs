@@ -17,11 +17,17 @@
 mod check;
 mod emit;
 mod layout;
+pub mod low;
 mod names;
 mod symbols;
 mod writer;
 
 pub use emela_lir::prepare::{Entry, TestEntry};
+pub use low::{
+    LOW_RUNTIME_C_FILE, LOW_RUNTIME_FILES, LOW_RUNTIME_H_FILE, LowCError, LowCErrorKind,
+    LowCFunctionStats, LowCModule, LowCProgram, LowCStats, emit_low_function,
+    emit_low_function_program, emit_low_harness, emit_low_module, emit_low_program,
+};
 pub use symbols::Symbol;
 
 /// The public header for host C files (spec 12.6: tasks, completions, the event loop). The

@@ -385,8 +385,12 @@ they do not execute the Emela compiler or replace the existing LIR pipeline.
   output/host operations, finalizers, `with` release order, suspend/fail landings,
   strings/show), or document where a lower layer handles them, before wiring the new lowering
   into the compiler pipeline.
-- The Plan IR foundation (`crates/emela-ir/src/plan/`) currently plans these shapes with
-  explicit element layouts, borrow/unique/region/RC strategies, release points and direct-call
-  conventions and verifies the decisions, but its operations are not yet materialised into the
-  fragment or used by the existing LIR passes; see
-  [`ir-fact-preserving-plan.md`](ir-fact-preserving-plan.md) for the exact boundary.
+- The Plan IR foundation (`crates/emela-ir/src/plan/`) plans these shapes with explicit element
+  layouts, borrow/unique/region/RC strategies, release points and direct-call conventions,
+  verifies the decisions and materialises them into verified Low SSA. An explicit non-default
+  native C path for those materialised functions exists in `emela-codegen-c::low` and is
+  recorded in [`ir-fact-preserving-low-ssa-c.md`](ir-fact-preserving-low-ssa-c.md); neither the
+  plan layer nor the C path is used by the existing LIR pipeline yet. See
+  [`ir-fact-preserving-plan.md`](ir-fact-preserving-plan.md) and
+  [`ir-fact-preserving-low-ssa-c.md`](ir-fact-preserving-low-ssa-c.md) for the exact
+  boundaries.
