@@ -116,6 +116,9 @@ visible effect (the `option_array` C source) is covered by the C run harness.
   C source shrinks by 0.259% on `option_array`. The 2% gate is satisfied with no growth at all,
   no correctness regression (see verification below), and the rule removes provably redundant
   tests at the Core IR level rather than relying on downstream passes to absorb them.
+  (In the extraction that carries this record, the flip itself was not taken up: 9
+  applications and −24 bytes corpus-wide is not an effect worth a default change, so
+  `bounds` stays off in `Rules::default` there. The measurement and verdict above stand.)
 - **`cse`: leave off.** It would pass the 2% size gate (0.000% on every binary and WASM module;
   +1.082% on the one JS artifact). But its only measurable size effect anywhere is that JS
   growth, its runtime effect is indistinguishable from zero on a contaminated machine, and its

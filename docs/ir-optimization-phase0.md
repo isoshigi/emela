@@ -459,7 +459,9 @@ integration. §5's recommendation (run β after mono-δ) is in
 applies the let-bound lambdas δ copied in, before the forwarding and
 fusion laws run again on what δ and β exposed. §7.1's defaults were
 settled by the measurement in `docs/ir-optimization-bounds-cse.md`:
-`bounds` was turned on in `Rules::default`, and `cse` was left off
+in the integration from which this record was extracted, neither
+default was changed — `bounds` measured 9 applications and −24 bytes
+corpus-wide, so flipping it was not taken up, and `cse` was left off
 (no demonstrated benefit; see the `cse` field in
 `crates/emela-core/src/opt/mod.rs`). This addendum does not change any
 conclusion above; §5's Go (small) and §7.1's evidence stand as
