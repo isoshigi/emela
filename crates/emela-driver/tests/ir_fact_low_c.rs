@@ -3,7 +3,8 @@
 //! Each test plans and materialises real or synthetic fact-preserving Low SSA functions, emits
 //! C through `emela_codegen_c::low`, compiles it with the repository's native compiler flags and
 //! runtime conventions, runs the executable, and compares the printed trace/outcome with the
-//! reference evaluator (`eval_traced_with_limit`/`eval_module_traced_with_limit`). Real
+//! reference evaluator (`eval_traced_with_limit` for standalone functions and
+//! `eval_materialized_module_traced_with_limit` for modules with call records). Real
 //! benchmark functions are also compared with the existing native compiler path and the
 //! published C baselines where the existing CLI exposes those outputs.
 
@@ -19,7 +20,7 @@ use emela_driver::{
     run_native,
 };
 use emela_ir::eval::{
-    EvalValue, Outcome, TraceEvent, TracedEvalResult, eval_module_traced_with_limit,
+    EvalValue, Outcome, TraceEvent, TracedEvalResult, eval_materialized_module_traced_with_limit,
 };
 use emela_ir::facts::{
     ArrayElementLayout, DefectKind, EffectAtom, Facts, IntRange, Ownership, Provenance, Repr, Row,
@@ -517,6 +518,28 @@ fn assert_low_matches_eval(
     output
 }
 
+fn assert_low_module_matches_eval(
+    module: &MaterializedModule,
+    entry: usize,
+    args: &[EvalValue],
+    limit: u64,
+    label: &str,
+) -> String {
+    let functions: Vec<Function> = module
+        .functions
+        .iter()
+        .map(|f| f.function.clone())
+        .collect();
+    let expected =
+        eval_materialized_module_traced_with_limit(&functions, &module.calls, entry, args, limit);
+    let output = run_low_module(module, entry, args, label);
+    assert_eq!(
+        output,
+        expected_output(&expected),
+        "{label}: emitted C output must equal the convention-aware reference evaluator"
+    );
+    output
+}
 fn returned_float_bits(output: &str, what: &str) -> u64 {
     match parse_returned_value(output) {
         EvalValue::Float(value) => value.to_bits(),
@@ -1038,9 +1061,46 @@ impl B {
         result
     }
 
+    fn guard_br(&mut self, block: BlockId, cond: ValueId, pass: Branch, fail: Branch) {
+        self.term(
+            block,
+            Terminator::Guard {
+                cond,
+                pass: Some(pass),
+                fail: Some(fail),
+            },
+        );
+    }
+
+    fn defect_block(&mut self, base: &str, kind: DefectKind) -> BlockId {
+        let block = self.block(base);
+        let order = self.token();
+        self.term(
+            block,
+            Terminator::Defect(Defect {
+                kind,
+                order,
+                message: DefectMessage::None,
+            }),
+        );
+        block
+    }
+
     fn ret(&mut self, block: BlockId, value: ValueId) {
         self.term(block, Terminator::Return { value });
     }
+}
+
+fn assert_module_rejected(module: &MaterializedModule, needles: &[&str]) {
+    let errors = verify_materialized_module(module).unwrap_err();
+    for needle in needles {
+        assert!(
+            errors.iter().any(|error| error.message.contains(needle)),
+            "expected {needle:?} in verification errors: {errors:?}"
+        );
+    }
+    let emit_err = emit_low_module(module).unwrap_err();
+    assert_eq!(emit_err.kind, emela_codegen_c::LowCErrorKind::InvalidModule);
 }
 
 fn plan_with_derived(function: &Function) -> emela_ir::plan::PlanFunction {
@@ -1086,6 +1146,100 @@ fn manual_materialized(function: Function) -> MaterializedFunction {
     };
     verify_materialized_function(&materialized).expect("manual materialised function verifies");
     materialized
+}
+
+#[allow(clippy::too_many_arguments)]
+fn manual_call_module(
+    callee: Function,
+    caller: Function,
+    block: BlockId,
+    instruction: usize,
+    args: Vec<ValueId>,
+    result: Option<ValueId>,
+    arg_conventions: Vec<Convention>,
+    result_convention: Convention,
+) -> MaterializedModule {
+    let callee_index = 1;
+    let unique_params: Vec<usize> = arg_conventions
+        .iter()
+        .enumerate()
+        .filter_map(|(index, convention)| (*convention == Convention::Unique).then_some(index))
+        .collect();
+    let borrowed_params: Vec<usize> = arg_conventions
+        .iter()
+        .enumerate()
+        .filter_map(|(index, convention)| (*convention == Convention::Borrowed).then_some(index))
+        .collect();
+    let region_params: Vec<usize> = arg_conventions
+        .iter()
+        .enumerate()
+        .filter_map(|(index, convention)| {
+            matches!(convention, Convention::Region(_)).then_some(index)
+        })
+        .collect();
+    let result_unique = result_convention == Convention::Unique;
+    let specialization = if !unique_params.is_empty() || result_unique {
+        CallSpecialization::Unique {
+            params: unique_params,
+            result_unique,
+            proof: SmolStr::from("manual unique call fixture"),
+        }
+    } else if !borrowed_params.is_empty() {
+        CallSpecialization::Borrowed {
+            params: borrowed_params,
+            proof: SmolStr::from("manual borrowed call fixture"),
+        }
+    } else if !region_params.is_empty() {
+        CallSpecialization::Region {
+            params: region_params,
+            proof: SmolStr::from("manual region call fixture"),
+        }
+    } else if result_convention == Convention::Deopt || arg_conventions.contains(&Convention::Deopt)
+    {
+        CallSpecialization::Deopt {
+            reason: FallbackReason::simple(FallbackCode::ProofUnavailable),
+        }
+    } else if result_convention == Convention::ReferenceCounted
+        || arg_conventions.contains(&Convention::ReferenceCounted)
+    {
+        CallSpecialization::RcFallback {
+            reason: FallbackReason::simple(FallbackCode::CallConvention),
+        }
+    } else {
+        CallSpecialization::None
+    };
+    let fallback = match &specialization {
+        CallSpecialization::Deopt { .. } => {
+            FallbackPlan::deopt(FallbackReason::simple(FallbackCode::CallConvention))
+        }
+        _ => FallbackPlan::rc(
+            FallbackReason::simple(FallbackCode::CallConvention),
+            Vec::new(),
+        ),
+    };
+    let callee_m = manual_materialized(callee);
+    let caller_m = manual_materialized(caller);
+    MaterializedModule {
+        functions: vec![caller_m, callee_m],
+        calls: vec![MaterializedCall {
+            site: 0,
+            caller: 0,
+            callee: callee_index,
+            block,
+            instruction,
+            args,
+            result,
+            plan_result_slot: None,
+            arg_conventions,
+            result_convention: Some(result_convention),
+            may_fail: ConstraintState::Known(false),
+            may_suspend: ConstraintState::Known(false),
+            host_interaction: false,
+            specialization,
+            fallback: Some(fallback),
+        }],
+        stats: Default::default(),
+    }
 }
 
 #[test]
@@ -2001,12 +2155,15 @@ fn export_liveness_recurses_into_nested_arrays_low_ssa_c_matches_evaluator() {
                 args: vec![outer],
                 result: None,
                 plan_result_slot: None,
-                arg_conventions: vec![Convention::Value],
+                arg_conventions: vec![Convention::Borrowed],
                 result_convention: Some(Convention::Value),
                 may_fail: ConstraintState::Known(false),
                 may_suspend: ConstraintState::Known(false),
                 host_interaction: false,
-                specialization: CallSpecialization::None,
+                specialization: CallSpecialization::Borrowed {
+                    params: vec![0],
+                    proof: SmolStr::from("direct call liveness fixture passes a read-only view"),
+                },
                 fallback: Some(FallbackPlan::deopt(FallbackReason::simple(
                     FallbackCode::ProofUnavailable,
                 ))),
@@ -2020,7 +2177,8 @@ fn export_liveness_recurses_into_nested_arrays_low_ssa_c_matches_evaluator() {
             .map(|f| f.function.clone())
             .collect();
         let args: [EvalValue; 0] = [];
-        let expected = eval_module_traced_with_limit(&functions, 0, &args, 10_000);
+        let expected =
+            eval_materialized_module_traced_with_limit(&functions, &module.calls, 0, &args, 10_000);
         let output = run_low_module(&module, 0, &args, label);
         assert_eq!(output, expected_output(&expected), "{label}");
         assert!(
@@ -2077,7 +2235,7 @@ fn direct_call_module_low_ssa_c_matches_evaluator() {
     let materialized = materialize_module(&module).expect("module materializes");
     verify_materialized_module(&materialized).expect("materialized module verifies");
     assert_eq!(materialized.calls.len(), 1);
-    assert_eq!(materialized.calls[0].result_convention.is_some(), true);
+    assert!(materialized.calls[0].result_convention.is_some());
     assert!(matches!(
         materialized.calls[0].result_convention,
         Some(
@@ -2094,7 +2252,13 @@ fn direct_call_module_low_ssa_c_matches_evaluator() {
         .iter()
         .map(|f| f.function.clone())
         .collect();
-    let expected = eval_module_traced_with_limit(&functions, caller_index, &args, 100_000);
+    let expected = eval_materialized_module_traced_with_limit(
+        &functions,
+        &materialized.calls,
+        caller_index,
+        &args,
+        100_000,
+    );
     let output = run_low_module(&materialized, caller_index, &args, "direct_call_module");
     assert_eq!(output, expected_output(&expected));
     assert_eq!(parse_returned_value(&output), EvalValue::Int(3));
@@ -2171,14 +2335,16 @@ fn recursive_direct_call_depth_guard_matches_evaluator() {
 
     for n in [0i32, 3, 64] {
         let args = [EvalValue::Int(n)];
-        let expected = eval_module_traced_with_limit(&functions, 0, &args, 10_000);
+        let expected =
+            eval_materialized_module_traced_with_limit(&functions, &module.calls, 0, &args, 10_000);
         let output = run_low_module(&module, 0, &args, &format!("recursive_{n}"));
         assert_eq!(output, expected_output(&expected), "recursive depth {n}");
         assert_eq!(parse_returned_value(&output), EvalValue::Int(0));
     }
     for n in [65i32, 100_000] {
         let args = [EvalValue::Int(n)];
-        let expected = eval_module_traced_with_limit(&functions, 0, &args, 10_000);
+        let expected =
+            eval_materialized_module_traced_with_limit(&functions, &module.calls, 0, &args, 10_000);
         let output = run_low_module(&module, 0, &args, &format!("recursive_guard_{n}"));
         assert_eq!(output, expected_output(&expected), "recursive guard {n}");
         let expected_message = format!(
@@ -2726,6 +2892,3592 @@ fn loop_region_and_string_append_low_ssa_c_matches_evaluator() {
         "string_append",
     );
     assert_eq!(parse_returned_value(&output), EvalValue::Int(7));
+}
+
+#[test]
+fn direct_call_contract_shared_heap_low_ssa_c_matches_evaluator() {
+    let layout = ArrayElementLayout::Word;
+    let array_ty = Type::Array(Box::new(Type::Int));
+
+    // ---- Unique transfer: same object, in-place mutation, returned ownership ----
+    let mut callee = B::new("unique_clobber", array_ty.clone());
+    let ca = callee.param(
+        "a",
+        array_facts(
+            Type::Int,
+            Some(Ownership::Unique),
+            layout.clone(),
+            Vec::new(),
+        ),
+    );
+    let centry = callee.f.entry;
+    let own_op = InstOp::OwnershipUnique { value: ca };
+    let own = callee.alloc(
+        "own",
+        result_facts(
+            &own_op,
+            Type::Bool,
+            Repr::Scalar(Scalar::I32),
+            None,
+            None,
+            Vec::new(),
+        ),
+    );
+    callee.emit(centry, Some(own), own_op);
+    let bounds_block = callee.block("bounds");
+    let not_unique = callee.defect_block("not_unique", DefectKind::OwnershipViolation);
+    callee.guard_br(
+        centry,
+        own,
+        Branch::new(bounds_block, Vec::new()),
+        Branch::new(not_unique, Vec::new()),
+    );
+    let zero = callee.c_int(bounds_block, 0);
+    let len = callee.array_len(bounds_block, ca);
+    let in_bounds = callee.bin(bounds_block, BinaryOp::Lt, zero, len);
+    let pass = callee.block("pass");
+    let fail = callee.defect_block("oob", DefectKind::IndexOutOfBounds);
+    callee.guard_br(
+        bounds_block,
+        in_bounds,
+        Branch::new(pass, Vec::new()),
+        Branch::new(fail, Vec::new()),
+    );
+    let seven = callee.c_int(pass, 7);
+    let set_op = InstOp::ArraySetUnique {
+        array: ca,
+        index: zero,
+        value: seven,
+        bounds_guard: in_bounds,
+        unique_guard: None,
+    };
+    let mut set_facts = result_facts(
+        &set_op,
+        array_ty.clone(),
+        Repr::Ref,
+        Some(Ownership::Unique),
+        Some(layout.clone()),
+        Vec::new(),
+    );
+    set_facts.effects = Some(Row::effects([
+        EffectAtom::ReadMemory,
+        EffectAtom::WriteMemory,
+    ]));
+    let set = callee.alloc("set", set_facts);
+    callee.emit(pass, Some(set), set_op);
+    callee.ret(pass, set);
+    let callee_m = manual_materialized(callee.f);
+
+    let mut caller = B::new("unique_caller", array_ty.clone());
+    let a = caller.param(
+        "a",
+        array_facts(
+            Type::Int,
+            Some(Ownership::Unique),
+            layout.clone(),
+            Vec::new(),
+        ),
+    );
+    let entry = caller.f.entry;
+    let result = caller.alloc(
+        "result",
+        array_facts(
+            Type::Int,
+            Some(Ownership::Unique),
+            layout.clone(),
+            Vec::new(),
+        ),
+    );
+    let call_index = caller.f.blocks[entry].insts.len();
+    caller.emit(
+        entry,
+        Some(result),
+        InstOp::DirectCall {
+            callee: SmolStr::from("unique_clobber"),
+            args: vec![a],
+        },
+    );
+    caller.ret(entry, result);
+    let caller_m = manual_materialized(caller.f);
+    let mut module = MaterializedModule {
+        functions: vec![caller_m, callee_m],
+        calls: vec![MaterializedCall {
+            site: 0,
+            caller: 0,
+            callee: 1,
+            block: entry,
+            instruction: call_index,
+            args: vec![a],
+            result: Some(result),
+            plan_result_slot: None,
+            arg_conventions: vec![Convention::Unique],
+            result_convention: Some(Convention::Unique),
+            may_fail: ConstraintState::Known(false),
+            may_suspend: ConstraintState::Known(false),
+            host_interaction: false,
+            specialization: CallSpecialization::Unique {
+                params: vec![0],
+                result_unique: true,
+                proof: SmolStr::from("unique transfer fixture"),
+            },
+            fallback: Some(FallbackPlan::rc(
+                FallbackReason::simple(FallbackCode::CallConvention),
+                Vec::new(),
+            )),
+        }],
+        stats: Default::default(),
+    };
+    verify_materialized_module(&module).expect("unique transfer module verifies");
+    let c_module = emit_low_module(&module).expect("unique transfer module emits");
+    assert_eq!(c_module.stats.functions[0].call_boundary_copies, 0);
+    assert_eq!(c_module.stats.functions[0].loop_call_boundary_copies, 0);
+    let output = assert_low_module_matches_eval(
+        &module,
+        0,
+        &[int_array([1, 2, 3])],
+        10_000,
+        "unique_transfer",
+    );
+    assert_eq!(parse_returned_value(&output), int_array([7, 2, 3]));
+
+    // ---- Reference-counted copy: caller value and owner count unchanged ----
+    let mut callee = B::new("rc_mutate_copy", array_ty.clone());
+    let ca = callee.param(
+        "a",
+        array_facts(
+            Type::Int,
+            Some(Ownership::Unique),
+            layout.clone(),
+            Vec::new(),
+        ),
+    );
+    let centry = callee.f.entry;
+    let zero = callee.c_int(centry, 0);
+    let len = callee.array_len(centry, ca);
+    let in_bounds = callee.bin(centry, BinaryOp::Lt, zero, len);
+    let pass = callee.block("pass");
+    let fail = callee.defect_block("oob", DefectKind::IndexOutOfBounds);
+    callee.guard_br(
+        centry,
+        in_bounds,
+        Branch::new(pass, Vec::new()),
+        Branch::new(fail, Vec::new()),
+    );
+    let nine = callee.c_int(pass, 9);
+    let set_op = InstOp::ArraySetUnique {
+        array: ca,
+        index: zero,
+        value: nine,
+        bounds_guard: in_bounds,
+        unique_guard: None,
+    };
+    let mut set_facts = result_facts(
+        &set_op,
+        array_ty.clone(),
+        Repr::Ref,
+        Some(Ownership::Unique),
+        Some(layout.clone()),
+        Vec::new(),
+    );
+    set_facts.effects = Some(Row::effects([
+        EffectAtom::ReadMemory,
+        EffectAtom::WriteMemory,
+    ]));
+    let set = callee.alloc("set", set_facts);
+    callee.emit(pass, Some(set), set_op);
+    callee.ret(pass, set);
+    let callee_m = manual_materialized(callee.f);
+
+    let pair_ty = Type::Record(vec![array_ty.clone(), array_ty.clone()]);
+    let mut caller = B::new("rc_caller", pair_ty.clone());
+    let orig = caller.param(
+        "orig",
+        array_facts(
+            Type::Int,
+            Some(Ownership::Unique),
+            layout.clone(),
+            Vec::new(),
+        ),
+    );
+    let entry = caller.f.entry;
+    let result = caller.alloc(
+        "result",
+        array_facts(
+            Type::Int,
+            Some(Ownership::Unique),
+            layout.clone(),
+            Vec::new(),
+        ),
+    );
+    let call_index = caller.f.blocks[entry].insts.len();
+    caller.emit(
+        entry,
+        Some(result),
+        InstOp::DirectCall {
+            callee: SmolStr::from("rc_mutate_copy"),
+            args: vec![orig],
+        },
+    );
+    let probe_op = InstOp::OwnershipUnique { value: orig };
+    let probe = caller.alloc(
+        "probe",
+        result_facts(
+            &probe_op,
+            Type::Bool,
+            Repr::Scalar(Scalar::I32),
+            None,
+            None,
+            Vec::new(),
+        ),
+    );
+    caller.emit(entry, Some(probe), probe_op);
+    let record_op = InstOp::RecordNew {
+        fields: vec![result, orig],
+    };
+    let mut record_facts = base_facts(pair_ty.clone(), Repr::InlineAggregate);
+    record_facts.ownership = Some(Ownership::Unique);
+    let record = caller.alloc("pair", record_facts);
+    caller.emit(entry, Some(record), record_op);
+    // Return the record; `probe` must be true: the caller still holds its original one-owner
+    // array and no boundary retain leaked. Check it via a defect guard.
+    let good = caller.block("good");
+    let bad = caller.defect_block("owner_leaked", DefectKind::OwnershipViolation);
+    caller.guard_br(
+        entry,
+        probe,
+        Branch::new(good, Vec::new()),
+        Branch::new(bad, Vec::new()),
+    );
+    caller.ret(good, record);
+    let caller_m = manual_materialized(caller.f);
+    module = MaterializedModule {
+        functions: vec![caller_m, callee_m],
+        calls: vec![MaterializedCall {
+            site: 0,
+            caller: 0,
+            callee: 1,
+            block: entry,
+            instruction: call_index,
+            args: vec![orig],
+            result: Some(result),
+            plan_result_slot: None,
+            arg_conventions: vec![Convention::ReferenceCounted],
+            result_convention: Some(Convention::Unique),
+            may_fail: ConstraintState::Known(false),
+            may_suspend: ConstraintState::Known(false),
+            host_interaction: false,
+            specialization: CallSpecialization::RcFallback {
+                reason: FallbackReason::simple(FallbackCode::CallConvention),
+            },
+            fallback: Some(FallbackPlan::rc(
+                FallbackReason::simple(FallbackCode::CallConvention),
+                Vec::new(),
+            )),
+        }],
+        stats: Default::default(),
+    };
+    verify_materialized_module(&module).expect("reference-counted copy module verifies");
+    let c_module = emit_low_module(&module).expect("reference-counted copy module emits");
+    assert_eq!(c_module.stats.functions[0].call_boundary_copies, 1);
+    assert_eq!(c_module.stats.functions[0].loop_call_boundary_copies, 0);
+    let output =
+        assert_low_module_matches_eval(&module, 0, &[int_array([1, 2, 3])], 10_000, "rc_copy");
+    assert_eq!(
+        parse_returned_value(&output),
+        EvalValue::Record(vec![int_array([9, 2, 3]), int_array([1, 2, 3])])
+    );
+
+    // ---- Nested array copy: fresh nested objects and returned copy ----
+    let inner_ty = Type::Array(Box::new(Type::Int));
+    let outer_ty = Type::Array(Box::new(inner_ty.clone()));
+    let mut callee = B::new("nested_copy", outer_ty.clone());
+    let ca = callee.param(
+        "a",
+        array_facts(
+            inner_ty.clone(),
+            Some(Ownership::Unique),
+            layout.clone(),
+            Vec::new(),
+        ),
+    );
+    let centry = callee.f.entry;
+    let zero = callee.c_int(centry, 0);
+    let len = callee.array_len(centry, ca);
+    let in_bounds = callee.bin(centry, BinaryOp::Lt, zero, len);
+    let pass = callee.block("pass");
+    let fail = callee.defect_block("oob", DefectKind::IndexOutOfBounds);
+    callee.guard_br(
+        centry,
+        in_bounds,
+        Branch::new(pass, Vec::new()),
+        Branch::new(fail, Vec::new()),
+    );
+    let three = callee.c_int(pass, 3);
+    let replacement = callee.array_repeat(pass, three, three, Type::Int, layout.clone());
+    let set_op = InstOp::ArraySetUnique {
+        array: ca,
+        index: zero,
+        value: replacement,
+        bounds_guard: in_bounds,
+        unique_guard: None,
+    };
+    let mut set_facts = result_facts(
+        &set_op,
+        outer_ty.clone(),
+        Repr::Ref,
+        Some(Ownership::Unique),
+        Some(layout.clone()),
+        Vec::new(),
+    );
+    set_facts.effects = Some(Row::effects([
+        EffectAtom::ReadMemory,
+        EffectAtom::WriteMemory,
+    ]));
+    let set = callee.alloc("set", set_facts);
+    callee.emit(pass, Some(set), set_op);
+    callee.ret(pass, set);
+    let callee_m = manual_materialized(callee.f);
+
+    let mut caller = B::new("nested_caller", outer_ty.clone());
+    let orig = caller.param(
+        "orig",
+        array_facts(
+            inner_ty.clone(),
+            Some(Ownership::Unique),
+            layout.clone(),
+            Vec::new(),
+        ),
+    );
+    let entry = caller.f.entry;
+    let result = caller.alloc(
+        "result",
+        array_facts(
+            inner_ty.clone(),
+            Some(Ownership::Unique),
+            layout.clone(),
+            Vec::new(),
+        ),
+    );
+    let call_index = caller.f.blocks[entry].insts.len();
+    caller.emit(
+        entry,
+        Some(result),
+        InstOp::DirectCall {
+            callee: SmolStr::from("nested_copy"),
+            args: vec![orig],
+        },
+    );
+    caller.ret(entry, result);
+    let caller_m = manual_materialized(caller.f);
+    module = MaterializedModule {
+        functions: vec![caller_m, callee_m],
+        calls: vec![MaterializedCall {
+            site: 0,
+            caller: 0,
+            callee: 1,
+            block: entry,
+            instruction: call_index,
+            args: vec![orig],
+            result: Some(result),
+            plan_result_slot: None,
+            arg_conventions: vec![Convention::ReferenceCounted],
+            result_convention: Some(Convention::Unique),
+            may_fail: ConstraintState::Known(false),
+            may_suspend: ConstraintState::Known(false),
+            host_interaction: false,
+            specialization: CallSpecialization::RcFallback {
+                reason: FallbackReason::simple(FallbackCode::CallConvention),
+            },
+            fallback: Some(FallbackPlan::rc(
+                FallbackReason::simple(FallbackCode::CallConvention),
+                Vec::new(),
+            )),
+        }],
+        stats: Default::default(),
+    };
+    verify_materialized_module(&module).expect("nested copy module verifies");
+    let c_module = emit_low_module(&module).expect("nested copy module emits");
+    assert_eq!(c_module.stats.functions[0].call_boundary_copies, 1);
+    assert_eq!(c_module.stats.functions[0].loop_call_boundary_copies, 0);
+    let output = assert_low_module_matches_eval(
+        &module,
+        0,
+        &[EvalValue::Array(vec![int_array([1, 2, 3])])],
+        10_000,
+        "nested_copy",
+    );
+    assert_eq!(
+        parse_returned_value(&output),
+        EvalValue::Array(vec![int_array([3, 3, 3])])
+    );
+}
+
+#[test]
+fn direct_call_region_transfer_resets_do_not_cross_low_ssa_c_matches_evaluator() {
+    let layout = ArrayElementLayout::Word;
+    let mut input = PlanInput::new();
+    let mut callee = B::new("region_callee", Type::Int);
+    let ca = callee.param(
+        "a",
+        array_facts(
+            Type::Int,
+            Some(Ownership::Shared),
+            layout.clone(),
+            Vec::new(),
+        ),
+    );
+    let centry = callee.f.entry;
+    let zero = callee.c_int(centry, 0);
+    let two = callee.c_int(centry, 2);
+    let local = callee.array_repeat(centry, zero, two, Type::Int, layout.clone());
+    let local_len = callee.array_len(centry, local);
+    let a_len = callee.array_len(centry, ca);
+    let total = callee.bin(centry, BinaryOp::Add, local_len, a_len);
+    callee.ret(centry, total);
+    let callee_index = input.add_function(callee.f);
+
+    let mut caller = B::new("region_caller", Type::Int);
+    let entry = caller.f.entry;
+    let zero = caller.c_int(entry, 0);
+    let four = caller.c_int(entry, 4);
+    let arr = caller.array_repeat(entry, zero, four, Type::Int, layout.clone());
+    let after = caller.block("after");
+    let mut p_facts = caller.f.values[arr].facts.clone();
+    p_facts.ownership = Some(Ownership::Owned);
+    p_facts.provenance = Provenance::Parameter;
+    let p = caller.block_param(after, "p", p_facts);
+    caller.br(entry, after, vec![arr]);
+    let len_after = caller.array_len(after, p);
+    caller.ret(after, len_after);
+    let caller_index = input.add_function(caller.f);
+    // The materialiser inserts the DirectCall at the end of `entry`, before its branch to
+    // `after`. `after` then reads the caller array after the callee has run its own reset.
+    input.add_call(CallSiteInput::direct(caller_index, callee_index, vec![arr]).with_block(entry));
+    let module = plan_module(&input, &CostModel::default()).expect("region module plans");
+    verify_plan(&module).expect("region module plan verifies");
+    let materialized = materialize_module(&module).expect("region module materializes");
+    verify_materialized_module(&materialized).expect("region module verifies");
+    assert!(
+        materialized.functions[caller_index]
+            .function
+            .blocks
+            .iter()
+            .flat_map(|(_, block)| &block.insts)
+            .any(|inst| matches!(inst.op, InstOp::RegionReset { .. })),
+        "caller should have a function-region reset"
+    );
+    assert!(
+        materialized.functions[callee_index]
+            .function
+            .blocks
+            .iter()
+            .flat_map(|(_, block)| &block.insts)
+            .any(|inst| matches!(inst.op, InstOp::RegionReset { .. })),
+        "callee should have its own function-region reset"
+    );
+    assert!(matches!(
+        materialized.calls[0].arg_conventions[0],
+        Convention::Region(_)
+    ));
+    let functions: Vec<Function> = materialized
+        .functions
+        .iter()
+        .map(|f| f.function.clone())
+        .collect();
+    let expected = eval_materialized_module_traced_with_limit(
+        &functions,
+        &materialized.calls,
+        caller_index,
+        &[],
+        100_000,
+    );
+    assert_eq!(
+        expected.result.outcome,
+        Outcome::Returned(EvalValue::Int(4)),
+        "caller array must remain live after the callee's own region reset"
+    );
+    let c_module = emit_low_module(&materialized).expect("region module emits");
+    assert_eq!(
+        c_module.stats.functions[caller_index].call_boundary_copies,
+        0
+    );
+    assert_eq!(
+        c_module.stats.functions[caller_index].loop_call_boundary_copies,
+        0
+    );
+    let output = run_low_module(&materialized, caller_index, &[], "region_cross_call");
+    assert_eq!(output, expected_output(&expected), "region cross-call");
+    assert_eq!(parse_returned_value(&output), EvalValue::Int(4));
+}
+
+#[test]
+fn direct_call_deopt_failure_and_trace_order_low_ssa_c_matches_evaluator() {
+    let layout = ArrayElementLayout::Word;
+    let array_ty = Type::Array(Box::new(Type::Int));
+
+    // Deopt argument with a failing callee: caller values are deep-copied, callee mutations stay
+    // in the copy, and the observation/defect trace and outcome order match the evaluator.
+    let mut callee = B::new("deopt_fail", Type::Int);
+    let ca = callee.param(
+        "a",
+        array_facts(
+            Type::Int,
+            Some(Ownership::Unique),
+            layout.clone(),
+            Vec::new(),
+        ),
+    );
+    let centry = callee.f.entry;
+    let o0 = callee.token();
+    let o1 = callee.token();
+    let defect_order = callee.token();
+    callee.emit(
+        centry,
+        None,
+        InstOp::Observe(Event {
+            kind: EventKind::Effect(EffectAtom::Output),
+            order: o0,
+            detail: None,
+        }),
+    );
+    let zero = callee.c_int(centry, 0);
+    let len = callee.array_len(centry, ca);
+    let in_bounds = callee.bin(centry, BinaryOp::Lt, zero, len);
+    let pass = callee.block("pass");
+    let fail = callee.defect_block("oob", DefectKind::IndexOutOfBounds);
+    callee.guard_br(
+        centry,
+        in_bounds,
+        Branch::new(pass, Vec::new()),
+        Branch::new(fail, Vec::new()),
+    );
+    let nine = callee.c_int(pass, 9);
+    let set_op = InstOp::ArraySetUnique {
+        array: ca,
+        index: zero,
+        value: nine,
+        bounds_guard: in_bounds,
+        unique_guard: None,
+    };
+    let mut set_facts = result_facts(
+        &set_op,
+        array_ty.clone(),
+        Repr::Ref,
+        Some(Ownership::Unique),
+        Some(layout.clone()),
+        Vec::new(),
+    );
+    set_facts.effects = Some(Row::effects([
+        EffectAtom::ReadMemory,
+        EffectAtom::WriteMemory,
+    ]));
+    let set = callee.alloc("set", set_facts);
+    callee.emit(pass, Some(set), set_op);
+    callee.emit(
+        pass,
+        None,
+        InstOp::Observe(Event {
+            kind: EventKind::Effect(EffectAtom::WriteMemory),
+            order: o1,
+            detail: Some(SmolStr::from("copy")),
+        }),
+    );
+    callee.term(
+        pass,
+        Terminator::Defect(Defect {
+            kind: DefectKind::Panic,
+            order: defect_order,
+            message: DefectMessage::Static(SmolStr::from("stop")),
+        }),
+    );
+    let callee_m = manual_materialized(callee.f);
+
+    let mut caller = B::new("deopt_caller", array_ty.clone());
+    let orig = caller.param(
+        "orig",
+        array_facts(
+            Type::Int,
+            Some(Ownership::Unique),
+            layout.clone(),
+            Vec::new(),
+        ),
+    );
+    let entry = caller.f.entry;
+    let call_index = caller.f.blocks[entry].insts.len();
+    caller.emit(
+        entry,
+        None,
+        InstOp::DirectCall {
+            callee: SmolStr::from("deopt_fail"),
+            args: vec![orig],
+        },
+    );
+    caller.ret(entry, orig);
+    let caller_m = manual_materialized(caller.f);
+    let module = MaterializedModule {
+        functions: vec![caller_m, callee_m],
+        calls: vec![MaterializedCall {
+            site: 0,
+            caller: 0,
+            callee: 1,
+            block: entry,
+            instruction: call_index,
+            args: vec![orig],
+            result: None,
+            plan_result_slot: None,
+            arg_conventions: vec![Convention::Deopt],
+            result_convention: Some(Convention::Value),
+            may_fail: ConstraintState::Known(true),
+            may_suspend: ConstraintState::Known(false),
+            host_interaction: false,
+            specialization: CallSpecialization::Deopt {
+                reason: FallbackReason::simple(FallbackCode::CallConvention),
+            },
+            fallback: Some(FallbackPlan::deopt(FallbackReason::simple(
+                FallbackCode::CallConvention,
+            ))),
+        }],
+        stats: Default::default(),
+    };
+    verify_materialized_module(&module).expect("deopt failure module verifies");
+    let c_module = emit_low_module(&module).expect("deopt failure module emits");
+    assert_eq!(c_module.stats.functions[0].call_boundary_copies, 1);
+    assert_eq!(c_module.stats.functions[0].loop_call_boundary_copies, 0);
+    let output = assert_low_module_matches_eval(
+        &module,
+        0,
+        &[int_array([1, 2, 3])],
+        10_000,
+        "deopt_failure",
+    );
+    assert!(output.starts_with("trace obs effect_output 0 -\ntrace obs effect_write_memory 1 hex:636f7079\ntrace defect panic "), "{output}");
+    assert!(output.contains("outcome defect panic "), "{output}");
+}
+
+#[test]
+fn direct_call_reference_counted_drop_and_fail_low_ssa_c_matches_evaluator() {
+    let layout = ArrayElementLayout::Word;
+    let array_ty = Type::Array(Box::new(Type::Int));
+
+    // A callee that drops its deep-copied argument must not affect the caller's token.
+    let mut callee = B::new("drop_copy_callee", Type::Int);
+    let ca = callee.param(
+        "a",
+        array_facts(
+            Type::Int,
+            Some(Ownership::Unique),
+            layout.clone(),
+            Vec::new(),
+        ),
+    );
+    let centry = callee.f.entry;
+    callee.emit(centry, None, InstOp::Drop { value: ca });
+    let zero = callee.c_int(centry, 0);
+    callee.ret(centry, zero);
+    let callee_m = manual_materialized(callee.f);
+
+    let mut caller = B::new("drop_copy_caller", array_ty.clone());
+    let a = caller.param(
+        "a",
+        array_facts(
+            Type::Int,
+            Some(Ownership::Unique),
+            layout.clone(),
+            Vec::new(),
+        ),
+    );
+    let entry = caller.f.entry;
+    let result = caller.alloc("result", int_facts());
+    let call_index = caller.f.blocks[entry].insts.len();
+    caller.emit(
+        entry,
+        Some(result),
+        InstOp::DirectCall {
+            callee: SmolStr::from("drop_copy_callee"),
+            args: vec![a],
+        },
+    );
+    let probe_op = InstOp::OwnershipUnique { value: a };
+    let probe = caller.alloc(
+        "probe",
+        result_facts(
+            &probe_op,
+            Type::Bool,
+            Repr::Scalar(Scalar::I32),
+            None,
+            None,
+            Vec::new(),
+        ),
+    );
+    caller.emit(entry, Some(probe), probe_op);
+    let good = caller.block("good");
+    let bad = caller.defect_block("owner_lost", DefectKind::OwnershipViolation);
+    caller.guard_br(
+        entry,
+        probe,
+        Branch::new(good, Vec::new()),
+        Branch::new(bad, Vec::new()),
+    );
+    caller.ret(good, a);
+    let caller_m = manual_materialized(caller.f);
+    let module = MaterializedModule {
+        functions: vec![caller_m, callee_m],
+        calls: vec![MaterializedCall {
+            site: 0,
+            caller: 0,
+            callee: 1,
+            block: entry,
+            instruction: call_index,
+            args: vec![a],
+            result: Some(result),
+            plan_result_slot: None,
+            arg_conventions: vec![Convention::ReferenceCounted],
+            result_convention: Some(Convention::Value),
+            may_fail: ConstraintState::Known(false),
+            may_suspend: ConstraintState::Known(false),
+            host_interaction: false,
+            specialization: CallSpecialization::RcFallback {
+                reason: FallbackReason::simple(FallbackCode::CallConvention),
+            },
+            fallback: Some(FallbackPlan::rc(
+                FallbackReason::simple(FallbackCode::CallConvention),
+                Vec::new(),
+            )),
+        }],
+        stats: Default::default(),
+    };
+    verify_materialized_module(&module).expect("drop-copy module verifies");
+    let c_module = emit_low_module(&module).expect("drop-copy module emits");
+    assert_eq!(c_module.stats.functions[0].call_boundary_copies, 1);
+    assert_eq!(c_module.stats.functions[0].loop_call_boundary_copies, 0);
+    let output =
+        assert_low_module_matches_eval(&module, 0, &[int_array([1, 2, 3])], 10_000, "drop_copy");
+    assert_eq!(parse_returned_value(&output), int_array([1, 2, 3]));
+    assert!(output.contains("trace drop "), "{output}");
+
+    // Fail propagation and the ordered suspend observation from the callee.
+    let mut callee = B::new("fail_callee", Type::Int);
+    let ca = callee.param(
+        "a",
+        array_facts(
+            Type::Int,
+            Some(Ownership::Unique),
+            layout.clone(),
+            Vec::new(),
+        ),
+    );
+    let err = callee.param("err", base_facts(Type::Error, Repr::Ref));
+    let centry = callee.f.entry;
+    let suspend_order = callee.token();
+    let fail_order = callee.token();
+    callee.emit(
+        centry,
+        None,
+        InstOp::Observe(Event {
+            kind: EventKind::Suspend,
+            order: suspend_order,
+            detail: None,
+        }),
+    );
+    let _ = ca;
+    callee.term(
+        centry,
+        Terminator::Fail {
+            error: err,
+            order: fail_order,
+        },
+    );
+    let callee_m = manual_materialized(callee.f);
+    let mut caller = B::new("fail_caller", array_ty.clone());
+    let a = caller.param(
+        "a",
+        array_facts(
+            Type::Int,
+            Some(Ownership::Unique),
+            layout.clone(),
+            Vec::new(),
+        ),
+    );
+    let e = caller.param("e", base_facts(Type::Error, Repr::Ref));
+    let entry = caller.f.entry;
+    let call_index = caller.f.blocks[entry].insts.len();
+    caller.emit(
+        entry,
+        None,
+        InstOp::DirectCall {
+            callee: SmolStr::from("fail_callee"),
+            args: vec![a, e],
+        },
+    );
+    caller.ret(entry, a);
+    let caller_m = manual_materialized(caller.f);
+    let module = MaterializedModule {
+        functions: vec![caller_m, callee_m],
+        calls: vec![MaterializedCall {
+            site: 0,
+            caller: 0,
+            callee: 1,
+            block: entry,
+            instruction: call_index,
+            args: vec![a, e],
+            result: None,
+            plan_result_slot: None,
+            arg_conventions: vec![Convention::ReferenceCounted, Convention::ReferenceCounted],
+            result_convention: Some(Convention::Value),
+            may_fail: ConstraintState::Known(true),
+            may_suspend: ConstraintState::Known(true),
+            host_interaction: false,
+            specialization: CallSpecialization::RcFallback {
+                reason: FallbackReason::simple(FallbackCode::MayFail),
+            },
+            fallback: Some(FallbackPlan::rc(
+                FallbackReason::simple(FallbackCode::MayFail),
+                Vec::new(),
+            )),
+        }],
+        stats: Default::default(),
+    };
+    verify_materialized_module(&module).expect("fail-call module verifies");
+    let c_module = emit_low_module(&module).expect("fail-call module emits");
+    assert_eq!(c_module.stats.functions[0].call_boundary_copies, 2);
+    assert_eq!(c_module.stats.functions[0].loop_call_boundary_copies, 0);
+    let output = assert_low_module_matches_eval(
+        &module,
+        0,
+        &[int_array([1, 2, 3]), EvalValue::Error("boom".to_owned())],
+        10_000,
+        "fail_call",
+    );
+    assert_eq!(
+        output,
+        concat!(
+            "trace obs suspend 0 -\n",
+            "trace fail 1\n",
+            "outcome failed 1 e:626f6f6d\n"
+        )
+    );
+}
+
+#[test]
+fn direct_call_contract_refuses_unsupported_shapes_low_ssa_c() {
+    let layout = ArrayElementLayout::Word;
+
+    // Valid baseline module: caller transfers uniquely-owned array to a callee returning it.
+    fn identity_module() -> MaterializedModule {
+        let layout = ArrayElementLayout::Word;
+        let array_ty = Type::Array(Box::new(Type::Int));
+        let mut callee = B::new("take_identity", array_ty.clone());
+        let ca = callee.param(
+            "a",
+            array_facts(
+                Type::Int,
+                Some(Ownership::Unique),
+                layout.clone(),
+                Vec::new(),
+            ),
+        );
+        let centry = callee.f.entry;
+        callee.ret(centry, ca);
+        let callee_m = manual_materialized(callee.f);
+        let mut caller = B::new("take_caller", array_ty.clone());
+        let a = caller.param(
+            "a",
+            array_facts(
+                Type::Int,
+                Some(Ownership::Unique),
+                layout.clone(),
+                Vec::new(),
+            ),
+        );
+        let entry = caller.f.entry;
+        let result = caller.alloc(
+            "result",
+            array_facts(
+                Type::Int,
+                Some(Ownership::Unique),
+                layout.clone(),
+                Vec::new(),
+            ),
+        );
+        let call_index = caller.f.blocks[entry].insts.len();
+        caller.emit(
+            entry,
+            Some(result),
+            InstOp::DirectCall {
+                callee: SmolStr::from("take_identity"),
+                args: vec![a],
+            },
+        );
+        caller.ret(entry, result);
+        let caller_m = manual_materialized(caller.f);
+        MaterializedModule {
+            functions: vec![caller_m, callee_m],
+            calls: vec![MaterializedCall {
+                site: 0,
+                caller: 0,
+                callee: 1,
+                block: entry,
+                instruction: call_index,
+                args: vec![a],
+                result: Some(result),
+                plan_result_slot: None,
+                arg_conventions: vec![Convention::Unique],
+                result_convention: Some(Convention::Unique),
+                may_fail: ConstraintState::Known(false),
+                may_suspend: ConstraintState::Known(false),
+                host_interaction: false,
+                specialization: CallSpecialization::Unique {
+                    params: vec![0],
+                    result_unique: true,
+                    proof: SmolStr::from("identity transfer"),
+                },
+                fallback: Some(FallbackPlan::rc(
+                    FallbackReason::simple(FallbackCode::CallConvention),
+                    Vec::new(),
+                )),
+            }],
+            stats: Default::default(),
+        }
+    }
+    let base = identity_module();
+    verify_materialized_module(&base).expect("baseline identity module verifies");
+
+    // Heap-bearing value convention is refused rather than silently sharing/copying.
+    let mut bad = base.clone();
+    bad.calls[0].arg_conventions[0] = Convention::Value;
+    bad.calls[0].specialization = CallSpecialization::Borrowed {
+        params: Vec::new(),
+        proof: SmolStr::from("forged value"),
+    };
+    let errors = verify_materialized_module(&bad).unwrap_err();
+    assert!(
+        errors.iter().any(|e| e
+            .message
+            .contains("value convention cannot pass heap-bearing")),
+        "{errors:?}"
+    );
+
+    // Using a uniquely transferred caller token after the call is refused.
+    let mut caller = B::new("use_after_transfer", Type::Int);
+    let a = caller.param(
+        "a",
+        array_facts(
+            Type::Int,
+            Some(Ownership::Unique),
+            layout.clone(),
+            Vec::new(),
+        ),
+    );
+    let entry = caller.f.entry;
+    let result = caller.alloc(
+        "result",
+        array_facts(
+            Type::Int,
+            Some(Ownership::Unique),
+            layout.clone(),
+            Vec::new(),
+        ),
+    );
+    let call_index = caller.f.blocks[entry].insts.len();
+    caller.emit(
+        entry,
+        Some(result),
+        InstOp::DirectCall {
+            callee: SmolStr::from("take_identity"),
+            args: vec![a],
+        },
+    );
+    let len = caller.array_len(entry, a);
+    let _ = result;
+    caller.ret(entry, len);
+    let caller_m = manual_materialized(caller.f);
+    let mut use_after = base.clone();
+    use_after.functions[0] = caller_m;
+    use_after.calls[0].block = entry;
+    use_after.calls[0].instruction = call_index;
+    use_after.calls[0].args = vec![a];
+    use_after.calls[0].result = Some(result);
+    let errors = verify_materialized_module(&use_after).unwrap_err();
+    assert!(
+        errors.iter().any(|e| e
+            .message
+            .contains("unique call transfer is followed by a use")),
+        "{errors:?}"
+    );
+
+    // A duplicate unique transfer of the same token is refused.
+    let mut callee = B::new("take_two", Type::Int);
+    let _ = callee.param(
+        "a",
+        array_facts(
+            Type::Int,
+            Some(Ownership::Unique),
+            layout.clone(),
+            Vec::new(),
+        ),
+    );
+    let _ = callee.param(
+        "b",
+        array_facts(
+            Type::Int,
+            Some(Ownership::Unique),
+            layout.clone(),
+            Vec::new(),
+        ),
+    );
+    let centry = callee.f.entry;
+    let zero = callee.c_int(centry, 0);
+    callee.ret(centry, zero);
+    let callee_m = manual_materialized(callee.f);
+    let mut caller = B::new("dup_caller", Type::Int);
+    let a = caller.param(
+        "a",
+        array_facts(
+            Type::Int,
+            Some(Ownership::Unique),
+            layout.clone(),
+            Vec::new(),
+        ),
+    );
+    let entry = caller.f.entry;
+    let zero = caller.c_int(entry, 0);
+    let call_index = caller.f.blocks[entry].insts.len();
+    caller.emit(
+        entry,
+        None,
+        InstOp::DirectCall {
+            callee: SmolStr::from("take_two"),
+            args: vec![a, a],
+        },
+    );
+    caller.ret(entry, zero);
+    let caller_m = manual_materialized(caller.f);
+    let dup = MaterializedModule {
+        functions: vec![caller_m, callee_m],
+        calls: vec![MaterializedCall {
+            site: 0,
+            caller: 0,
+            callee: 1,
+            block: entry,
+            instruction: call_index,
+            args: vec![a, a],
+            result: None,
+            plan_result_slot: None,
+            arg_conventions: vec![Convention::Unique, Convention::Unique],
+            result_convention: Some(Convention::Value),
+            may_fail: ConstraintState::Known(false),
+            may_suspend: ConstraintState::Known(false),
+            host_interaction: false,
+            specialization: CallSpecialization::Unique {
+                params: vec![0, 1],
+                result_unique: false,
+                proof: SmolStr::from("duplicate forge"),
+            },
+            fallback: Some(FallbackPlan::rc(
+                FallbackReason::simple(FallbackCode::CallConvention),
+                Vec::new(),
+            )),
+        }],
+        stats: Default::default(),
+    };
+    let errors = verify_materialized_module(&dup).unwrap_err();
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.message.contains("transfers argument value")),
+        "{errors:?}"
+    );
+
+    // A borrowed callee parameter that drops or mutates the argument is refused.
+    let mut callee = B::new("bad_borrow_callee", Type::Int);
+    let a = callee.param(
+        "a",
+        array_facts(
+            Type::Int,
+            Some(Ownership::Shared),
+            layout.clone(),
+            Vec::new(),
+        ),
+    );
+    let centry = callee.f.entry;
+    callee.emit(centry, None, InstOp::Drop { value: a });
+    let zero = callee.c_int(centry, 0);
+    callee.ret(centry, zero);
+    let callee_m = manual_materialized(callee.f);
+    let mut caller = B::new("bad_borrow_caller", Type::Int);
+    let a = caller.param(
+        "a",
+        array_facts(
+            Type::Int,
+            Some(Ownership::Shared),
+            layout.clone(),
+            Vec::new(),
+        ),
+    );
+    let entry = caller.f.entry;
+    let zero = caller.c_int(entry, 0);
+    let call_index = caller.f.blocks[entry].insts.len();
+    caller.emit(
+        entry,
+        None,
+        InstOp::DirectCall {
+            callee: SmolStr::from("bad_borrow_callee"),
+            args: vec![a],
+        },
+    );
+    caller.ret(entry, zero);
+    let caller_m = manual_materialized(caller.f);
+    let bad_borrow = MaterializedModule {
+        functions: vec![caller_m, callee_m],
+        calls: vec![MaterializedCall {
+            site: 0,
+            caller: 0,
+            callee: 1,
+            block: entry,
+            instruction: call_index,
+            args: vec![a],
+            result: None,
+            plan_result_slot: None,
+            arg_conventions: vec![Convention::Borrowed],
+            result_convention: Some(Convention::Value),
+            may_fail: ConstraintState::Known(false),
+            may_suspend: ConstraintState::Known(false),
+            host_interaction: false,
+            specialization: CallSpecialization::Borrowed {
+                params: vec![0],
+                proof: SmolStr::from("forged borrow"),
+            },
+            fallback: Some(FallbackPlan::deopt(FallbackReason::simple(
+                FallbackCode::CallConvention,
+            ))),
+        }],
+        stats: Default::default(),
+    };
+    let errors = verify_materialized_module(&bad_borrow).unwrap_err();
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.message.contains("borrowed/region argument 0") && e.message.contains("Drop")),
+        "{errors:?}"
+    );
+    let emit_err = emit_low_module(&bad_borrow).unwrap_err();
+    assert_eq!(emit_err.kind, emela_codegen_c::LowCErrorKind::InvalidModule);
+    assert!(
+        emit_err.message.contains("borrowed/region argument"),
+        "{emit_err}"
+    );
+}
+
+#[test]
+fn direct_call_contract_refuses_borrowed_containers_and_owning_extractions_low_ssa_c() {
+    let layout = ArrayElementLayout::Word;
+    let array_ty = Type::Array(Box::new(Type::Int));
+    let outer_ty = Type::Array(Box::new(array_ty.clone()));
+    let record_ty = Type::Record(vec![array_ty.clone()]);
+    let sum_ty = Type::Sum(vec![vec![array_ty.clone()], vec![Type::Int]]);
+    let shared_array = || {
+        array_facts(
+            Type::Int,
+            Some(Ownership::Shared),
+            layout.clone(),
+            Vec::new(),
+        )
+    };
+
+    // RecordNew stores a borrowed alias (retains it) and the record escapes through Return.
+    let mut callee = B::new("borrow_record_new_return", record_ty.clone());
+    let a = callee.param("a", shared_array());
+    let c_entry = callee.f.entry;
+    let record_facts = base_facts(record_ty.clone(), Repr::InlineAggregate);
+    let record = callee.alloc("record", record_facts.clone());
+    callee.emit(c_entry, Some(record), InstOp::RecordNew { fields: vec![a] });
+    callee.ret(c_entry, record);
+    let mut caller = B::new("borrow_record_new_return_caller", Type::Int);
+    let ca = caller.param("x", shared_array());
+    let entry = caller.f.entry;
+    let call_result = caller.alloc("call_result", record_facts);
+    let call_index = caller.f.blocks[entry].insts.len();
+    caller.emit(
+        entry,
+        Some(call_result),
+        InstOp::DirectCall {
+            callee: SmolStr::from("borrow_record_new_return"),
+            args: vec![ca],
+        },
+    );
+    let zero = caller.c_int(entry, 0);
+    caller.ret(entry, zero);
+    let module = manual_call_module(
+        callee.f,
+        caller.f,
+        entry,
+        call_index,
+        vec![ca],
+        Some(call_result),
+        vec![Convention::Borrowed],
+        Convention::ReferenceCounted,
+    );
+    assert_module_rejected(
+        &module,
+        &["borrowed/region argument 0", "RecordNew", "Return"],
+    );
+
+    // ArrayFromList stores a borrowed alias and the array escapes through Return.
+    let mut callee = B::new("borrow_from_list_return", outer_ty.clone());
+    let a = callee.param("a", shared_array());
+    let c_entry = callee.f.entry;
+    let list_op = InstOp::ArrayFromList { elems: vec![a] };
+    let list_facts = result_facts(
+        &list_op,
+        outer_ty.clone(),
+        Repr::Ref,
+        Some(Ownership::Unique),
+        Some(layout.clone()),
+        vec![SizeFact {
+            relation: SizeRelation::Equal,
+            other: SizeTerm::Const(1),
+        }],
+    );
+    let list = callee.alloc("list", list_facts.clone());
+    callee.emit(c_entry, Some(list), list_op);
+    callee.ret(c_entry, list);
+    let mut caller = B::new("borrow_from_list_return_caller", Type::Int);
+    let ca = caller.param("x", shared_array());
+    let entry = caller.f.entry;
+    let call_result = caller.alloc("call_result", list_facts);
+    let call_index = caller.f.blocks[entry].insts.len();
+    caller.emit(
+        entry,
+        Some(call_result),
+        InstOp::DirectCall {
+            callee: SmolStr::from("borrow_from_list_return"),
+            args: vec![ca],
+        },
+    );
+    let zero = caller.c_int(entry, 0);
+    caller.ret(entry, zero);
+    let module = manual_call_module(
+        callee.f,
+        caller.f,
+        entry,
+        call_index,
+        vec![ca],
+        Some(call_result),
+        vec![Convention::Borrowed],
+        Convention::ReferenceCounted,
+    );
+    assert_module_rejected(&module, &["ArrayFromList", "Return"]);
+
+    // EnumNew stores a borrowed alias.
+    let mut callee = B::new("borrow_enum_new", Type::Int);
+    let a = callee.param("a", shared_array());
+    let c_entry = callee.f.entry;
+    let sum_facts = base_facts(sum_ty.clone(), Repr::Ref);
+    let sum = callee.alloc("sum", sum_facts);
+    callee.emit(
+        c_entry,
+        Some(sum),
+        InstOp::EnumNew {
+            variant: 0,
+            fields: vec![a],
+        },
+    );
+    let zero = callee.c_int(c_entry, 0);
+    callee.ret(c_entry, zero);
+    let mut caller = B::new("borrow_enum_new_caller", Type::Int);
+    let ca = caller.param("x", shared_array());
+    let entry = caller.f.entry;
+    let call_index = caller.f.blocks[entry].insts.len();
+    caller.emit(
+        entry,
+        None,
+        InstOp::DirectCall {
+            callee: SmolStr::from("borrow_enum_new"),
+            args: vec![ca],
+        },
+    );
+    let zero = caller.c_int(entry, 0);
+    caller.ret(entry, zero);
+    let module = manual_call_module(
+        callee.f,
+        caller.f,
+        entry,
+        call_index,
+        vec![ca],
+        None,
+        vec![Convention::Borrowed],
+        Convention::Value,
+    );
+    assert_module_rejected(&module, &["EnumNew"]);
+
+    // ArrayRepeat retains its repeated borrowed value.
+    let mut callee = B::new("borrow_array_repeat", Type::Int);
+    let a = callee.param("a", shared_array());
+    let c_entry = callee.f.entry;
+    let one = callee.c_int(c_entry, 1);
+    let _repeated = callee.array_repeat(c_entry, a, one, array_ty.clone(), layout.clone());
+    let zero = callee.c_int(c_entry, 0);
+    callee.ret(c_entry, zero);
+    let mut caller = B::new("borrow_array_repeat_caller", Type::Int);
+    let ca = caller.param("x", shared_array());
+    let entry = caller.f.entry;
+    let call_index = caller.f.blocks[entry].insts.len();
+    caller.emit(
+        entry,
+        None,
+        InstOp::DirectCall {
+            callee: SmolStr::from("borrow_array_repeat"),
+            args: vec![ca],
+        },
+    );
+    let zero = caller.c_int(entry, 0);
+    caller.ret(entry, zero);
+    let module = manual_call_module(
+        callee.f,
+        caller.f,
+        entry,
+        call_index,
+        vec![ca],
+        None,
+        vec![Convention::Borrowed],
+        Convention::Value,
+    );
+    assert_module_rejected(&module, &["ArrayRepeat"]);
+
+    // ArraySetCopy copies its array (reading and retaining nested elements).
+    let mut callee = B::new("borrow_array_set_copy_array", Type::Int);
+    let a = callee.param("a", shared_array());
+    let c_entry = callee.f.entry;
+    let zero = callee.c_int(c_entry, 0);
+    let len = callee.array_len(c_entry, a);
+    let bounds = callee.bin(c_entry, BinaryOp::Lt, zero, len);
+    let pass = callee.block("pass");
+    let fail = callee.defect_block("oob", DefectKind::IndexOutOfBounds);
+    callee.guard_br(
+        c_entry,
+        bounds,
+        Branch::new(pass, Vec::new()),
+        Branch::new(fail, Vec::new()),
+    );
+    let nine = callee.c_int(pass, 9);
+    let copy_op = InstOp::ArraySetCopy {
+        array: a,
+        index: zero,
+        value: nine,
+        bounds_guard: bounds,
+    };
+    let copy_facts = result_facts(
+        &copy_op,
+        array_ty.clone(),
+        Repr::Ref,
+        Some(Ownership::Unique),
+        Some(layout.clone()),
+        Vec::new(),
+    );
+    let copied = callee.alloc("copied", copy_facts);
+    callee.emit(pass, Some(copied), copy_op);
+    let result_zero = callee.c_int(pass, 0);
+    callee.ret(pass, result_zero);
+    let mut caller = B::new("borrow_array_set_copy_array_caller", Type::Int);
+    let ca = caller.param("x", shared_array());
+    let entry = caller.f.entry;
+    let call_index = caller.f.blocks[entry].insts.len();
+    caller.emit(
+        entry,
+        None,
+        InstOp::DirectCall {
+            callee: SmolStr::from("borrow_array_set_copy_array"),
+            args: vec![ca],
+        },
+    );
+    let zero = caller.c_int(entry, 0);
+    caller.ret(entry, zero);
+    let module = manual_call_module(
+        callee.f,
+        caller.f,
+        entry,
+        call_index,
+        vec![ca],
+        None,
+        vec![Convention::Borrowed],
+        Convention::Value,
+    );
+    assert_module_rejected(&module, &["ArraySetCopy array"]);
+
+    // ArraySetCopy retains its stored borrowed value.
+    let mut callee = B::new("borrow_array_set_copy_value", Type::Int);
+    let a = callee.param("a", shared_array());
+    let target = callee.param(
+        "target",
+        array_facts(
+            array_ty.clone(),
+            Some(Ownership::Shared),
+            layout.clone(),
+            Vec::new(),
+        ),
+    );
+    let c_entry = callee.f.entry;
+    let zero = callee.c_int(c_entry, 0);
+    let len = callee.array_len(c_entry, target);
+    let bounds = callee.bin(c_entry, BinaryOp::Lt, zero, len);
+    let pass = callee.block("pass");
+    let fail = callee.defect_block("oob", DefectKind::IndexOutOfBounds);
+    callee.guard_br(
+        c_entry,
+        bounds,
+        Branch::new(pass, Vec::new()),
+        Branch::new(fail, Vec::new()),
+    );
+    let copy_op = InstOp::ArraySetCopy {
+        array: target,
+        index: zero,
+        value: a,
+        bounds_guard: bounds,
+    };
+    let copy_facts = result_facts(
+        &copy_op,
+        outer_ty.clone(),
+        Repr::Ref,
+        Some(Ownership::Unique),
+        Some(layout.clone()),
+        Vec::new(),
+    );
+    let copied = callee.alloc("copied", copy_facts);
+    callee.emit(pass, Some(copied), copy_op);
+    let result_zero = callee.c_int(pass, 0);
+    callee.ret(pass, result_zero);
+    let mut caller = B::new("borrow_array_set_copy_value_caller", Type::Int);
+    let ca = caller.param("x", shared_array());
+    let target = caller.param(
+        "target",
+        array_facts(
+            array_ty.clone(),
+            Some(Ownership::Shared),
+            layout.clone(),
+            Vec::new(),
+        ),
+    );
+    let entry = caller.f.entry;
+    let call_index = caller.f.blocks[entry].insts.len();
+    caller.emit(
+        entry,
+        None,
+        InstOp::DirectCall {
+            callee: SmolStr::from("borrow_array_set_copy_value"),
+            args: vec![ca, target],
+        },
+    );
+    let zero = caller.c_int(entry, 0);
+    caller.ret(entry, zero);
+    let module = manual_call_module(
+        callee.f,
+        caller.f,
+        entry,
+        call_index,
+        vec![ca, target],
+        None,
+        vec![Convention::Borrowed, Convention::ReferenceCounted],
+        Convention::Value,
+    );
+    assert_module_rejected(&module, &["ArraySetCopy value"]);
+
+    // ArraySetUnique retains its stored borrowed value.
+    let mut callee = B::new("borrow_array_set_unique_value", Type::Int);
+    let a = callee.param("a", shared_array());
+    let target = callee.param(
+        "target",
+        array_facts(
+            array_ty.clone(),
+            Some(Ownership::Unique),
+            layout.clone(),
+            Vec::new(),
+        ),
+    );
+    let c_entry = callee.f.entry;
+    let zero = callee.c_int(c_entry, 0);
+    let len = callee.array_len(c_entry, target);
+    let bounds = callee.bin(c_entry, BinaryOp::Lt, zero, len);
+    let pass = callee.block("pass");
+    let fail = callee.defect_block("oob", DefectKind::IndexOutOfBounds);
+    callee.guard_br(
+        c_entry,
+        bounds,
+        Branch::new(pass, Vec::new()),
+        Branch::new(fail, Vec::new()),
+    );
+    let set_op = InstOp::ArraySetUnique {
+        array: target,
+        index: zero,
+        value: a,
+        bounds_guard: bounds,
+        unique_guard: None,
+    };
+    let set_facts = result_facts(
+        &set_op,
+        outer_ty.clone(),
+        Repr::Ref,
+        Some(Ownership::Unique),
+        Some(layout.clone()),
+        Vec::new(),
+    );
+    let set = callee.alloc("set", set_facts);
+    callee.emit(pass, Some(set), set_op);
+    let result_zero = callee.c_int(pass, 0);
+    callee.ret(pass, result_zero);
+    let mut caller = B::new("borrow_array_set_unique_value_caller", Type::Int);
+    let ca = caller.param("x", shared_array());
+    let target = caller.param(
+        "target",
+        array_facts(
+            array_ty.clone(),
+            Some(Ownership::Unique),
+            layout.clone(),
+            Vec::new(),
+        ),
+    );
+    let entry = caller.f.entry;
+    let call_index = caller.f.blocks[entry].insts.len();
+    caller.emit(
+        entry,
+        None,
+        InstOp::DirectCall {
+            callee: SmolStr::from("borrow_array_set_unique_value"),
+            args: vec![ca, target],
+        },
+    );
+    let zero = caller.c_int(entry, 0);
+    caller.ret(entry, zero);
+    let module = manual_call_module(
+        callee.f,
+        caller.f,
+        entry,
+        call_index,
+        vec![ca, target],
+        None,
+        vec![Convention::Borrowed, Convention::ReferenceCounted],
+        Convention::Value,
+    );
+    assert_module_rejected(&module, &["ArraySetUnique value"]);
+
+    // Owning RecordGet extraction retains the borrowed field.
+    let mut callee = B::new("borrow_record_get_owning", Type::Int);
+    let mut record_param_facts = base_facts(record_ty.clone(), Repr::InlineAggregate);
+    record_param_facts.ownership = Some(Ownership::Shared);
+    let r = callee.param("r", record_param_facts.clone());
+    let c_entry = callee.f.entry;
+    let field_facts = array_facts(
+        Type::Int,
+        Some(Ownership::Unique),
+        layout.clone(),
+        Vec::new(),
+    );
+    let field = callee.alloc("field", field_facts);
+    callee.emit(
+        c_entry,
+        Some(field),
+        InstOp::RecordGet { base: r, index: 0 },
+    );
+    let zero = callee.c_int(c_entry, 0);
+    callee.ret(c_entry, zero);
+    let mut caller = B::new("borrow_record_get_owning_caller", Type::Int);
+    let cr = caller.param("r", record_param_facts);
+    let entry = caller.f.entry;
+    let call_index = caller.f.blocks[entry].insts.len();
+    caller.emit(
+        entry,
+        None,
+        InstOp::DirectCall {
+            callee: SmolStr::from("borrow_record_get_owning"),
+            args: vec![cr],
+        },
+    );
+    let zero = caller.c_int(entry, 0);
+    caller.ret(entry, zero);
+    let module = manual_call_module(
+        callee.f,
+        caller.f,
+        entry,
+        call_index,
+        vec![cr],
+        None,
+        vec![Convention::Borrowed],
+        Convention::Value,
+    );
+    assert_module_rejected(&module, &["owning RecordGet extraction"]);
+
+    // Owning EnumField extraction retains the borrowed field.
+    let mut callee = B::new("borrow_enum_field_owning", Type::Int);
+    let mut sum_param_facts = base_facts(sum_ty.clone(), Repr::Ref);
+    sum_param_facts.ownership = Some(Ownership::Shared);
+    let sum_param = callee.param("s", sum_param_facts.clone());
+    let c_entry = callee.f.entry;
+    let field_facts = array_facts(
+        Type::Int,
+        Some(Ownership::Owned),
+        layout.clone(),
+        Vec::new(),
+    );
+    let field = callee.alloc("field", field_facts);
+    callee.emit(
+        c_entry,
+        Some(field),
+        InstOp::EnumField {
+            value: sum_param,
+            variant: 0,
+            index: 0,
+        },
+    );
+    let zero = callee.c_int(c_entry, 0);
+    callee.ret(c_entry, zero);
+    let mut caller = B::new("borrow_enum_field_owning_caller", Type::Int);
+    let cs = caller.param("s", sum_param_facts);
+    let entry = caller.f.entry;
+    let call_index = caller.f.blocks[entry].insts.len();
+    caller.emit(
+        entry,
+        None,
+        InstOp::DirectCall {
+            callee: SmolStr::from("borrow_enum_field_owning"),
+            args: vec![cs],
+        },
+    );
+    let zero = caller.c_int(entry, 0);
+    caller.ret(entry, zero);
+    let module = manual_call_module(
+        callee.f,
+        caller.f,
+        entry,
+        call_index,
+        vec![cs],
+        None,
+        vec![Convention::Borrowed],
+        Convention::Value,
+    );
+    assert_module_rejected(&module, &["owning EnumField extraction"]);
+
+    // Owning ArrayGet extraction retains the borrowed element.
+    let mut callee = B::new("borrow_array_get_owning", Type::Int);
+    let a = callee.param(
+        "a",
+        array_facts(
+            array_ty.clone(),
+            Some(Ownership::Shared),
+            layout.clone(),
+            Vec::new(),
+        ),
+    );
+    let c_entry = callee.f.entry;
+    let zero = callee.c_int(c_entry, 0);
+    let len = callee.array_len(c_entry, a);
+    let bounds = callee.bin(c_entry, BinaryOp::Lt, zero, len);
+    let pass = callee.block("pass");
+    let fail = callee.defect_block("oob", DefectKind::IndexOutOfBounds);
+    callee.guard_br(
+        c_entry,
+        bounds,
+        Branch::new(pass, Vec::new()),
+        Branch::new(fail, Vec::new()),
+    );
+    let get_op = InstOp::ArrayGet {
+        array: a,
+        index: zero,
+        guard: bounds,
+    };
+    let elem_facts = result_facts(
+        &get_op,
+        array_ty.clone(),
+        Repr::Ref,
+        Some(Ownership::Shared),
+        Some(layout.clone()),
+        Vec::new(),
+    );
+    let elem = callee.alloc("elem", elem_facts);
+    callee.emit(pass, Some(elem), get_op);
+    let result_zero = callee.c_int(pass, 0);
+    callee.ret(pass, result_zero);
+    let mut caller = B::new("borrow_array_get_owning_caller", Type::Int);
+    let ca = caller.param(
+        "x",
+        array_facts(
+            array_ty.clone(),
+            Some(Ownership::Shared),
+            layout.clone(),
+            Vec::new(),
+        ),
+    );
+    let entry = caller.f.entry;
+    let call_index = caller.f.blocks[entry].insts.len();
+    caller.emit(
+        entry,
+        None,
+        InstOp::DirectCall {
+            callee: SmolStr::from("borrow_array_get_owning"),
+            args: vec![ca],
+        },
+    );
+    let zero = caller.c_int(entry, 0);
+    caller.ret(entry, zero);
+    let module = manual_call_module(
+        callee.f,
+        caller.f,
+        entry,
+        call_index,
+        vec![ca],
+        None,
+        vec![Convention::Borrowed],
+        Convention::Value,
+    );
+    assert_module_rejected(&module, &["owning ArrayGet extraction"]);
+
+    // Owning ArrayGetProven extraction retains the borrowed element.
+    let mut callee = B::new("borrow_array_get_proven_owning", Type::Int);
+    let a = callee.param(
+        "a",
+        array_facts(
+            array_ty.clone(),
+            Some(Ownership::Shared),
+            layout.clone(),
+            vec![SizeFact {
+                relation: SizeRelation::Equal,
+                other: SizeTerm::Const(1),
+            }],
+        ),
+    );
+    let c_entry = callee.f.entry;
+    let mut index_facts = int_facts();
+    index_facts.range = Some(IntRange { lo: 0, hi: 0 });
+    let index = callee.alloc("index", index_facts);
+    callee.emit(c_entry, Some(index), InstOp::Const(Const::Int(0)));
+    let get_op = InstOp::ArrayGetProven { array: a, index };
+    let elem_facts = result_facts(
+        &get_op,
+        array_ty.clone(),
+        Repr::Ref,
+        Some(Ownership::Unique),
+        Some(layout.clone()),
+        Vec::new(),
+    );
+    let elem = callee.alloc("elem", elem_facts);
+    callee.emit(c_entry, Some(elem), get_op);
+    let zero = callee.c_int(c_entry, 0);
+    callee.ret(c_entry, zero);
+    let mut caller = B::new("borrow_array_get_proven_owning_caller", Type::Int);
+    let ca = caller.param(
+        "x",
+        array_facts(
+            array_ty.clone(),
+            Some(Ownership::Shared),
+            layout.clone(),
+            Vec::new(),
+        ),
+    );
+    let entry = caller.f.entry;
+    let call_index = caller.f.blocks[entry].insts.len();
+    caller.emit(
+        entry,
+        None,
+        InstOp::DirectCall {
+            callee: SmolStr::from("borrow_array_get_proven_owning"),
+            args: vec![ca],
+        },
+    );
+    let zero = caller.c_int(entry, 0);
+    caller.ret(entry, zero);
+    let module = manual_call_module(
+        callee.f,
+        caller.f,
+        entry,
+        call_index,
+        vec![ca],
+        None,
+        vec![Convention::Borrowed],
+        Convention::Value,
+    );
+    assert_module_rejected(&module, &["owning ArrayGet extraction"]);
+
+    // Fail escapes a borrowed error alias.
+    let mut callee = B::new("borrow_fail_alias", Type::Int);
+    let mut error_facts = base_facts(Type::Error, Repr::Ref);
+    error_facts.ownership = Some(Ownership::Shared);
+    let error = callee.param("e", error_facts.clone());
+    let c_entry = callee.f.entry;
+    let order = callee.token();
+    callee.term(c_entry, Terminator::Fail { error, order });
+    let mut caller = B::new("borrow_fail_alias_caller", Type::Int);
+    let ce = caller.param("e", error_facts);
+    let entry = caller.f.entry;
+    let call_index = caller.f.blocks[entry].insts.len();
+    caller.emit(
+        entry,
+        None,
+        InstOp::DirectCall {
+            callee: SmolStr::from("borrow_fail_alias"),
+            args: vec![ce],
+        },
+    );
+    let zero = caller.c_int(entry, 0);
+    caller.ret(entry, zero);
+    let module = manual_call_module(
+        callee.f,
+        caller.f,
+        entry,
+        call_index,
+        vec![ce],
+        None,
+        vec![Convention::Borrowed],
+        Convention::Value,
+    );
+    assert_module_rejected(&module, &["Fail"]);
+
+    // Region convention applies the same read-only container rejection.
+    let mut callee = B::new("region_record_new", Type::Int);
+    let region = callee
+        .f
+        .add_region(SmolStr::from("callee_region"), RegionKind::Function);
+    let a = callee.param("a", shared_array());
+    let c_entry = callee.f.entry;
+    let sum_facts = base_facts(sum_ty.clone(), Repr::Ref);
+    let sum = callee.alloc("sum", sum_facts);
+    callee.emit(
+        c_entry,
+        Some(sum),
+        InstOp::EnumNew {
+            variant: 0,
+            fields: vec![a],
+        },
+    );
+    let zero = callee.c_int(c_entry, 0);
+    callee.ret(c_entry, zero);
+    let mut caller = B::new("region_record_new_caller", Type::Int);
+    let ca = caller.param("x", shared_array());
+    let entry = caller.f.entry;
+    let call_index = caller.f.blocks[entry].insts.len();
+    caller.emit(
+        entry,
+        None,
+        InstOp::DirectCall {
+            callee: SmolStr::from("region_record_new"),
+            args: vec![ca],
+        },
+    );
+    let zero = caller.c_int(entry, 0);
+    caller.ret(entry, zero);
+    let module = manual_call_module(
+        callee.f,
+        caller.f,
+        entry,
+        call_index,
+        vec![ca],
+        None,
+        vec![Convention::Region(region)],
+        Convention::Value,
+    );
+    assert_module_rejected(&module, &["borrowed/region argument 0", "EnumNew"]);
+
+    // Read-only uses of a borrowed record (branch forwarding, non-owning extraction, length)
+    // remain valid and execute identically in emitted C and the reference evaluator.
+    let good_record_ty = Type::Record(vec![array_ty.clone(), Type::Int]);
+    let mut good_param_facts = base_facts(good_record_ty.clone(), Repr::InlineAggregate);
+    good_param_facts.ownership = Some(Ownership::Shared);
+    let mut callee = B::new("borrow_readonly_ok", Type::Int);
+    let r = callee.param("r", good_param_facts.clone());
+    let c_entry = callee.f.entry;
+    let after = callee.block("after");
+    let p = callee.block_param(after, "p", good_param_facts.clone());
+    callee.br(c_entry, after, vec![r]);
+    let field_op = InstOp::RecordGet { base: p, index: 0 };
+    let field_facts = result_facts(
+        &field_op,
+        array_ty.clone(),
+        Repr::Ref,
+        Some(Ownership::Borrowed),
+        Some(layout.clone()),
+        Vec::new(),
+    );
+    let field = callee.alloc("field", field_facts);
+    callee.emit(after, Some(field), field_op);
+    let len = callee.array_len(after, field);
+    callee.ret(after, len);
+    let mut caller = B::new("borrow_readonly_ok_caller", Type::Int);
+    let cr = caller.param("r", good_param_facts);
+    let entry = caller.f.entry;
+    let len_slot = caller.alloc("len_slot", int_facts());
+    let call_index = caller.f.blocks[entry].insts.len();
+    caller.emit(
+        entry,
+        Some(len_slot),
+        InstOp::DirectCall {
+            callee: SmolStr::from("borrow_readonly_ok"),
+            args: vec![cr],
+        },
+    );
+    caller.ret(entry, len_slot);
+    let module = manual_call_module(
+        callee.f,
+        caller.f,
+        entry,
+        call_index,
+        vec![cr],
+        Some(len_slot),
+        vec![Convention::Borrowed],
+        Convention::Value,
+    );
+    verify_materialized_module(&module).expect("read-only borrowed uses verify");
+    emit_low_module(&module).expect("read-only borrowed uses emit C");
+    let output = assert_low_module_matches_eval(
+        &module,
+        0,
+        &[EvalValue::Record(vec![
+            int_array([1, 2, 3]),
+            EvalValue::Int(7),
+        ])],
+        10_000,
+        "borrow_readonly_ok",
+    );
+    assert_eq!(parse_returned_value(&output), EvalValue::Int(3));
+}
+
+#[test]
+fn direct_call_contract_refuses_unique_transfers_through_branch_and_conversion_aliases_low_ssa_c() {
+    let layout = ArrayElementLayout::Word;
+    let unique_array = || {
+        array_facts(
+            Type::Int,
+            Some(Ownership::Unique),
+            layout.clone(),
+            Vec::new(),
+        )
+    };
+
+    let mut callee = B::new("unique_drop_one", Type::Int);
+    let a = callee.param("a", unique_array());
+    let entry = callee.f.entry;
+    callee.emit(entry, None, InstOp::Drop { value: a });
+    let zero = callee.c_int(entry, 0);
+    callee.ret(entry, zero);
+
+    // Branching a token into a block parameter and transferring the parameter must still reject
+    // a later use of the original value.
+    let mut caller = B::new("unique_branch_post_use", Type::Int);
+    let a = caller.param("a", unique_array());
+    let entry = caller.f.entry;
+    let after = caller.block("after");
+    let p = caller.block_param(after, "p", unique_array());
+    caller.br(entry, after, vec![a]);
+    let call_index = caller.f.blocks[after].insts.len();
+    caller.emit(
+        after,
+        None,
+        InstOp::DirectCall {
+            callee: SmolStr::from("unique_drop_one"),
+            args: vec![p],
+        },
+    );
+    let len = caller.array_len(after, a);
+    caller.ret(after, len);
+    let module = manual_call_module(
+        callee.f.clone(),
+        caller.f,
+        after,
+        call_index,
+        vec![p],
+        None,
+        vec![Convention::Unique],
+        Convention::Value,
+    );
+    assert_module_rejected(&module, &["unique call transfer is followed by a use"]);
+
+    // Branching the same token into two block parameters and transferring both is a duplicate
+    // transfer even though the two argument ValueIds differ.
+    let mut callee_two = B::new("unique_drop_two", Type::Int);
+    let ca = callee_two.param("a", unique_array());
+    let cb = callee_two.param("b", unique_array());
+    let centry = callee_two.f.entry;
+    callee_two.emit(centry, None, InstOp::Drop { value: ca });
+    callee_two.emit(centry, None, InstOp::Drop { value: cb });
+    let zero = callee_two.c_int(centry, 0);
+    callee_two.ret(centry, zero);
+    let mut caller = B::new("unique_duplicate_branch_args", Type::Int);
+    let a = caller.param("a", unique_array());
+    let entry = caller.f.entry;
+    let after = caller.block("after");
+    let p = caller.block_param(after, "p", unique_array());
+    let q = caller.block_param(after, "q", unique_array());
+    caller.br(entry, after, vec![a, a]);
+    let call_index = caller.f.blocks[after].insts.len();
+    caller.emit(
+        after,
+        None,
+        InstOp::DirectCall {
+            callee: SmolStr::from("unique_drop_two"),
+            args: vec![p, q],
+        },
+    );
+    let zero = caller.c_int(after, 0);
+    caller.ret(after, zero);
+    let module = manual_call_module(
+        callee_two.f,
+        caller.f,
+        after,
+        call_index,
+        vec![p, q],
+        None,
+        vec![Convention::Unique, Convention::Unique],
+        Convention::Value,
+    );
+    assert_module_rejected(&module, &["transfers argument value", "more than once"]);
+
+    // Transferring a ReprConvert result must reject a later use of the conversion source.
+    let mut caller = B::new("unique_reverse_conversion", Type::Int);
+    let a = caller.param("a", unique_array());
+    let entry = caller.f.entry;
+    let mut converted_facts = caller.f.values[a].facts.clone();
+    converted_facts.repr = Repr::Box;
+    converted_facts.provenance = Provenance::Derived {
+        rule: SmolStr::from("test-box"),
+        sources: vec![a],
+    };
+    let converted = caller.alloc("converted", converted_facts);
+    caller.emit(
+        entry,
+        Some(converted),
+        InstOp::ReprConvert {
+            value: a,
+            to: Repr::Box,
+            kind: ConversionKind::Box,
+        },
+    );
+    let call_index = caller.f.blocks[entry].insts.len();
+    caller.emit(
+        entry,
+        None,
+        InstOp::DirectCall {
+            callee: SmolStr::from("unique_drop_one"),
+            args: vec![converted],
+        },
+    );
+    let len = caller.array_len(entry, a);
+    caller.ret(entry, len);
+    let module = manual_call_module(
+        callee.f.clone(),
+        caller.f,
+        entry,
+        call_index,
+        vec![converted],
+        None,
+        vec![Convention::Unique],
+        Convention::Value,
+    );
+    assert_module_rejected(&module, &["unique call transfer is followed by a use"]);
+
+    // A valid branch forwarding with a Unique transfer and no post-transfer use verifies and
+    // executes identically in emitted C and the convention-aware evaluator.
+    let mut caller = B::new("unique_branch_valid", Type::Int);
+    let a = caller.param("a", unique_array());
+    let entry = caller.f.entry;
+    let after = caller.block("after");
+    let p = caller.block_param(after, "p", unique_array());
+    caller.br(entry, after, vec![a]);
+    let call_index = caller.f.blocks[after].insts.len();
+    caller.emit(
+        after,
+        None,
+        InstOp::DirectCall {
+            callee: SmolStr::from("unique_drop_one"),
+            args: vec![p],
+        },
+    );
+    let zero = caller.c_int(after, 0);
+    caller.ret(after, zero);
+    let module = manual_call_module(
+        callee.f,
+        caller.f,
+        after,
+        call_index,
+        vec![p],
+        None,
+        vec![Convention::Unique],
+        Convention::Value,
+    );
+    verify_materialized_module(&module).expect("valid branch-forwarded unique transfer verifies");
+    let c_module = emit_low_module(&module).expect("valid branch-forwarded unique transfer emits");
+    assert_eq!(c_module.stats.functions[0].call_boundary_copies, 0);
+    assert_eq!(c_module.stats.functions[0].loop_call_boundary_copies, 0);
+    let output = assert_low_module_matches_eval(
+        &module,
+        0,
+        &[int_array([1, 2, 3])],
+        10_000,
+        "unique_branch_valid",
+    );
+    assert_eq!(parse_returned_value(&output), EvalValue::Int(0));
+}
+
+#[test]
+fn direct_call_contract_checks_resultless_heap_results_low_ssa_c() {
+    let layout = ArrayElementLayout::Word;
+
+    // Heap-bearing results cannot be discarded by a resultless Value or Unique call.
+    let array_ty = Type::Array(Box::new(Type::Int));
+    let mut heap_callee = B::new("resultless_heap_callee", array_ty.clone());
+    let entry = heap_callee.f.entry;
+    let zero = heap_callee.c_int(entry, 0);
+    let one = heap_callee.c_int(entry, 1);
+    let array = heap_callee.array_repeat(entry, zero, one, Type::Int, layout);
+    heap_callee.ret(entry, array);
+    for convention in [Convention::Value, Convention::Unique] {
+        let mut caller = B::new("resultless_heap_caller", Type::Int);
+        let entry = caller.f.entry;
+        let call_index = caller.f.blocks[entry].insts.len();
+        caller.emit(
+            entry,
+            None,
+            InstOp::DirectCall {
+                callee: SmolStr::from("resultless_heap_callee"),
+                args: Vec::new(),
+            },
+        );
+        let result = caller.c_int(entry, 0);
+        caller.ret(entry, result);
+        let module = manual_call_module(
+            heap_callee.f.clone(),
+            caller.f,
+            entry,
+            call_index,
+            Vec::new(),
+            None,
+            Vec::new(),
+            convention,
+        );
+        assert_module_rejected(
+            &module,
+            &[if convention == Convention::Value {
+                "resultless call with value convention cannot discard heap-bearing"
+            } else {
+                "resultless call with unique convention cannot discard heap-bearing"
+            }],
+        );
+    }
+
+    // Scalar resultless Value/Unique calls remain valid.
+    let mut scalar_callee = B::new("resultless_scalar_callee", Type::Int);
+    let entry = scalar_callee.f.entry;
+    let seven = scalar_callee.c_int(entry, 7);
+    scalar_callee.ret(entry, seven);
+    for convention in [Convention::Value, Convention::Unique] {
+        let mut caller = B::new("resultless_scalar_caller", Type::Int);
+        let entry = caller.f.entry;
+        let call_index = caller.f.blocks[entry].insts.len();
+        caller.emit(
+            entry,
+            None,
+            InstOp::DirectCall {
+                callee: SmolStr::from("resultless_scalar_callee"),
+                args: Vec::new(),
+            },
+        );
+        let result = caller.c_int(entry, 42);
+        caller.ret(entry, result);
+        let module = manual_call_module(
+            scalar_callee.f.clone(),
+            caller.f,
+            entry,
+            call_index,
+            Vec::new(),
+            None,
+            Vec::new(),
+            convention,
+        );
+        verify_materialized_module(&module).expect("scalar resultless call verifies");
+        let c_module = emit_low_module(&module).expect("scalar resultless call emits C");
+        assert_eq!(c_module.stats.functions[0].direct_calls, 1);
+        assert_eq!(c_module.stats.functions[0].call_boundary_copies, 0);
+        let label = if convention == Convention::Value {
+            "resultless_scalar_value"
+        } else {
+            "resultless_scalar_unique"
+        };
+        let output = assert_low_module_matches_eval(&module, 0, &[], 10_000, label);
+        assert_eq!(parse_returned_value(&output), EvalValue::Int(42));
+    }
+
+    // Inline aggregate resultless Value/Unique calls remain valid.
+    let inline_ty = Type::Record(vec![Type::Int, Type::Int]);
+    let mut inline_callee = B::new("resultless_inline_callee", inline_ty.clone());
+    let entry = inline_callee.f.entry;
+    let first = inline_callee.c_int(entry, 1);
+    let second = inline_callee.c_int(entry, 2);
+    let inline_facts = base_facts(inline_ty.clone(), Repr::InlineAggregate);
+    let inline = inline_callee.alloc("inline", inline_facts);
+    inline_callee.emit(
+        entry,
+        Some(inline),
+        InstOp::RecordNew {
+            fields: vec![first, second],
+        },
+    );
+    inline_callee.ret(entry, inline);
+    for convention in [Convention::Value, Convention::Unique] {
+        let mut caller = B::new("resultless_inline_caller", Type::Int);
+        let entry = caller.f.entry;
+        let call_index = caller.f.blocks[entry].insts.len();
+        caller.emit(
+            entry,
+            None,
+            InstOp::DirectCall {
+                callee: SmolStr::from("resultless_inline_callee"),
+                args: Vec::new(),
+            },
+        );
+        let result = caller.c_int(entry, 0);
+        caller.ret(entry, result);
+        let module = manual_call_module(
+            inline_callee.f.clone(),
+            caller.f,
+            entry,
+            call_index,
+            Vec::new(),
+            None,
+            Vec::new(),
+            convention,
+        );
+        verify_materialized_module(&module).expect("inline resultless call verifies");
+        let label = if convention == Convention::Value {
+            "resultless_inline_value"
+        } else {
+            "resultless_inline_unique"
+        };
+        let output = assert_low_module_matches_eval(&module, 0, &[], 10_000, label);
+        assert_eq!(parse_returned_value(&output), EvalValue::Int(0));
+    }
+}
+
+#[test]
+fn direct_call_boundary_copy_record_sum_and_string_low_ssa_c() {
+    let layout = ArrayElementLayout::Word;
+    let array_ty = Type::Array(Box::new(Type::Int));
+    let record_ty = Type::Record(vec![array_ty.clone(), Type::Int]);
+    let sum_ty = Type::Sum(vec![vec![array_ty.clone()], vec![Type::Int]]);
+
+    let build_record_module = |convention: Convention| -> MaterializedModule {
+        let mut callee = B::new("record_copy_callee", array_ty.clone());
+        let mut record_param_facts = base_facts(record_ty.clone(), Repr::InlineAggregate);
+        record_param_facts.ownership = Some(Ownership::Unique);
+        let r = callee.param("r", record_param_facts.clone());
+        let centry = callee.f.entry;
+        let field_op = InstOp::RecordGet { base: r, index: 0 };
+        let field_facts = result_facts(
+            &field_op,
+            array_ty.clone(),
+            Repr::Ref,
+            Some(Ownership::Unique),
+            Some(layout.clone()),
+            Vec::new(),
+        );
+        let field = callee.alloc("field", field_facts);
+        callee.emit(centry, Some(field), field_op);
+        callee.ret(centry, field);
+
+        let mut caller = B::new("record_copy_caller", array_ty.clone());
+        let r = caller.param("r", record_param_facts);
+        let entry = caller.f.entry;
+        let call_result_facts = array_facts(
+            Type::Int,
+            Some(Ownership::Unique),
+            layout.clone(),
+            Vec::new(),
+        );
+        let call_result = caller.alloc("call_result", call_result_facts);
+        let call_index = caller.f.blocks[entry].insts.len();
+        caller.emit(
+            entry,
+            Some(call_result),
+            InstOp::DirectCall {
+                callee: SmolStr::from("record_copy_callee"),
+                args: vec![r],
+            },
+        );
+        let field_op = InstOp::RecordGet { base: r, index: 0 };
+        let field_facts = result_facts(
+            &field_op,
+            array_ty.clone(),
+            Repr::Ref,
+            Some(Ownership::Borrowed),
+            Some(layout.clone()),
+            Vec::new(),
+        );
+        let field = caller.alloc("field", field_facts);
+        caller.emit(entry, Some(field), field_op);
+        let probe_op = InstOp::OwnershipUnique { value: field };
+        let probe = caller.alloc(
+            "probe",
+            result_facts(
+                &probe_op,
+                Type::Bool,
+                Repr::Scalar(Scalar::I32),
+                None,
+                None,
+                Vec::new(),
+            ),
+        );
+        caller.emit(entry, Some(probe), probe_op);
+        let good = caller.block("good");
+        let bad = caller.defect_block("owner_lost", DefectKind::OwnershipViolation);
+        caller.guard_br(
+            entry,
+            probe,
+            Branch::new(good, Vec::new()),
+            Branch::new(bad, Vec::new()),
+        );
+        caller.ret(good, field);
+        manual_call_module(
+            callee.f,
+            caller.f,
+            entry,
+            call_index,
+            vec![r],
+            Some(call_result),
+            vec![convention],
+            Convention::ReferenceCounted,
+        )
+    };
+
+    let build_sum_module = |convention: Convention| -> MaterializedModule {
+        let mut callee = B::new("sum_copy_callee", array_ty.clone());
+        let mut sum_param_facts = base_facts(sum_ty.clone(), Repr::Ref);
+        sum_param_facts.ownership = Some(Ownership::Unique);
+        let s = callee.param("s", sum_param_facts.clone());
+        let centry = callee.f.entry;
+        let field_op = InstOp::EnumField {
+            value: s,
+            variant: 0,
+            index: 0,
+        };
+        let field_facts = result_facts(
+            &field_op,
+            array_ty.clone(),
+            Repr::Ref,
+            Some(Ownership::Unique),
+            Some(layout.clone()),
+            Vec::new(),
+        );
+        let field = callee.alloc("field", field_facts);
+        callee.emit(centry, Some(field), field_op);
+        callee.ret(centry, field);
+
+        let mut caller = B::new("sum_copy_caller", array_ty.clone());
+        let s = caller.param("s", sum_param_facts);
+        let entry = caller.f.entry;
+        let call_result_facts = array_facts(
+            Type::Int,
+            Some(Ownership::Unique),
+            layout.clone(),
+            Vec::new(),
+        );
+        let call_result = caller.alloc("call_result", call_result_facts);
+        let call_index = caller.f.blocks[entry].insts.len();
+        caller.emit(
+            entry,
+            Some(call_result),
+            InstOp::DirectCall {
+                callee: SmolStr::from("sum_copy_callee"),
+                args: vec![s],
+            },
+        );
+        let field_op = InstOp::EnumField {
+            value: s,
+            variant: 0,
+            index: 0,
+        };
+        let field_facts = result_facts(
+            &field_op,
+            array_ty.clone(),
+            Repr::Ref,
+            Some(Ownership::Borrowed),
+            Some(layout.clone()),
+            Vec::new(),
+        );
+        let field = caller.alloc("field", field_facts);
+        caller.emit(entry, Some(field), field_op);
+        let probe_op = InstOp::OwnershipUnique { value: field };
+        let probe = caller.alloc(
+            "probe",
+            result_facts(
+                &probe_op,
+                Type::Bool,
+                Repr::Scalar(Scalar::I32),
+                None,
+                None,
+                Vec::new(),
+            ),
+        );
+        caller.emit(entry, Some(probe), probe_op);
+        let good = caller.block("good");
+        let bad = caller.defect_block("owner_lost", DefectKind::OwnershipViolation);
+        caller.guard_br(
+            entry,
+            probe,
+            Branch::new(good, Vec::new()),
+            Branch::new(bad, Vec::new()),
+        );
+        caller.ret(good, field);
+        manual_call_module(
+            callee.f,
+            caller.f,
+            entry,
+            call_index,
+            vec![s],
+            Some(call_result),
+            vec![convention],
+            Convention::ReferenceCounted,
+        )
+    };
+
+    let build_string_module = |convention: Convention| -> MaterializedModule {
+        let mut callee = B::new("string_copy_callee", Type::String);
+        let s = callee.param("s", string_facts());
+        let centry = callee.f.entry;
+        let suffix_facts = base_facts(Type::String, Repr::Ref);
+        let suffix = callee.alloc("suffix", suffix_facts);
+        callee.emit(
+            centry,
+            Some(suffix),
+            InstOp::Const(Const::String(SmolStr::from("!"))),
+        );
+        let append_op = InstOp::StringAppend {
+            lhs: s,
+            rhs: suffix,
+        };
+        let append_facts = result_facts(
+            &append_op,
+            Type::String,
+            Repr::Ref,
+            Some(Ownership::Unique),
+            None,
+            Vec::new(),
+        );
+        let appended = callee.alloc("appended", append_facts);
+        callee.emit(centry, Some(appended), append_op);
+        callee.ret(centry, appended);
+
+        let pair_ty = Type::Record(vec![Type::String, Type::String]);
+        let mut caller = B::new("string_copy_caller", pair_ty.clone());
+        let orig = caller.param("orig", string_facts());
+        let entry = caller.f.entry;
+        let mut result_facts = string_facts();
+        result_facts.ownership = Some(Ownership::Unique);
+        let result = caller.alloc("result", result_facts);
+        let call_index = caller.f.blocks[entry].insts.len();
+        caller.emit(
+            entry,
+            Some(result),
+            InstOp::DirectCall {
+                callee: SmolStr::from("string_copy_callee"),
+                args: vec![orig],
+            },
+        );
+        let pair_facts = base_facts(pair_ty, Repr::InlineAggregate);
+        let pair = caller.alloc("pair", pair_facts);
+        caller.emit(
+            entry,
+            Some(pair),
+            InstOp::RecordNew {
+                fields: vec![result, orig],
+            },
+        );
+        caller.ret(entry, pair);
+        manual_call_module(
+            callee.f,
+            caller.f,
+            entry,
+            call_index,
+            vec![orig],
+            Some(result),
+            vec![convention],
+            Convention::Unique,
+        )
+    };
+
+    for (convention, label) in [
+        (Convention::ReferenceCounted, "rc"),
+        (Convention::Deopt, "deopt"),
+    ] {
+        let module = build_record_module(convention);
+        verify_materialized_module(&module).expect("record boundary copy module verifies");
+        let c_module = emit_low_module(&module).expect("record boundary copy module emits C");
+        assert_eq!(c_module.stats.functions[0].call_boundary_copies, 1);
+        assert_eq!(c_module.stats.functions[0].loop_call_boundary_copies, 0);
+        let output = assert_low_module_matches_eval(
+            &module,
+            0,
+            &[nested_record_with_array(&[1, 2, 3], 7)],
+            10_000,
+            &format!("record_copy_{label}"),
+        );
+        assert_eq!(
+            parse_returned_value(&output),
+            int_array([1, 2, 3]),
+            "record boundary copy ({label}) must isolate the callee owning extraction"
+        );
+
+        let module = build_sum_module(convention);
+        verify_materialized_module(&module).expect("sum boundary copy module verifies");
+        let c_module = emit_low_module(&module).expect("sum boundary copy module emits C");
+        assert_eq!(c_module.stats.functions[0].call_boundary_copies, 1);
+        assert_eq!(c_module.stats.functions[0].loop_call_boundary_copies, 0);
+        let output = assert_low_module_matches_eval(
+            &module,
+            0,
+            &[EvalValue::Sum {
+                variant: 0,
+                fields: vec![int_array([1, 2, 3])],
+            }],
+            10_000,
+            &format!("sum_copy_{label}"),
+        );
+        assert_eq!(
+            parse_returned_value(&output),
+            int_array([1, 2, 3]),
+            "sum boundary copy ({label}) must isolate the callee owning extraction"
+        );
+
+        let module = build_string_module(convention);
+        verify_materialized_module(&module).expect("string boundary copy module verifies");
+        let c_module = emit_low_module(&module).expect("string boundary copy module emits C");
+        assert_eq!(c_module.stats.functions[0].call_boundary_copies, 1);
+        assert_eq!(c_module.stats.functions[0].loop_call_boundary_copies, 0);
+        let output = assert_low_module_matches_eval(
+            &module,
+            0,
+            &[EvalValue::String("abc".to_owned())],
+            10_000,
+            &format!("string_copy_{label}"),
+        );
+        assert_eq!(
+            parse_returned_value(&output),
+            EvalValue::Record(vec![
+                EvalValue::String("abc!".to_owned()),
+                EvalValue::String("abc".to_owned()),
+            ]),
+            "string boundary copy ({label}) must return the appended copy and keep the original"
+        );
+    }
+}
+
+#[test]
+fn direct_call_loop_boundary_copy_stats_low_ssa_c() {
+    let layout = ArrayElementLayout::Word;
+    let mut callee = B::new("loop_copy_callee", Type::Int);
+    let a = callee.param(
+        "a",
+        array_facts(
+            Type::Int,
+            Some(Ownership::Shared),
+            layout.clone(),
+            Vec::new(),
+        ),
+    );
+    let centry = callee.f.entry;
+    let len = callee.array_len(centry, a);
+    callee.ret(centry, len);
+
+    let mut caller = B::new("loop_copy_caller", Type::Int);
+    let arr = caller.param(
+        "arr",
+        array_facts(
+            Type::Int,
+            Some(Ownership::Shared),
+            layout.clone(),
+            Vec::new(),
+        ),
+    );
+    let entry = caller.f.entry;
+    let zero = caller.c_int(entry, 0);
+    let one = caller.c_int(entry, 1);
+    let header = caller.block("header");
+    let header_n = caller.block_param(header, "n", int_facts());
+    caller.br(entry, header, vec![one]);
+    let cond = caller.bin(header, BinaryOp::Gt, header_n, zero);
+    let body = caller.block("body");
+    let exit = caller.block("exit");
+    caller.term(
+        header,
+        Terminator::CondBr {
+            cond,
+            then_branch: Branch::new(body, Vec::new()),
+            else_branch: Branch::new(exit, Vec::new()),
+        },
+    );
+    let next = caller.bin(body, BinaryOp::Sub, header_n, one);
+    let call_index = caller.f.blocks[body].insts.len();
+    caller.emit(
+        body,
+        None,
+        InstOp::DirectCall {
+            callee: SmolStr::from("loop_copy_callee"),
+            args: vec![arr],
+        },
+    );
+    caller.br(body, header, vec![next]);
+    caller.ret(exit, zero);
+    let module = manual_call_module(
+        callee.f,
+        caller.f,
+        body,
+        call_index,
+        vec![arr],
+        None,
+        vec![Convention::ReferenceCounted],
+        Convention::Value,
+    );
+    verify_materialized_module(&module).expect("loop boundary copy module verifies");
+    let c_module = emit_low_module(&module).expect("loop boundary copy module emits C");
+    let stats = c_module.stats.functions[0];
+    assert_eq!(stats.direct_calls, 1);
+    assert_eq!(stats.loop_direct_calls, 1);
+    assert_eq!(stats.call_boundary_copies, 1);
+    assert_eq!(stats.loop_call_boundary_copies, 1);
+    let output = assert_low_module_matches_eval(
+        &module,
+        0,
+        &[int_array([1, 2, 3])],
+        10_000,
+        "loop_boundary_copy",
+    );
+    assert_eq!(parse_returned_value(&output), EvalValue::Int(0));
+}
+
+#[test]
+fn recursive_region_frame_reset_low_ssa_c_matches_evaluator() {
+    let layout = ArrayElementLayout::Word;
+    let mut rec = B::new("recursive_region", Type::Int);
+    let region = rec
+        .f
+        .add_region(SmolStr::from("recursive_frame"), RegionKind::Function);
+    let n = rec.param("n", int_facts());
+    let entry = rec.f.entry;
+    let zero = rec.c_int(entry, 0);
+    let one = rec.c_int(entry, 1);
+    let two = rec.c_int(entry, 2);
+    let arr = rec.array_repeat(entry, zero, two, Type::Int, layout.clone());
+    rec.f.values[arr].facts.repr = Repr::Region;
+    rec.f.values[arr].facts.region = Some(region);
+    let cond = rec.bin(entry, BinaryOp::Gt, n, zero);
+    let recurse_block = rec.block("recurse");
+    let base_block = rec.block("base");
+    rec.term(
+        entry,
+        Terminator::CondBr {
+            cond,
+            then_branch: Branch::new(recurse_block, Vec::new()),
+            else_branch: Branch::new(base_block, Vec::new()),
+        },
+    );
+    let n1 = rec.bin(recurse_block, BinaryOp::Sub, n, one);
+    let result = rec.alloc("call_result", int_facts());
+    let call_index = rec.f.blocks[recurse_block].insts.len();
+    rec.emit(
+        recurse_block,
+        Some(result),
+        InstOp::DirectCall {
+            callee: SmolStr::from("recursive_region"),
+            args: vec![n1],
+        },
+    );
+    let len = rec.array_len(recurse_block, arr);
+    let total = rec.bin(recurse_block, BinaryOp::Add, len, result);
+    rec.emit(recurse_block, None, InstOp::RegionReset { region });
+    rec.ret(recurse_block, total);
+    let base_len = rec.array_len(base_block, arr);
+    rec.emit(base_block, None, InstOp::RegionReset { region });
+    rec.ret(base_block, base_len);
+    let rec_m = manual_materialized(rec.f);
+    let module = MaterializedModule {
+        functions: vec![rec_m],
+        calls: vec![MaterializedCall {
+            site: 0,
+            caller: 0,
+            callee: 0,
+            block: recurse_block,
+            instruction: call_index,
+            args: vec![n1],
+            result: Some(result),
+            plan_result_slot: None,
+            arg_conventions: vec![Convention::Value],
+            result_convention: Some(Convention::Value),
+            may_fail: ConstraintState::Known(false),
+            may_suspend: ConstraintState::Known(false),
+            host_interaction: false,
+            specialization: CallSpecialization::None,
+            fallback: Some(FallbackPlan::rc(
+                FallbackReason::simple(FallbackCode::CallConvention),
+                Vec::new(),
+            )),
+        }],
+        stats: Default::default(),
+    };
+    verify_materialized_module(&module).expect("recursive region module verifies");
+    let c_module = emit_low_module(&module).expect("recursive region module emits");
+    assert!(c_module.stats.functions[0].region_resets >= 2);
+    let output = assert_low_module_matches_eval(
+        &module,
+        0,
+        &[EvalValue::Int(2)],
+        100_000,
+        "recursive_region_frame",
+    );
+    assert_eq!(parse_returned_value(&output), EvalValue::Int(6));
+
+    // Mutual recursion re-enters f while an outer f frame still holds its region array.
+    let mut f = B::new("mutual_region_f", Type::Int);
+    let f_region =
+        f.f.add_region(SmolStr::from("mutual_frame_f"), RegionKind::Function);
+    let fn_param = f.param("n", int_facts());
+    let f_entry = f.f.entry;
+    let f_zero = f.c_int(f_entry, 0);
+    let f_one = f.c_int(f_entry, 1);
+    let f_two = f.c_int(f_entry, 2);
+    let f_arr = f.array_repeat(f_entry, f_zero, f_two, Type::Int, layout.clone());
+    f.f.values[f_arr].facts.repr = Repr::Region;
+    f.f.values[f_arr].facts.region = Some(f_region);
+    let f_cond = f.bin(f_entry, BinaryOp::Gt, fn_param, f_zero);
+    let f_recurse = f.block("recurse");
+    let f_base = f.block("base");
+    f.term(
+        f_entry,
+        Terminator::CondBr {
+            cond: f_cond,
+            then_branch: Branch::new(f_recurse, Vec::new()),
+            else_branch: Branch::new(f_base, Vec::new()),
+        },
+    );
+    let fn1 = f.bin(f_recurse, BinaryOp::Sub, fn_param, f_one);
+    let f_result = f.alloc("call_result", int_facts());
+    let f_call_index = f.f.blocks[f_recurse].insts.len();
+    f.emit(
+        f_recurse,
+        Some(f_result),
+        InstOp::DirectCall {
+            callee: SmolStr::from("mutual_region_g"),
+            args: vec![fn1],
+        },
+    );
+    let f_len_after = f.array_len(f_recurse, f_arr);
+    let f_total = f.bin(f_recurse, BinaryOp::Add, f_len_after, f_result);
+    f.emit(f_recurse, None, InstOp::RegionReset { region: f_region });
+    f.ret(f_recurse, f_total);
+    let f_base_len = f.array_len(f_base, f_arr);
+    f.emit(f_base, None, InstOp::RegionReset { region: f_region });
+    f.ret(f_base, f_base_len);
+
+    let mut g = B::new("mutual_region_g", Type::Int);
+    let gn_param = g.param("n", int_facts());
+    let g_entry = g.f.entry;
+    let g_zero = g.c_int(g_entry, 0);
+    let g_one = g.c_int(g_entry, 1);
+    let g_cond = g.bin(g_entry, BinaryOp::Gt, gn_param, g_zero);
+    let g_recurse = g.block("recurse");
+    let g_base = g.block("base");
+    g.term(
+        g_entry,
+        Terminator::CondBr {
+            cond: g_cond,
+            then_branch: Branch::new(g_recurse, Vec::new()),
+            else_branch: Branch::new(g_base, Vec::new()),
+        },
+    );
+    let gn1 = g.bin(g_recurse, BinaryOp::Sub, gn_param, g_one);
+    let g_result = g.alloc("call_result", int_facts());
+    let g_call_index = g.f.blocks[g_recurse].insts.len();
+    g.emit(
+        g_recurse,
+        Some(g_result),
+        InstOp::DirectCall {
+            callee: SmolStr::from("mutual_region_f"),
+            args: vec![gn1],
+        },
+    );
+    g.ret(g_recurse, g_result);
+    g.ret(g_base, g_zero);
+
+    let f_m = manual_materialized(f.f);
+    let g_m = manual_materialized(g.f);
+    let fallback = || {
+        FallbackPlan::rc(
+            FallbackReason::simple(FallbackCode::CallConvention),
+            Vec::new(),
+        )
+    };
+    let mutual_module = MaterializedModule {
+        functions: vec![f_m, g_m],
+        calls: vec![
+            MaterializedCall {
+                site: 0,
+                caller: 0,
+                callee: 1,
+                block: f_recurse,
+                instruction: f_call_index,
+                args: vec![fn1],
+                result: Some(f_result),
+                plan_result_slot: None,
+                arg_conventions: vec![Convention::Value],
+                result_convention: Some(Convention::Value),
+                may_fail: ConstraintState::Known(false),
+                may_suspend: ConstraintState::Known(false),
+                host_interaction: false,
+                specialization: CallSpecialization::None,
+                fallback: Some(fallback()),
+            },
+            MaterializedCall {
+                site: 1,
+                caller: 1,
+                callee: 0,
+                block: g_recurse,
+                instruction: g_call_index,
+                args: vec![gn1],
+                result: Some(g_result),
+                plan_result_slot: None,
+                arg_conventions: vec![Convention::Value],
+                result_convention: Some(Convention::Value),
+                may_fail: ConstraintState::Known(false),
+                may_suspend: ConstraintState::Known(false),
+                host_interaction: false,
+                specialization: CallSpecialization::None,
+                fallback: Some(fallback()),
+            },
+        ],
+        stats: Default::default(),
+    };
+    verify_materialized_module(&mutual_module).expect("mutual region module verifies");
+    let c_module = emit_low_module(&mutual_module).expect("mutual region module emits");
+    assert_eq!(c_module.stats.functions[0].region_resets, 2);
+    let output = assert_low_module_matches_eval(
+        &mutual_module,
+        0,
+        &[EvalValue::Int(2)],
+        100_000,
+        "mutual_region_frame",
+    );
+    assert_eq!(parse_returned_value(&output), EvalValue::Int(4));
+}
+
+#[test]
+fn direct_call_contract_refuses_region_stored_unique_low_ssa_c() {
+    let layout = ArrayElementLayout::Word;
+    let array_ty = Type::Array(Box::new(Type::Int));
+    let unique_array = || {
+        array_facts(
+            Type::Int,
+            Some(Ownership::Unique),
+            layout.clone(),
+            Vec::new(),
+        )
+    };
+    let mut callee = B::new("region_unique_identity", array_ty.clone());
+    let ca = callee.param("a", unique_array());
+    let centry = callee.f.entry;
+    callee.ret(centry, ca);
+
+    // A function-region array passed as a Unique transfer is refused.
+    let mut caller = B::new("region_unique_arg_caller", array_ty.clone());
+    let region = caller
+        .f
+        .add_region(SmolStr::from("caller_frame"), RegionKind::Function);
+    let entry = caller.f.entry;
+    let zero = caller.c_int(entry, 0);
+    let one = caller.c_int(entry, 1);
+    let arr = caller.array_repeat(entry, zero, one, Type::Int, layout.clone());
+    caller.f.values[arr].facts.repr = Repr::Region;
+    caller.f.values[arr].facts.region = Some(region);
+    let result = caller.alloc("result", unique_array());
+    let call_index = caller.f.blocks[entry].insts.len();
+    caller.emit(
+        entry,
+        Some(result),
+        InstOp::DirectCall {
+            callee: SmolStr::from("region_unique_identity"),
+            args: vec![arr],
+        },
+    );
+    caller.emit(entry, None, InstOp::RegionReset { region });
+    caller.ret(entry, result);
+    let module = manual_call_module(
+        callee.f.clone(),
+        caller.f,
+        entry,
+        call_index,
+        vec![arr],
+        Some(result),
+        vec![Convention::Unique],
+        Convention::Unique,
+    );
+    assert_module_rejected(&module, &["region-stored argument"]);
+
+    // A Repr::Region argument without a region fact is also refused.
+    let mut caller = B::new("repr_region_unique_arg_caller", array_ty.clone());
+    let mut arg_facts = unique_array();
+    arg_facts.repr = Repr::Region;
+    let a = caller.param("a", arg_facts);
+    let entry = caller.f.entry;
+    let result = caller.alloc("result", unique_array());
+    let call_index = caller.f.blocks[entry].insts.len();
+    caller.emit(
+        entry,
+        Some(result),
+        InstOp::DirectCall {
+            callee: SmolStr::from("region_unique_identity"),
+            args: vec![a],
+        },
+    );
+    caller.ret(entry, result);
+    let module = manual_call_module(
+        callee.f.clone(),
+        caller.f,
+        entry,
+        call_index,
+        vec![a],
+        Some(result),
+        vec![Convention::Unique],
+        Convention::Unique,
+    );
+    assert_module_rejected(&module, &["region-stored argument"]);
+
+    // A Unique result slot carrying a region fact or Repr::Region is refused.
+    let mut caller = B::new("region_unique_result_caller", Type::Int);
+    let region = caller
+        .f
+        .add_region(SmolStr::from("result_frame"), RegionKind::Function);
+    let a = caller.param(
+        "a",
+        array_facts(
+            Type::Int,
+            Some(Ownership::Unique),
+            layout.clone(),
+            Vec::new(),
+        ),
+    );
+    let entry = caller.f.entry;
+    let mut result_facts = unique_array();
+    result_facts.repr = Repr::Region;
+    result_facts.region = Some(region);
+    let result = caller.alloc("result", result_facts);
+    let call_index = caller.f.blocks[entry].insts.len();
+    caller.emit(
+        entry,
+        Some(result),
+        InstOp::DirectCall {
+            callee: SmolStr::from("region_unique_identity"),
+            args: vec![a],
+        },
+    );
+    let zero = caller.c_int(entry, 0);
+    caller.emit(entry, None, InstOp::RegionReset { region });
+    caller.ret(entry, zero);
+    let module = manual_call_module(
+        callee.f.clone(),
+        caller.f,
+        entry,
+        call_index,
+        vec![a],
+        Some(result),
+        vec![Convention::Unique],
+        Convention::Unique,
+    );
+    assert_module_rejected(&module, &["region-stored result"]);
+
+    // A non-region Unique transfer still verifies and executes differentially.
+    let mut caller = B::new("plain_unique_caller", array_ty.clone());
+    let a = caller.param("a", unique_array());
+    let entry = caller.f.entry;
+    let result = caller.alloc("result", unique_array());
+    let call_index = caller.f.blocks[entry].insts.len();
+    caller.emit(
+        entry,
+        Some(result),
+        InstOp::DirectCall {
+            callee: SmolStr::from("region_unique_identity"),
+            args: vec![a],
+        },
+    );
+    caller.ret(entry, result);
+    let module = manual_call_module(
+        callee.f,
+        caller.f,
+        entry,
+        call_index,
+        vec![a],
+        Some(result),
+        vec![Convention::Unique],
+        Convention::Unique,
+    );
+    verify_materialized_module(&module).expect("plain unique module verifies");
+    let output = assert_low_module_matches_eval(
+        &module,
+        0,
+        &[int_array([1, 2, 3])],
+        10_000,
+        "plain_unique_transfer",
+    );
+    assert_eq!(parse_returned_value(&output), int_array([1, 2, 3]));
+}
+
+#[test]
+fn direct_call_contract_mixed_conventions_same_token_low_ssa_c() {
+    let layout = ArrayElementLayout::Word;
+    let unique_array = || {
+        array_facts(
+            Type::Int,
+            Some(Ownership::Unique),
+            layout.clone(),
+            Vec::new(),
+        )
+    };
+    let mut callee = B::new("mixed_unique_borrow_callee", Type::Int);
+    let ca = callee.param("a", unique_array());
+    let cb = callee.param(
+        "b",
+        array_facts(
+            Type::Int,
+            Some(Ownership::Shared),
+            layout.clone(),
+            Vec::new(),
+        ),
+    );
+    let centry = callee.f.entry;
+    callee.emit(centry, None, InstOp::Drop { value: ca });
+    let b_len = callee.array_len(centry, cb);
+    callee.ret(centry, b_len);
+
+    // Same token as both Unique and Borrowed arguments is refused.
+    let mut caller = B::new("mixed_same_token_caller", Type::Int);
+    let a = caller.param("a", unique_array());
+    let entry = caller.f.entry;
+    let result = caller.alloc("result", int_facts());
+    let call_index = caller.f.blocks[entry].insts.len();
+    caller.emit(
+        entry,
+        Some(result),
+        InstOp::DirectCall {
+            callee: SmolStr::from("mixed_unique_borrow_callee"),
+            args: vec![a, a],
+        },
+    );
+    caller.ret(entry, result);
+    let module = manual_call_module(
+        callee.f.clone(),
+        caller.f,
+        entry,
+        call_index,
+        vec![a, a],
+        Some(result),
+        vec![Convention::Unique, Convention::Borrowed],
+        Convention::Value,
+    );
+    assert_module_rejected(
+        &module,
+        &["also passed with", "Borrowed convention", "argument 1"],
+    );
+
+    // The same token reaching two arguments through a branch parameter is refused too.
+    let mut caller = B::new("mixed_alias_token_caller", Type::Int);
+    let a = caller.param("a", unique_array());
+    let entry = caller.f.entry;
+    let after = caller.block("after");
+    let p = caller.block_param(after, "p", unique_array());
+    caller.br(entry, after, vec![a]);
+    let result = caller.alloc("result", int_facts());
+    let call_index = caller.f.blocks[after].insts.len();
+    caller.emit(
+        after,
+        Some(result),
+        InstOp::DirectCall {
+            callee: SmolStr::from("mixed_unique_borrow_callee"),
+            args: vec![p, a],
+        },
+    );
+    caller.ret(after, result);
+    let module = manual_call_module(
+        callee.f.clone(),
+        caller.f,
+        after,
+        call_index,
+        vec![p, a],
+        Some(result),
+        vec![Convention::Unique, Convention::Borrowed],
+        Convention::Value,
+    );
+    assert_module_rejected(
+        &module,
+        &["also passed with", "Borrowed convention", "argument 1"],
+    );
+
+    // Different tokens under Unique and Borrowed remain valid and execute differentially.
+    let mut caller = B::new("mixed_distinct_tokens_caller", Type::Int);
+    let a = caller.param("a", unique_array());
+    let b = caller.param(
+        "b",
+        array_facts(
+            Type::Int,
+            Some(Ownership::Shared),
+            layout.clone(),
+            Vec::new(),
+        ),
+    );
+    let entry = caller.f.entry;
+    let result = caller.alloc("result", int_facts());
+    let call_index = caller.f.blocks[entry].insts.len();
+    caller.emit(
+        entry,
+        Some(result),
+        InstOp::DirectCall {
+            callee: SmolStr::from("mixed_unique_borrow_callee"),
+            args: vec![a, b],
+        },
+    );
+    caller.ret(entry, result);
+    let module = manual_call_module(
+        callee.f,
+        caller.f,
+        entry,
+        call_index,
+        vec![a, b],
+        Some(result),
+        vec![Convention::Unique, Convention::Borrowed],
+        Convention::Value,
+    );
+    verify_materialized_module(&module).expect("distinct-token mixed call verifies");
+    let output = assert_low_module_matches_eval(
+        &module,
+        0,
+        &[int_array([1, 2, 3]), int_array([7, 8])],
+        10_000,
+        "mixed_distinct_tokens",
+    );
+    assert_eq!(parse_returned_value(&output), EvalValue::Int(2));
+}
+
+#[test]
+fn direct_call_contract_loop_carried_unique_transfers_low_ssa_c() {
+    let layout = ArrayElementLayout::Word;
+    let array_ty = Type::Array(Box::new(Type::Int));
+    let unique_array = || {
+        array_facts(
+            Type::Int,
+            Some(Ownership::Unique),
+            layout.clone(),
+            Vec::new(),
+        )
+    };
+    let header_array = || {
+        let mut facts = unique_array();
+        facts.effects = None;
+        facts.defects = None;
+        facts
+    };
+    let mut consume = B::new("unique_consume_len", Type::Int);
+    let consume_param = consume.param("a", unique_array());
+    let consume_entry = consume.f.entry;
+    let consume_len = consume.array_len(consume_entry, consume_param);
+    consume.emit(
+        consume_entry,
+        None,
+        InstOp::Drop {
+            value: consume_param,
+        },
+    );
+    consume.ret(consume_entry, consume_len);
+
+    let loop_caller = |name: &str, fresh_via_call: bool| -> MaterializedModule {
+        let mut caller = B::new(name, Type::Int);
+        let a = caller.param("a", unique_array());
+        let n = caller.param("n", int_facts());
+        let entry = caller.f.entry;
+        let zero = caller.c_int(entry, 0);
+        let one = caller.c_int(entry, 1);
+        let header = caller.block("header");
+        let body = caller.block("body");
+        let exit = caller.block("exit");
+        let hp = caller.block_param(header, "hp", header_array());
+        let i = caller.block_param(header, "i", int_facts());
+        let total = caller.block_param(header, "total", int_facts());
+        caller.br(entry, header, vec![a, zero, zero]);
+        let cond = caller.bin(header, BinaryOp::Lt, i, n);
+        caller.term(
+            header,
+            Terminator::CondBr {
+                cond,
+                then_branch: Branch::new(body, Vec::new()),
+                else_branch: Branch::new(exit, vec![total]),
+            },
+        );
+        let out = caller.block_param(exit, "out", int_facts());
+        let len = caller.alloc("len", int_facts());
+        let call_index = caller.f.blocks[body].insts.len();
+        caller.emit(
+            body,
+            Some(len),
+            InstOp::DirectCall {
+                callee: SmolStr::from("unique_consume_len"),
+                args: vec![hp],
+            },
+        );
+        let next_array = if fresh_via_call {
+            let fresh = caller.alloc("fresh", unique_array());
+            caller.emit(
+                body,
+                Some(fresh),
+                InstOp::DirectCall {
+                    callee: SmolStr::from("unique_fresh_array"),
+                    args: Vec::new(),
+                },
+            );
+            fresh
+        } else {
+            caller.array_repeat(body, zero, one, Type::Int, layout.clone())
+        };
+        let i2 = caller.bin(body, BinaryOp::Add, i, one);
+        let total2 = caller.bin(body, BinaryOp::Add, total, len);
+        caller.br(body, header, vec![next_array, i2, total2]);
+        caller.ret(exit, out);
+        let caller_m = manual_materialized(caller.f);
+        let consume_m = manual_materialized(consume.f.clone());
+        if fresh_via_call {
+            let mut fresh = B::new("unique_fresh_array", array_ty.clone());
+            let fe = fresh.f.entry;
+            let fzero = fresh.c_int(fe, 0);
+            let fone = fresh.c_int(fe, 1);
+            let fa = fresh.array_repeat(fe, fzero, fone, Type::Int, layout.clone());
+            fresh.ret(fe, fa);
+            let fresh_m = manual_materialized(fresh.f);
+            let fresh_call_index = call_index + 1;
+            MaterializedModule {
+                functions: vec![caller_m, consume_m, fresh_m],
+                calls: vec![
+                    MaterializedCall {
+                        site: 0,
+                        caller: 0,
+                        callee: 1,
+                        block: body,
+                        instruction: call_index,
+                        args: vec![hp],
+                        result: Some(len),
+                        plan_result_slot: None,
+                        arg_conventions: vec![Convention::Unique],
+                        result_convention: Some(Convention::Value),
+                        may_fail: ConstraintState::Known(false),
+                        may_suspend: ConstraintState::Known(false),
+                        host_interaction: false,
+                        specialization: CallSpecialization::Unique {
+                            params: vec![0],
+                            result_unique: false,
+                            proof: SmolStr::from("loop transfer fixture"),
+                        },
+                        fallback: Some(FallbackPlan::rc(
+                            FallbackReason::simple(FallbackCode::CallConvention),
+                            Vec::new(),
+                        )),
+                    },
+                    MaterializedCall {
+                        site: 1,
+                        caller: 0,
+                        callee: 2,
+                        block: body,
+                        instruction: fresh_call_index,
+                        args: Vec::new(),
+                        result: Some(next_array),
+                        plan_result_slot: None,
+                        arg_conventions: Vec::new(),
+                        result_convention: Some(Convention::Unique),
+                        may_fail: ConstraintState::Known(false),
+                        may_suspend: ConstraintState::Known(false),
+                        host_interaction: false,
+                        specialization: CallSpecialization::Unique {
+                            params: Vec::new(),
+                            result_unique: true,
+                            proof: SmolStr::from("fresh call result fixture"),
+                        },
+                        fallback: Some(FallbackPlan::rc(
+                            FallbackReason::simple(FallbackCode::CallConvention),
+                            Vec::new(),
+                        )),
+                    },
+                ],
+                stats: Default::default(),
+            }
+        } else {
+            MaterializedModule {
+                functions: vec![caller_m, consume_m],
+                calls: vec![MaterializedCall {
+                    site: 0,
+                    caller: 0,
+                    callee: 1,
+                    block: body,
+                    instruction: call_index,
+                    args: vec![hp],
+                    result: Some(len),
+                    plan_result_slot: None,
+                    arg_conventions: vec![Convention::Unique],
+                    result_convention: Some(Convention::Value),
+                    may_fail: ConstraintState::Known(false),
+                    may_suspend: ConstraintState::Known(false),
+                    host_interaction: false,
+                    specialization: CallSpecialization::Unique {
+                        params: vec![0],
+                        result_unique: false,
+                        proof: SmolStr::from("loop transfer fixture"),
+                    },
+                    fallback: Some(FallbackPlan::rc(
+                        FallbackReason::simple(FallbackCode::CallConvention),
+                        Vec::new(),
+                    )),
+                }],
+                stats: Default::default(),
+            }
+        }
+    };
+
+    let repeat_module = loop_caller("loop_unique_repeat", false);
+    verify_materialized_module(&repeat_module).expect("fresh allocation loop transfer verifies");
+    emit_low_module(&repeat_module).expect("fresh allocation loop transfer emits");
+    let output = assert_low_module_matches_eval(
+        &repeat_module,
+        0,
+        &[int_array([1, 2, 3]), EvalValue::Int(3)],
+        100_000,
+        "loop_unique_repeat",
+    );
+    assert_eq!(parse_returned_value(&output), EvalValue::Int(5));
+
+    let call_result_module = loop_caller("loop_unique_call_result", true);
+    verify_materialized_module(&call_result_module)
+        .expect("fresh call-result loop transfer verifies");
+    emit_low_module(&call_result_module).expect("fresh call-result loop transfer emits");
+    let output = assert_low_module_matches_eval(
+        &call_result_module,
+        0,
+        &[int_array([1, 2, 3]), EvalValue::Int(3)],
+        100_000,
+        "loop_unique_call_result",
+    );
+    assert_eq!(parse_returned_value(&output), EvalValue::Int(5));
+
+    // Branching the consumed token back around the loop is still rejected.
+    let mut bad_caller = B::new("loop_unique_bad_back_edge", Type::Int);
+    let a = bad_caller.param("a", unique_array());
+    let n = bad_caller.param("n", int_facts());
+    let entry = bad_caller.f.entry;
+    let zero = bad_caller.c_int(entry, 0);
+    let one = bad_caller.c_int(entry, 1);
+    let header = bad_caller.block("header");
+    let body = bad_caller.block("body");
+    let exit = bad_caller.block("exit");
+    let hp = bad_caller.block_param(header, "hp", header_array());
+    let i = bad_caller.block_param(header, "i", int_facts());
+    let total = bad_caller.block_param(header, "total", int_facts());
+    bad_caller.br(entry, header, vec![a, zero, zero]);
+    let cond = bad_caller.bin(header, BinaryOp::Lt, i, n);
+    bad_caller.term(
+        header,
+        Terminator::CondBr {
+            cond,
+            then_branch: Branch::new(body, Vec::new()),
+            else_branch: Branch::new(exit, vec![total]),
+        },
+    );
+    let out = bad_caller.block_param(exit, "out", int_facts());
+    let len = bad_caller.alloc("len", int_facts());
+    let call_index = bad_caller.f.blocks[body].insts.len();
+    bad_caller.emit(
+        body,
+        Some(len),
+        InstOp::DirectCall {
+            callee: SmolStr::from("unique_consume_len"),
+            args: vec![hp],
+        },
+    );
+    let i2 = bad_caller.bin(body, BinaryOp::Add, i, one);
+    let total2 = bad_caller.bin(body, BinaryOp::Add, total, len);
+    bad_caller.br(body, header, vec![hp, i2, total2]);
+    bad_caller.ret(exit, out);
+    let bad_module = manual_call_module(
+        consume.f,
+        bad_caller.f,
+        body,
+        call_index,
+        vec![hp],
+        Some(len),
+        vec![Convention::Unique],
+        Convention::Value,
+    );
+    assert_module_rejected(&bad_module, &["unique call transfer is followed by a use"]);
+}
+
+#[test]
+fn direct_call_contract_borrowed_read_only_gaps_low_ssa_c() {
+    let layout = ArrayElementLayout::Word;
+    let array_ty = Type::Array(Box::new(Type::Int));
+    let shared_array = || {
+        array_facts(
+            Type::Int,
+            Some(Ownership::Shared),
+            layout.clone(),
+            Vec::new(),
+        )
+    };
+    let unique_array = || {
+        array_facts(
+            Type::Int,
+            Some(Ownership::Unique),
+            layout.clone(),
+            Vec::new(),
+        )
+    };
+    let borrowed_call_module = |callee: Function, param_facts: Facts, name: &str| {
+        let mut caller = B::new(name, Type::Int);
+        let entry = caller.f.entry;
+        let ca = caller.param("x", param_facts);
+        let call_index = caller.f.blocks[entry].insts.len();
+        caller.emit(
+            entry,
+            None,
+            InstOp::DirectCall {
+                callee: SmolStr::from(callee.name.as_str()),
+                args: vec![ca],
+            },
+        );
+        let zero = caller.c_int(entry, 0);
+        caller.ret(entry, zero);
+        manual_call_module(
+            callee,
+            caller.f,
+            entry,
+            call_index,
+            vec![ca],
+            None,
+            vec![Convention::Borrowed],
+            Convention::Value,
+        )
+    };
+
+    // Share on a borrowed parameter is refused.
+    let mut callee = B::new("borrow_share_gap", Type::Int);
+    let a = callee.param("a", shared_array());
+    let entry = callee.f.entry;
+    let _shared = callee.share(entry, a, layout.clone());
+    let zero = callee.c_int(entry, 0);
+    callee.ret(entry, zero);
+    let module = borrowed_call_module(callee.f, shared_array(), "borrow_share_caller");
+    assert_module_rejected(&module, &["Share"]);
+
+    // OwnershipUnique on a borrowed parameter is refused.
+    let mut callee = B::new("borrow_unique_gap", Type::Int);
+    let a = callee.param("a", shared_array());
+    let entry = callee.f.entry;
+    let probe_op = InstOp::OwnershipUnique { value: a };
+    let probe = callee.alloc(
+        "probe",
+        result_facts(
+            &probe_op,
+            Type::Bool,
+            Repr::Scalar(Scalar::I32),
+            None,
+            None,
+            Vec::new(),
+        ),
+    );
+    callee.emit(entry, Some(probe), probe_op);
+    let zero = callee.c_int(entry, 0);
+    callee.ret(entry, zero);
+    let module = borrowed_call_module(callee.f, shared_array(), "borrow_unique_caller");
+    assert_module_rejected(&module, &["OwnershipUnique"]);
+
+    // ArraySetUnique array operand reached through a branch parameter is refused.
+    let mut callee = B::new("borrow_set_unique_array_gap", Type::Int);
+    let a = callee.param("a", unique_array());
+    let entry = callee.f.entry;
+    let body = callee.block("body");
+    let p = callee.block_param(body, "p", unique_array());
+    callee.br(entry, body, vec![a]);
+    let zero = callee.c_int(body, 0);
+    let len = callee.array_len(body, p);
+    let bounds = callee.bin(body, BinaryOp::Lt, zero, len);
+    let pass = callee.block("pass");
+    let fail = callee.defect_block("oob", DefectKind::IndexOutOfBounds);
+    callee.guard_br(
+        body,
+        bounds,
+        Branch::new(pass, Vec::new()),
+        Branch::new(fail, Vec::new()),
+    );
+    let nine = callee.c_int(pass, 9);
+    let set_op = InstOp::ArraySetUnique {
+        array: p,
+        index: zero,
+        value: nine,
+        bounds_guard: bounds,
+        unique_guard: None,
+    };
+    let mut set_facts = result_facts(
+        &set_op,
+        array_ty.clone(),
+        Repr::Ref,
+        Some(Ownership::Unique),
+        Some(layout.clone()),
+        Vec::new(),
+    );
+    set_facts.effects = Some(Row::effects([
+        EffectAtom::ReadMemory,
+        EffectAtom::WriteMemory,
+    ]));
+    let set = callee.alloc("set", set_facts);
+    callee.emit(pass, Some(set), set_op);
+    let pass_zero = callee.c_int(pass, 0);
+    callee.ret(pass, pass_zero);
+    let module = borrowed_call_module(callee.f, unique_array(), "borrow_set_unique_caller");
+    assert_module_rejected(&module, &["ArraySetUnique"]);
+
+    // ReprConvert to Region on a borrowed parameter is refused.
+    let mut callee = B::new("borrow_to_region_gap", Type::Int);
+    let a = callee.param("a", shared_array());
+    let entry = callee.f.entry;
+    let mut converted_facts = callee.f.values[a].facts.clone();
+    converted_facts.repr = Repr::Region;
+    converted_facts.provenance = Provenance::Derived {
+        rule: SmolStr::from("test-to-region"),
+        sources: vec![a],
+    };
+    let converted = callee.alloc("converted", converted_facts);
+    callee.emit(
+        entry,
+        Some(converted),
+        InstOp::ReprConvert {
+            value: a,
+            to: Repr::Region,
+            kind: ConversionKind::ToRegion,
+        },
+    );
+    let zero = callee.c_int(entry, 0);
+    callee.ret(entry, zero);
+    let module = borrowed_call_module(callee.f, shared_array(), "borrow_to_region_caller");
+    assert_module_rejected(&module, &["ReprConvert to Region"]);
+
+    // Escaping a borrowed parameter through a defect message is refused.
+    let mut callee = B::new("borrow_defect_escape_gap", Type::Int);
+    let mut string_param = string_facts();
+    string_param.ownership = Some(Ownership::Shared);
+    let e = callee.param("e", string_param.clone());
+    let entry = callee.f.entry;
+    let order = callee.token();
+    callee.term(
+        entry,
+        Terminator::Defect(Defect {
+            kind: DefectKind::Panic,
+            order,
+            message: DefectMessage::Value(e),
+        }),
+    );
+    let module = borrowed_call_module(callee.f, string_param, "borrow_defect_escape_caller");
+    assert_module_rejected(&module, &["defect message"]);
 }
 
 #[test]

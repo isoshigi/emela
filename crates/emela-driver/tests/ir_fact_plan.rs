@@ -131,12 +131,7 @@ fn plan_and_verify(
         )
     });
     let counts = plan_op_counts(&plan);
-    let mut loop_rc_ops = 0u32;
-    for (bid, _) in f.blocks.iter() {
-        if let Some(blocks) = loop_body_blocks(f, bid) {
-            loop_rc_ops += plan_op_counts_in_blocks(&plan, &blocks).rc_or_drop_ops();
-        }
-    }
+    let loop_rc_ops = loop_rc_ops(f, &plan);
     let materialized = materialize_function(&plan)
         .unwrap_or_else(|e| panic!("materialising {} failed: {e}", f.name));
     verify_materialized_function(&materialized)
@@ -205,23 +200,19 @@ fn plan_and_verify(
 
 fn materialized_loop_rc_ops(materialized: &MaterializedFunction) -> u32 {
     let source = &materialized.function;
-    let mut total = 0u32;
+    let mut loop_blocks = std::collections::BTreeSet::new();
     for (bid, _) in source.blocks.iter() {
         if let Some(blocks) = loop_body_blocks(source, bid) {
-            for (block_id, block) in source.blocks.iter() {
-                if blocks.contains(&block_id) {
-                    total += block
-                        .insts
-                        .iter()
-                        .filter(|inst| {
-                            matches!(inst.op, InstOp::Share { .. } | InstOp::Drop { .. })
-                        })
-                        .count() as u32;
-                }
-            }
+            loop_blocks.extend(blocks);
         }
     }
-    total
+    source
+        .blocks
+        .iter()
+        .filter(|(block_id, _)| loop_blocks.contains(block_id))
+        .flat_map(|(_, block)| &block.insts)
+        .filter(|inst| matches!(inst.op, InstOp::Share { .. } | InstOp::Drop { .. }))
+        .count() as u32
 }
 
 fn int_array(values: impl IntoIterator<Item = i32>) -> EvalValue {
@@ -236,7 +227,7 @@ fn outcome(
     limit: u64,
 ) -> (Outcome, OpCounts) {
     let source_result = eval_traced_with_limit(source, args, limit);
-    let planned = interpret_plan(&plan, args);
+    let planned = interpret_plan(plan, args);
     assert_eq!(
         planned.result.result.outcome, source_result.result.outcome,
         "planned translation must match the reference evaluator"
@@ -333,8 +324,8 @@ fn real_fannkuch_and_nbody_core_functions_plan_and_verify() {
     assert_eq!(run_counts.release_ops, 0);
     assert_eq!(
         loop_rc_ops(&run.0, &run.1),
-        8,
-        "fannkuch run fallback RC operations in loop blocks"
+        6,
+        "fannkuch run fallback RC operations in loop blocks (union, not nested-loop sum)"
     );
     assert_eq!(
         run_low_counts.shares, 948,
@@ -355,7 +346,7 @@ fn real_fannkuch_and_nbody_core_functions_plan_and_verify() {
         &offset,
         &offset_plan,
         &offset_mat,
-        &[bodies.clone()],
+        std::slice::from_ref(&bodies),
         1_000_000,
     );
     let Outcome::Returned(bodies) = offset_out else {
@@ -450,11 +441,12 @@ fn real_fannkuch_and_nbody_core_functions_plan_and_verify() {
 }
 
 fn loop_rc_ops(source: &Function, plan: &PlanFunction) -> u32 {
-    let mut total = 0u32;
+    let mut loop_blocks = std::collections::BTreeSet::new();
     for (bid, _) in source.blocks.iter() {
         if let Some(blocks) = loop_body_blocks(source, bid) {
-            total += plan_op_counts_in_blocks(plan, &blocks).rc_or_drop_ops();
+            loop_blocks.extend(blocks);
         }
     }
-    total
+    let loop_blocks: Vec<_> = loop_blocks.into_iter().collect();
+    plan_op_counts_in_blocks(plan, &loop_blocks).rc_or_drop_ops()
 }

@@ -17,6 +17,10 @@
 //! - inline records by value and strings by value;
 //! - explicit guards, defects with static, value or structured messages, failures and
 //!   observation counts;
+//! - direct calls share one heap: array arguments and results keep object identity, and the
+//!   convention-aware evaluator (`eval_materialized_module` and its traced/limited variants)
+//!   deep-copies `reference-counted`/`deopt` heap arguments into fresh callee-owned objects while
+//!   passing `borrowed`, `region`, `unique` and `value` arguments without copying;
 //! - execution counts by semantic category for residual analysis.
 //!
 //! It is a reference model, not a production runtime. Aggregate destruction (`Drop` on a
@@ -233,8 +237,7 @@ pub fn eval(f: &Function, args: &[EvalValue]) -> EvalResult {
 
 /// Evaluates `f` with `args`, stopping with [`Outcome::StepLimit`] after `max_steps`.
 pub fn eval_with_limit(f: &Function, args: &[EvalValue], max_steps: u64) -> EvalResult {
-    let mut evaluator = Evaluator::new(f, args, max_steps, false);
-    evaluator.run()
+    eval_traced_inner(f, args, max_steps, false, None).result
 }
 
 /// Evaluates `f` with `args` using the default step limit and records an ordered trace of
@@ -249,18 +252,47 @@ pub fn eval_traced_with_limit(
     args: &[EvalValue],
     max_steps: u64,
 ) -> TracedEvalResult {
-    let mut evaluator = Evaluator::new(f, args, max_steps, true);
-    let result = evaluator.run();
-    let trace = evaluator.trace;
-    TracedEvalResult { result, trace }
+    eval_traced_inner(f, args, max_steps, true, None)
+}
+
+fn eval_traced_inner(
+    f: &Function,
+    args: &[EvalValue],
+    max_steps: u64,
+    trace_enabled: bool,
+    calls: Option<&[crate::plan::MaterializedCall]>,
+) -> TracedEvalResult {
+    let mut shared = SharedState {
+        heap: Vec::new(),
+        trace: Vec::new(),
+        steps: 0,
+        max_steps,
+        trace_enabled,
+        call_depth: 0,
+        next_region_frame: 0,
+    };
+    let mut evaluator = Evaluator::new_root(f, None, 0, calls, args, &mut shared);
+    let frame = evaluator.run_frame();
+    let mut counts = frame.counts;
+    let outcome = evaluator.finish_outcome(frame.outcome, &mut counts);
+    let trace = std::mem::take(&mut shared.trace);
+    let steps = shared.steps;
+    TracedEvalResult {
+        result: EvalResult {
+            outcome,
+            counts,
+            steps,
+        },
+        trace,
+    }
 }
 
 /// Evaluates function `entry` of a module with direct-call instructions resolved by function name.
 ///
-/// A direct call evaluates its arguments by value, runs the callee in a fresh evaluator and binds
-/// the returned value to the call's result. Target calling conventions and a shared heap ABI are
-/// not modelled here; this is the reference differential semantics for materialised call
-/// operations.
+/// Module functions run on one shared heap: array objects keep their identity across a direct
+/// call, and `eval_module` applies no implicit call-boundary ownership operation. The
+/// convention-aware boundary of materialised modules is implemented by
+/// [`eval_materialized_module`] and [`eval_materialized_module_traced_with_limit`].
 pub fn eval_module(functions: &[Function], entry: usize, args: &[EvalValue]) -> EvalResult {
     eval_module_with_limit(functions, entry, args, 10_000_000)
 }
@@ -272,7 +304,7 @@ pub fn eval_module_with_limit(
     args: &[EvalValue],
     max_steps: u64,
 ) -> EvalResult {
-    eval_module_inner(functions, entry, args, max_steps, false).result
+    eval_module_inner(functions, None, entry, args, max_steps, false).result
 }
 
 /// Traced module evaluation with an explicit step limit.
@@ -282,11 +314,49 @@ pub fn eval_module_traced_with_limit(
     args: &[EvalValue],
     max_steps: u64,
 ) -> TracedEvalResult {
-    eval_module_inner(functions, entry, args, max_steps, true)
+    eval_module_inner(functions, None, entry, args, max_steps, true)
+}
+
+/// Evaluates a materialised module with its direct-call convention records using a shared heap.
+///
+/// Arguments with the `reference-counted` or `deopt` convention are deep-copied into fresh
+/// callee-owned array objects before the call; `borrowed`, `region`, `unique` and `value`
+/// arguments are passed without copying, so array identity and owner counts are shared. Returned
+/// values are transferred to the caller without a second copy.
+pub fn eval_materialized_module(
+    functions: &[Function],
+    calls: &[crate::plan::MaterializedCall],
+    entry: usize,
+    args: &[EvalValue],
+) -> EvalResult {
+    eval_materialized_module_with_limit(functions, calls, entry, args, 10_000_000)
+}
+
+/// [`eval_materialized_module`] with an explicit step limit.
+pub fn eval_materialized_module_with_limit(
+    functions: &[Function],
+    calls: &[crate::plan::MaterializedCall],
+    entry: usize,
+    args: &[EvalValue],
+    max_steps: u64,
+) -> EvalResult {
+    eval_module_inner(functions, Some(calls), entry, args, max_steps, false).result
+}
+
+/// Traced [`eval_materialized_module`] with an explicit step limit.
+pub fn eval_materialized_module_traced_with_limit(
+    functions: &[Function],
+    calls: &[crate::plan::MaterializedCall],
+    entry: usize,
+    args: &[EvalValue],
+    max_steps: u64,
+) -> TracedEvalResult {
+    eval_module_inner(functions, Some(calls), entry, args, max_steps, true)
 }
 
 fn eval_module_inner(
     functions: &[Function],
+    calls: Option<&[crate::plan::MaterializedCall]>,
     entry: usize,
     args: &[EvalValue],
     max_steps: u64,
@@ -304,11 +374,30 @@ fn eval_module_inner(
             trace: Vec::new(),
         };
     };
+    let mut shared = SharedState {
+        heap: Vec::new(),
+        trace: Vec::new(),
+        steps: 0,
+        max_steps,
+        trace_enabled,
+        call_depth: 0,
+        next_region_frame: 0,
+    };
     let mut evaluator =
-        Evaluator::new_with_module(function, Some(functions), args, max_steps, trace_enabled);
-    let result = evaluator.run();
-    let trace = evaluator.trace;
-    TracedEvalResult { result, trace }
+        Evaluator::new_root(function, Some(functions), entry, calls, args, &mut shared);
+    let frame = evaluator.run_frame();
+    let mut counts = frame.counts;
+    let outcome = evaluator.finish_outcome(frame.outcome, &mut counts);
+    let trace = std::mem::take(&mut shared.trace);
+    let steps = shared.steps;
+    TracedEvalResult {
+        result: EvalResult {
+            outcome,
+            counts,
+            steps,
+        },
+        trace,
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -328,8 +417,45 @@ struct ArrayObj {
     elements: Vec<RVal>,
     owners: usize,
     freed: bool,
-    /// The explicit region the object belongs to, when a materialised plan put the value in one.
-    region: Option<RegionId>,
+    /// The explicit region the object belongs to, qualified by the call-frame identity that
+    /// tagged it so a callee's region id cannot match a caller region even when both frames run
+    /// the same function.
+    region: Option<(u64, RegionId)>,
+}
+
+/// State shared by every active frame of one module evaluation.
+struct SharedState {
+    heap: Vec<ArrayObj>,
+    trace: Vec<TraceEvent>,
+    steps: u64,
+    max_steps: u64,
+    trace_enabled: bool,
+    call_depth: usize,
+    next_region_frame: u64,
+}
+
+/// Internal frame outcome; returned values stay as heap references until the root frame exports
+/// them as public `EvalValue`s.
+#[derive(Debug)]
+enum ExecOutcome {
+    Returned(RVal),
+    Defect {
+        kind: DefectKind,
+        order: Option<OrderToken>,
+        message: Option<String>,
+    },
+    Failed {
+        error: RVal,
+        order: OrderToken,
+    },
+    Unreachable,
+    StepLimit,
+    InvalidProgram(String),
+}
+
+struct FrameResult {
+    outcome: ExecOutcome,
+    counts: OpCounts,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -339,47 +465,42 @@ enum GuardRole {
     Other,
 }
 
-struct Evaluator<'a> {
-    f: &'a Function,
-    module: Option<&'a [Function]>,
+struct Evaluator<'f, 's> {
+    f: &'f Function,
+    module: Option<&'f [Function]>,
+    function_index: usize,
+    frame_id: u64,
+    call_records: Option<&'f [crate::plan::MaterializedCall]>,
+    shared: &'s mut SharedState,
     env: FxHashMap<ValueId, RVal>,
-    heap: Vec<ArrayObj>,
     counts: OpCounts,
-    steps: u64,
-    max_steps: u64,
     arg_count: usize,
     guard_roles: FxHashMap<BlockId, GuardRole>,
-    trace_enabled: bool,
-    trace: Vec<TraceEvent>,
-    call_depth: usize,
 }
 
-impl<'a> Evaluator<'a> {
-    fn new(f: &'a Function, args: &[EvalValue], max_steps: u64, trace_enabled: bool) -> Self {
-        Self::new_with_module(f, None, args, max_steps, trace_enabled)
-    }
-
-    fn new_with_module(
-        f: &'a Function,
-        module: Option<&'a [Function]>,
+impl<'f, 's> Evaluator<'f, 's> {
+    fn new_root(
+        f: &'f Function,
+        module: Option<&'f [Function]>,
+        function_index: usize,
+        call_records: Option<&'f [crate::plan::MaterializedCall]>,
         args: &[EvalValue],
-        max_steps: u64,
-        trace_enabled: bool,
+        shared: &'s mut SharedState,
     ) -> Self {
         let guard_roles = compute_guard_roles(f);
+        let frame_id = shared.next_region_frame;
+        shared.next_region_frame += 1;
         let mut evaluator = Evaluator {
             f,
             module,
+            function_index,
+            frame_id,
+            call_records,
+            shared,
             env: FxHashMap::default(),
-            heap: Vec::new(),
             counts: OpCounts::default(),
-            steps: 0,
-            max_steps,
             arg_count: args.len(),
             guard_roles,
-            trace_enabled,
-            trace: Vec::new(),
-            call_depth: 0,
         };
         for (&param, arg) in f.params.iter().zip(args) {
             let facts = &f.values[param].facts;
@@ -391,6 +512,36 @@ impl<'a> Evaluator<'a> {
             evaluator.env.insert(param, value);
         }
         evaluator
+    }
+
+    fn new_child(
+        f: &'f Function,
+        module: Option<&'f [Function]>,
+        function_index: usize,
+        call_records: Option<&'f [crate::plan::MaterializedCall]>,
+        params: Vec<(ValueId, RVal)>,
+        shared: &'s mut SharedState,
+    ) -> Self {
+        let guard_roles = compute_guard_roles(f);
+        let mut env = FxHashMap::default();
+        let arg_count = params.len();
+        for (param, value) in params {
+            env.insert(param, value);
+        }
+        let frame_id = shared.next_region_frame;
+        shared.next_region_frame += 1;
+        Evaluator {
+            f,
+            module,
+            function_index,
+            frame_id,
+            call_records,
+            shared,
+            env,
+            counts: OpCounts::default(),
+            arg_count,
+            guard_roles,
+        }
     }
 
     fn import(&mut self, value: &EvalValue, shared: bool) -> RVal {
@@ -409,18 +560,19 @@ impl<'a> Evaluator<'a> {
             },
             EvalValue::Array(elements) => {
                 let elements = elements.iter().map(|e| self.import(e, false)).collect();
-                self.heap.push(ArrayObj {
+                self.shared.heap.push(ArrayObj {
                     elements,
                     owners: if shared { 2 } else { 1 },
                     freed: false,
                     region: None,
                 });
-                RVal::Array(self.heap.len() - 1)
+                RVal::Array(self.shared.heap.len() - 1)
             }
         }
     }
 
-    fn export(&mut self, value: &RVal) -> Result<EvalValue, Outcome> {
+    /// Public export: recursively checks liveness and copies the value into an `EvalValue`.
+    fn export_public(shared: &SharedState, value: &RVal) -> Result<EvalValue, DefectKind> {
         match value {
             RVal::Int(v) => Ok(EvalValue::Int(*v)),
             RVal::Bool(v) => Ok(EvalValue::Bool(*v)),
@@ -430,14 +582,14 @@ impl<'a> Evaluator<'a> {
             RVal::Record(fields) => {
                 let mut out = Vec::with_capacity(fields.len());
                 for field in fields {
-                    out.push(self.export(field)?);
+                    out.push(Self::export_public(shared, field)?);
                 }
                 Ok(EvalValue::Record(out))
             }
             RVal::Sum { variant, fields } => {
                 let mut out = Vec::with_capacity(fields.len());
                 for field in fields {
-                    out.push(self.export(field)?);
+                    out.push(Self::export_public(shared, field)?);
                 }
                 Ok(EvalValue::Sum {
                     variant: *variant,
@@ -445,26 +597,107 @@ impl<'a> Evaluator<'a> {
                 })
             }
             RVal::Array(id) => {
-                let Some(obj) = self.heap.get(*id) else {
-                    return Err(self.defect(DefectKind::OwnershipViolation, None, None));
+                let Some(obj) = shared.heap.get(*id) else {
+                    return Err(DefectKind::OwnershipViolation);
                 };
                 if obj.freed || obj.owners == 0 {
-                    return Err(self.defect(DefectKind::OwnershipViolation, None, None));
+                    return Err(DefectKind::OwnershipViolation);
                 }
                 let elements = obj.elements.clone();
                 let mut out = Vec::with_capacity(elements.len());
                 for element in &elements {
-                    out.push(self.export(element)?);
+                    out.push(Self::export_public(shared, element)?);
                 }
                 Ok(EvalValue::Array(out))
             }
         }
     }
 
-    fn ensure_live_value(&mut self, value: &RVal) -> Result<(), Outcome> {
+    /// Recursive export liveness check used by `Return` and direct-call arguments.
+    fn check_export_live(shared: &SharedState, value: &RVal) -> Result<(), DefectKind> {
         match value {
             RVal::Array(id) => {
-                let Some(obj) = self.heap.get(*id) else {
+                let Some(obj) = shared.heap.get(*id) else {
+                    return Err(DefectKind::OwnershipViolation);
+                };
+                if obj.freed || obj.owners == 0 {
+                    return Err(DefectKind::OwnershipViolation);
+                }
+                for element in &obj.elements {
+                    Self::check_export_live(shared, element)?;
+                }
+                Ok(())
+            }
+            RVal::Record(fields) => {
+                for field in fields {
+                    Self::check_export_live(shared, field)?;
+                }
+                Ok(())
+            }
+            RVal::Sum { fields, .. } => {
+                for field in fields {
+                    Self::check_export_live(shared, field)?;
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Evaluator equivalent of the C backend's type helper for reference-counted/deopt argument
+    /// copies: arrays are allocated fresh with one owner and recursively copied elements;
+    /// records and sums copy their fields; strings and scalars are copied by value.
+    fn copy_value(&mut self, value: &RVal) -> Result<RVal, ExecOutcome> {
+        match value {
+            RVal::Int(v) => Ok(RVal::Int(*v)),
+            RVal::Bool(v) => Ok(RVal::Bool(*v)),
+            RVal::Float(v) => Ok(RVal::Float(*v)),
+            RVal::String(v) => Ok(RVal::String(v.clone())),
+            RVal::Error(v) => Ok(RVal::Error(v.clone())),
+            RVal::Record(fields) => {
+                let mut out = Vec::with_capacity(fields.len());
+                for field in fields {
+                    out.push(self.copy_value(field)?);
+                }
+                Ok(RVal::Record(out))
+            }
+            RVal::Sum { variant, fields } => {
+                let mut out = Vec::with_capacity(fields.len());
+                for field in fields {
+                    out.push(self.copy_value(field)?);
+                }
+                Ok(RVal::Sum {
+                    variant: *variant,
+                    fields: out,
+                })
+            }
+            RVal::Array(id) => {
+                let Some(obj) = self.shared.heap.get(*id) else {
+                    return Err(self.defect(DefectKind::OwnershipViolation, None, None));
+                };
+                if obj.freed || obj.owners == 0 {
+                    return Err(self.defect(DefectKind::OwnershipViolation, None, None));
+                }
+                let elements = obj.elements.clone();
+                let mut copied = Vec::with_capacity(elements.len());
+                for element in &elements {
+                    copied.push(self.copy_value(element)?);
+                }
+                self.shared.heap.push(ArrayObj {
+                    elements: copied,
+                    owners: 1,
+                    freed: false,
+                    region: None,
+                });
+                Ok(RVal::Array(self.shared.heap.len() - 1))
+            }
+        }
+    }
+
+    fn ensure_live_value(&mut self, value: &RVal) -> Result<(), ExecOutcome> {
+        match value {
+            RVal::Array(id) => {
+                let Some(obj) = self.shared.heap.get(*id) else {
                     return Err(self.defect(DefectKind::OwnershipViolation, None, None));
                 };
                 if obj.freed || obj.owners == 0 {
@@ -491,10 +724,10 @@ impl<'a> Evaluator<'a> {
     /// Retains one owning reference for every array directly reachable through this value's
     /// aggregate fields, or for the value itself when it is an array. The array's elements are
     /// not traversed: retaining a reference to an array object does not duplicate its elements.
-    fn retain_value_refs(&mut self, value: &RVal) -> Result<(), Outcome> {
+    fn retain_value_refs(&mut self, value: &RVal) -> Result<(), ExecOutcome> {
         match value {
             RVal::Array(id) => {
-                let Some(obj) = self.heap.get_mut(*id) else {
+                let Some(obj) = self.shared.heap.get_mut(*id) else {
                     return Err(self.defect(DefectKind::OwnershipViolation, None, None));
                 };
                 if obj.freed || obj.owners == 0 {
@@ -540,7 +773,7 @@ impl<'a> Evaluator<'a> {
     fn release_value_refs(&mut self, value: &RVal) {
         match value {
             RVal::Array(id) => {
-                if let Some(obj) = self.heap.get_mut(*id)
+                if let Some(obj) = self.shared.heap.get_mut(*id)
                     && !obj.freed
                     && obj.owners > 0
                 {
@@ -564,9 +797,9 @@ impl<'a> Evaluator<'a> {
         }
     }
 
-    fn run(&mut self) -> EvalResult {
+    fn run_frame(&mut self) -> FrameResult {
         if self.f.params.len() != self.arg_count {
-            return self.finish(Outcome::InvalidProgram(format!(
+            return self.frame(ExecOutcome::InvalidProgram(format!(
                 "function {} expects {} arguments, got {}",
                 self.f.name,
                 self.f.params.len(),
@@ -578,13 +811,13 @@ impl<'a> Evaluator<'a> {
         loop {
             let f = self.f;
             if !f.block_exists(block) {
-                return self.finish(Outcome::InvalidProgram(format!(
+                return self.frame(ExecOutcome::InvalidProgram(format!(
                     "block {block:?} does not exist"
                 )));
             }
             let params = &f.blocks[block].params;
             if params.len() != block_args.len() {
-                return self.finish(Outcome::InvalidProgram(format!(
+                return self.frame(ExecOutcome::InvalidProgram(format!(
                     "block {} expects {} arguments, got {}",
                     f.blocks[block].name,
                     params.len(),
@@ -594,39 +827,82 @@ impl<'a> Evaluator<'a> {
             for (&param, arg) in params.iter().zip(block_args.drain(..)) {
                 self.env.insert(param, arg);
             }
-            for inst in &f.blocks[block].insts {
-                self.steps += 1;
-                if self.steps > self.max_steps {
-                    return self.finish(Outcome::StepLimit);
+            let inst_count = f.blocks[block].insts.len();
+            for inst_index in 0..inst_count {
+                self.shared.steps += 1;
+                if self.shared.steps > self.shared.max_steps {
+                    return self.frame(ExecOutcome::StepLimit);
                 }
-                match self.instruction(inst) {
+                match self.instruction(block, inst_index, &f.blocks[block].insts[inst_index]) {
                     Ok(()) => {}
-                    Err(outcome) => return self.finish(outcome),
+                    Err(outcome) => return self.frame(outcome),
                 }
             }
-            self.steps += 1;
-            if self.steps > self.max_steps {
-                return self.finish(Outcome::StepLimit);
+            self.shared.steps += 1;
+            if self.shared.steps > self.shared.max_steps {
+                return self.frame(ExecOutcome::StepLimit);
             }
             let Some(term) = &f.blocks[block].term else {
-                return self.finish(Outcome::InvalidProgram(format!(
+                return self.frame(ExecOutcome::InvalidProgram(format!(
                     "block {} has no terminator",
                     f.blocks[block].name
                 )));
             };
             match self.terminator(term, &mut block_args, block) {
                 Ok(next) => block = next,
-                Err(outcome) => return self.finish(outcome),
+                Err(outcome) => return self.frame(outcome),
             }
         }
     }
 
-    fn finish(&self, outcome: Outcome) -> EvalResult {
-        // `run` returns outcomes directly; `finish` is only a convenience for errors and limits.
-        EvalResult {
+    fn frame(&self, outcome: ExecOutcome) -> FrameResult {
+        FrameResult {
             outcome,
             counts: self.counts.clone(),
-            steps: self.steps,
+        }
+    }
+
+    fn finish_outcome(&self, outcome: ExecOutcome, counts: &mut OpCounts) -> Outcome {
+        match outcome {
+            ExecOutcome::Returned(value) => match Self::export_public(self.shared, &value) {
+                Ok(exported) => Outcome::Returned(exported),
+                Err(kind) => {
+                    counts.defects_raised += 1;
+                    Outcome::Defect {
+                        kind,
+                        order: None,
+                        message: None,
+                    }
+                }
+            },
+            ExecOutcome::Defect {
+                kind,
+                order,
+                message,
+            } => Outcome::Defect {
+                kind,
+                order,
+                message,
+            },
+            ExecOutcome::Failed { error, order } => {
+                match Self::export_public(self.shared, &error) {
+                    Ok(exported) => Outcome::Failed {
+                        error: exported,
+                        order,
+                    },
+                    Err(kind) => {
+                        counts.defects_raised += 1;
+                        Outcome::Defect {
+                            kind,
+                            order: None,
+                            message: None,
+                        }
+                    }
+                }
+            }
+            ExecOutcome::Unreachable => Outcome::Unreachable,
+            ExecOutcome::StepLimit => Outcome::StepLimit,
+            ExecOutcome::InvalidProgram(message) => Outcome::InvalidProgram(message),
         }
     }
 
@@ -634,14 +910,15 @@ impl<'a> Evaluator<'a> {
         self.env.get(&v).cloned()
     }
 
-    fn tag_region(&mut self, value: &RVal, region: RegionId) -> Result<(), Outcome> {
+    fn tag_region(&mut self, value: &RVal, region: RegionId) -> Result<(), ExecOutcome> {
         if let RVal::Array(id) = value {
             let scoped = self.f.region_exists(region)
                 && matches!(
                     self.f.regions[region].kind,
                     RegionKind::Function | RegionKind::LoopIteration
                 );
-            let Some(obj) = self.heap.get_mut(*id) else {
+            let key = (self.frame_id, region);
+            let Some(obj) = self.shared.heap.get_mut(*id) else {
                 return Err(self.defect(DefectKind::OwnershipViolation, None, None));
             };
             if obj.freed || obj.owners == 0 {
@@ -651,18 +928,19 @@ impl<'a> Evaluator<'a> {
                 return Err(self.defect(DefectKind::OwnershipViolation, None, None));
             }
             if let Some(existing) = obj.region
-                && existing != region
+                && existing != key
             {
                 return Err(self.defect(DefectKind::OwnershipViolation, None, None));
             }
-            obj.region = Some(region);
+            obj.region = Some(key);
         }
         Ok(())
     }
 
-    fn region_reset(&mut self, region: RegionId) -> Result<(), Outcome> {
-        for obj in &mut self.heap {
-            if obj.region == Some(region) && !obj.freed {
+    fn region_reset(&mut self, region: RegionId) -> Result<(), ExecOutcome> {
+        let key = (self.frame_id, region);
+        for obj in &mut self.shared.heap {
+            if obj.region == Some(key) && !obj.freed {
                 obj.owners = 0;
                 obj.freed = true;
             }
@@ -670,21 +948,84 @@ impl<'a> Evaluator<'a> {
         Ok(())
     }
 
-    fn call_direct(&mut self, callee: &str, args: &[ValueId]) -> Result<Option<RVal>, Outcome> {
+    fn call_direct(
+        &mut self,
+        block: BlockId,
+        inst_index: usize,
+        result: Option<ValueId>,
+        callee: &str,
+        args: &[ValueId],
+    ) -> Result<Option<RVal>, ExecOutcome> {
         let Some(functions) = self.module else {
             return Err(self.invalid(&format!(
                 "direct call to {callee} requires module evaluation"
             )));
         };
-        if self.call_depth >= 64 {
+        if self.shared.call_depth >= 64 {
             return Err(self.invalid("direct call nesting exceeds 64"));
         }
-        let mut call_args = Vec::with_capacity(args.len());
+        let record = if let Some(records) = self.call_records {
+            let matches: Vec<&crate::plan::MaterializedCall> = records
+                .iter()
+                .filter(|record| {
+                    record.caller == self.function_index
+                        && record.block == block
+                        && record.instruction == inst_index
+                        && record.args == args
+                        && record.result == result
+                })
+                .collect();
+            if matches.len() != 1 {
+                return Err(self.invalid(&format!(
+                    "direct call to {callee} has {} matching call records, expected one",
+                    matches.len()
+                )));
+            }
+            let record = matches[0];
+            let Some(callee_index) = functions.iter().position(|f| f.name == callee) else {
+                return Err(self.invalid(&format!("direct call target {callee} is not defined")));
+            };
+            if record.callee != callee_index {
+                return Err(self.invalid(&format!(
+                    "direct call target {callee} does not match callee index {}",
+                    record.callee
+                )));
+            }
+            if record.arg_conventions.len() != args.len() {
+                return Err(self.invalid(&format!(
+                    "direct call to {callee} has {} argument conventions for {} arguments",
+                    record.arg_conventions.len(),
+                    args.len()
+                )));
+            }
+            Some(record)
+        } else {
+            None
+        };
+        let mut raw_args = Vec::with_capacity(args.len());
         for arg in args {
             let value = self.value(*arg)?;
-            call_args.push(self.export(&value)?);
+            if let Err(kind) = Self::check_export_live(self.shared, &value) {
+                return Err(self.defect(kind, None, None));
+            }
+            raw_args.push(value);
         }
-        let Some(callee_fn) = functions.iter().find(|f| f.name == callee) else {
+        let mut call_args = Vec::with_capacity(raw_args.len());
+        for (index, value) in raw_args.into_iter().enumerate() {
+            let convention = record.and_then(|r| r.arg_conventions.get(index).copied());
+            let copied = matches!(
+                convention,
+                Some(crate::plan::Convention::ReferenceCounted | crate::plan::Convention::Deopt)
+            );
+            call_args.push(if copied {
+                self.copy_value(&value)?
+            } else {
+                value
+            });
+        }
+        let Some((callee_index, callee_fn)) =
+            functions.iter().enumerate().find(|(_, f)| f.name == callee)
+        else {
             return Err(self.invalid(&format!("direct call target {callee} is not defined")));
         };
         if callee_fn.params.len() != call_args.len() {
@@ -694,29 +1035,36 @@ impl<'a> Evaluator<'a> {
                 callee_fn.params.len()
             )));
         }
-        let remaining = self.max_steps.saturating_sub(self.steps);
-        let mut child = Evaluator::new_with_module(
-            callee_fn,
-            Some(functions),
-            &call_args,
-            remaining,
-            self.trace_enabled,
-        );
-        child.call_depth = self.call_depth + 1;
-        let child_result = child.run();
-        self.steps = self.steps.saturating_add(child.steps);
-        self.counts.merge(&child_result.counts);
-        if self.trace_enabled {
-            self.trace.append(&mut child.trace);
-        }
-        match child_result.outcome {
-            Outcome::Returned(value) => Ok(Some(self.import(&value, false))),
-            Outcome::StepLimit => Err(Outcome::StepLimit),
+        let params: Vec<(ValueId, RVal)> =
+            callee_fn.params.iter().copied().zip(call_args).collect();
+        let child_frame = {
+            self.shared.call_depth += 1;
+            let mut child = Evaluator::new_child(
+                callee_fn,
+                Some(functions),
+                callee_index,
+                self.call_records,
+                params,
+                self.shared,
+            );
+            let frame = child.run_frame();
+            self.shared.call_depth -= 1;
+            frame
+        };
+        self.counts.merge(&child_frame.counts);
+        match child_frame.outcome {
+            ExecOutcome::Returned(value) => Ok(Some(value)),
+            ExecOutcome::StepLimit => Err(ExecOutcome::StepLimit),
             other => Err(other),
         }
     }
 
-    fn instruction(&mut self, inst: &Instruction) -> Result<(), Outcome> {
+    fn instruction(
+        &mut self,
+        block: BlockId,
+        inst_index: usize,
+        inst: &Instruction,
+    ) -> Result<(), ExecOutcome> {
         self.counts.instructions += 1;
         let result = match &inst.op {
             InstOp::Const(c) => {
@@ -791,7 +1139,7 @@ impl<'a> Evaluator<'a> {
                 let v = self.value(*array)?;
                 let len = match v {
                     RVal::Array(id) => {
-                        let Some(obj) = self.heap.get(id) else {
+                        let Some(obj) = self.shared.heap.get(id) else {
                             return Err(self.defect(DefectKind::OwnershipViolation, None, None));
                         };
                         if obj.freed || obj.owners == 0 {
@@ -814,7 +1162,7 @@ impl<'a> Evaluator<'a> {
                 let id = self.array_id(*array)?;
                 let index = self.int(*index)?;
                 let (freed, owners, len) = {
-                    let obj = &self.heap[id];
+                    let obj = &self.shared.heap[id];
                     (obj.freed, obj.owners, obj.elements.len())
                 };
                 if freed || owners == 0 {
@@ -823,7 +1171,7 @@ impl<'a> Evaluator<'a> {
                 if index < 0 || index as usize >= len {
                     return Err(self.defect(DefectKind::IndexOutOfBounds, None, None));
                 }
-                let value = self.heap[id].elements[index as usize].clone();
+                let value = self.shared.heap[id].elements[index as usize].clone();
                 if self.extraction_result_owns_reference(inst.result) {
                     self.retain_value_refs(&value)?;
                 }
@@ -840,7 +1188,7 @@ impl<'a> Evaluator<'a> {
                 let index = self.int(*index)?;
                 let value = self.value(*value)?;
                 let (len, owners, freed) = {
-                    let obj = &self.heap[id];
+                    let obj = &self.shared.heap[id];
                     (obj.elements.len(), obj.owners, obj.freed)
                 };
                 if freed || owners == 0 {
@@ -852,10 +1200,10 @@ impl<'a> Evaluator<'a> {
                 if index < 0 || index as usize >= len {
                     return Err(self.defect(DefectKind::IndexOutOfBounds, None, None));
                 }
-                let old = self.heap[id].elements[index as usize].clone();
+                let old = self.shared.heap[id].elements[index as usize].clone();
                 self.retain_value_refs(&value)?;
                 self.release_value_refs(&old);
-                self.heap[id].elements[index as usize] = value;
+                self.shared.heap[id].elements[index as usize] = value;
                 Some(RVal::Array(id))
             }
             InstOp::ArraySetCopy {
@@ -869,7 +1217,7 @@ impl<'a> Evaluator<'a> {
                 let index = self.int(*index)?;
                 let value = self.value(*value)?;
                 let (elements, freed, owners) = {
-                    let obj = &self.heap[id];
+                    let obj = &self.shared.heap[id];
                     (obj.elements.clone(), obj.freed, obj.owners)
                 };
                 if freed || owners == 0 {
@@ -885,13 +1233,13 @@ impl<'a> Evaluator<'a> {
                 self.retain_value_refs(&value)?;
                 let old = std::mem::replace(&mut copy[index as usize], value);
                 self.release_value_refs(&old);
-                self.heap.push(ArrayObj {
+                self.shared.heap.push(ArrayObj {
                     elements: copy,
                     owners: 1,
                     freed: false,
                     region: None,
                 });
-                Some(RVal::Array(self.heap.len() - 1))
+                Some(RVal::Array(self.shared.heap.len() - 1))
             }
             InstOp::ArrayRepeat { value, len } => {
                 self.counts.array_alloc += 1;
@@ -908,13 +1256,13 @@ impl<'a> Evaluator<'a> {
                     }
                     elements
                 };
-                self.heap.push(ArrayObj {
+                self.shared.heap.push(ArrayObj {
                     elements,
                     owners: 1,
                     freed: false,
                     region: None,
                 });
-                Some(RVal::Array(self.heap.len() - 1))
+                Some(RVal::Array(self.shared.heap.len() - 1))
             }
             InstOp::ArrayFromList { elems } => {
                 self.counts.array_alloc += 1;
@@ -924,13 +1272,13 @@ impl<'a> Evaluator<'a> {
                     self.retain_value_refs(&value)?;
                     elements.push(value);
                 }
-                self.heap.push(ArrayObj {
+                self.shared.heap.push(ArrayObj {
                     elements,
                     owners: 1,
                     freed: false,
                     region: None,
                 });
-                Some(RVal::Array(self.heap.len() - 1))
+                Some(RVal::Array(self.shared.heap.len() - 1))
             }
             InstOp::RecordNew { fields } => {
                 self.counts.record_new += 1;
@@ -962,13 +1310,13 @@ impl<'a> Evaluator<'a> {
                 self.counts.shares += 1;
                 let id = self.array_id(*value)?;
                 let (freed, owners) = {
-                    let obj = &self.heap[id];
+                    let obj = &self.shared.heap[id];
                     (obj.freed, obj.owners)
                 };
                 if freed || owners == 0 {
                     return Err(self.defect(DefectKind::OwnershipViolation, None, None));
                 }
-                self.heap[id].owners += 1;
+                self.shared.heap[id].owners += 1;
                 Some(RVal::Array(id))
             }
             InstOp::EnumNew { variant, fields } => {
@@ -1020,7 +1368,7 @@ impl<'a> Evaluator<'a> {
             InstOp::OwnershipUnique { value } => {
                 self.counts.ownership_checks += 1;
                 let id = self.array_id(*value)?;
-                let Some(obj) = self.heap.get(id) else {
+                let Some(obj) = self.shared.heap.get(id) else {
                     return Err(self.defect(DefectKind::OwnershipViolation, None, None));
                 };
                 if obj.freed || obj.owners == 0 {
@@ -1044,19 +1392,19 @@ impl<'a> Evaluator<'a> {
             }
             InstOp::Drop { value } => {
                 self.counts.drops += 1;
-                if self.trace_enabled {
-                    self.trace.push(TraceEvent::Drop { value: *value });
+                if self.shared.trace_enabled {
+                    self.shared.trace.push(TraceEvent::Drop { value: *value });
                 }
                 match self.value(*value)? {
                     RVal::Array(id) => {
                         let (freed, owners) = {
-                            let obj = &self.heap[id];
+                            let obj = &self.shared.heap[id];
                             (obj.freed, obj.owners)
                         };
                         if freed || owners == 0 {
                             return Err(self.defect(DefectKind::OwnershipViolation, None, None));
                         }
-                        let obj = &mut self.heap[id];
+                        let obj = &mut self.shared.heap[id];
                         obj.owners -= 1;
                         if obj.owners == 0 {
                             obj.freed = true;
@@ -1080,7 +1428,7 @@ impl<'a> Evaluator<'a> {
             }
             InstOp::DirectCall { callee, args } => {
                 self.counts.direct_calls += 1;
-                self.call_direct(callee, args)?
+                self.call_direct(block, inst_index, inst.result, callee, args)?
             }
             InstOp::ReprConvert { value, .. } => {
                 self.counts.conversions += 1;
@@ -1088,8 +1436,8 @@ impl<'a> Evaluator<'a> {
             }
             InstOp::Observe(event) => {
                 self.counts.observations += 1;
-                if self.trace_enabled {
-                    self.trace.push(TraceEvent::Observation {
+                if self.shared.trace_enabled {
+                    self.shared.trace.push(TraceEvent::Observation {
                         kind: event.kind,
                         order: event.order,
                         detail: event.detail.clone(),
@@ -1115,7 +1463,7 @@ impl<'a> Evaluator<'a> {
         term: &Terminator,
         block_args: &mut Vec<RVal>,
         block: BlockId,
-    ) -> Result<BlockId, Outcome> {
+    ) -> Result<BlockId, ExecOutcome> {
         use crate::ir::Terminator::*;
         match term {
             Br(branch) => {
@@ -1159,37 +1507,43 @@ impl<'a> Evaluator<'a> {
             Defect(defect) => {
                 let message = self.defect_message(&defect.message)?;
                 self.counts.defects_raised += 1;
-                if self.trace_enabled {
-                    self.trace.push(TraceEvent::Defect {
+                if self.shared.trace_enabled {
+                    self.shared.trace.push(TraceEvent::Defect {
                         kind: defect.kind,
                         order: defect.order,
                     });
                 }
-                Err(Outcome::Defect {
+                Err(ExecOutcome::Defect {
                     kind: defect.kind,
                     order: Some(defect.order),
                     message,
                 })
             }
             Fail { error, order } => {
-                let value = self.export(&self.value(*error)?)?;
-                if self.trace_enabled {
-                    self.trace.push(TraceEvent::Fail { order: *order });
+                let value = self.value(*error)?;
+                if let Err(kind) = Self::check_export_live(self.shared, &value) {
+                    return Err(self.defect(kind, None, None));
                 }
-                Err(Outcome::Failed {
+                if self.shared.trace_enabled {
+                    self.shared.trace.push(TraceEvent::Fail { order: *order });
+                }
+                Err(ExecOutcome::Failed {
                     error: value,
                     order: *order,
                 })
             }
             Return { value } => {
-                let exported = self.export(&self.value(*value)?)?;
-                Err(Outcome::Returned(exported))
+                let value = self.value(*value)?;
+                if let Err(kind) = Self::check_export_live(self.shared, &value) {
+                    return Err(self.defect(kind, None, None));
+                }
+                Err(ExecOutcome::Returned(value))
             }
-            Unreachable => Err(Outcome::Unreachable),
+            Unreachable => Err(ExecOutcome::Unreachable),
         }
     }
 
-    fn branch_args(&self, branch: &Branch) -> Result<Vec<RVal>, Outcome> {
+    fn branch_args(&self, branch: &Branch) -> Result<Vec<RVal>, ExecOutcome> {
         let mut args = Vec::with_capacity(branch.args.len());
         for &v in &branch.args {
             args.push(self.value(v)?);
@@ -1197,33 +1551,33 @@ impl<'a> Evaluator<'a> {
         Ok(args)
     }
 
-    fn value(&self, v: ValueId) -> Result<RVal, Outcome> {
+    fn value(&self, v: ValueId) -> Result<RVal, ExecOutcome> {
         self.get(v)
             .ok_or_else(|| self.invalid(&format!("value {v:?} is not bound")))
     }
 
-    fn int(&self, v: ValueId) -> Result<i32, Outcome> {
+    fn int(&self, v: ValueId) -> Result<i32, ExecOutcome> {
         match self.value(v)? {
             RVal::Int(v) => Ok(v),
             _ => Err(self.invalid("expected Int value")),
         }
     }
 
-    fn bool(&self, v: ValueId) -> Result<bool, Outcome> {
+    fn bool(&self, v: ValueId) -> Result<bool, ExecOutcome> {
         match self.value(v)? {
             RVal::Bool(v) => Ok(v),
             _ => Err(self.invalid("expected Bool value")),
         }
     }
 
-    fn array_id(&self, v: ValueId) -> Result<usize, Outcome> {
+    fn array_id(&self, v: ValueId) -> Result<usize, ExecOutcome> {
         match self.value(v)? {
             RVal::Array(id) => Ok(id),
             _ => Err(self.invalid("expected Array value")),
         }
     }
 
-    fn defect_message(&self, message: &DefectMessage) -> Result<Option<String>, Outcome> {
+    fn defect_message(&self, message: &DefectMessage) -> Result<Option<String>, ExecOutcome> {
         match message {
             DefectMessage::None => Ok(None),
             DefectMessage::Static(text) => Ok(Some(text.to_string())),
@@ -1241,7 +1595,7 @@ impl<'a> Evaluator<'a> {
         }
     }
 
-    fn int_binary(&self, op: BinaryOp, l: RVal, r: RVal) -> Result<RVal, Outcome> {
+    fn int_binary(&self, op: BinaryOp, l: RVal, r: RVal) -> Result<RVal, ExecOutcome> {
         match (op, l, r) {
             (BinaryOp::Add, RVal::Int(a), RVal::Int(b)) => Ok(RVal::Int(a.wrapping_add(b))),
             (BinaryOp::Sub, RVal::Int(a), RVal::Int(b)) => Ok(RVal::Int(a.wrapping_sub(b))),
@@ -1267,8 +1621,8 @@ impl<'a> Evaluator<'a> {
         }
     }
 
-    fn invalid(&self, message: &str) -> Outcome {
-        Outcome::InvalidProgram(message.to_owned())
+    fn invalid(&self, message: &str) -> ExecOutcome {
+        ExecOutcome::InvalidProgram(message.to_owned())
     }
 
     fn defect(
@@ -1276,9 +1630,9 @@ impl<'a> Evaluator<'a> {
         kind: DefectKind,
         order: Option<OrderToken>,
         message: Option<String>,
-    ) -> Outcome {
+    ) -> ExecOutcome {
         self.counts.defects_raised += 1;
-        Outcome::Defect {
+        ExecOutcome::Defect {
             kind,
             order,
             message,

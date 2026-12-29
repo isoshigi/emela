@@ -14,7 +14,11 @@
 //! - `PlanOp::RegionReset` becomes an explicit `RegionReset` instruction executed by the
 //!   reference evaluator;
 //! - direct calls become explicit `DirectCall` instructions in the caller plus
-//!   [`MaterializedCall`] contract records with the selected conventions and fallback.
+//!   [`MaterializedCall`] contract records with the selected conventions and fallback. The module
+//!   verifier enforces the shared-heap call contract: heap-free `Value`, read-only
+//!   `Borrowed`/`Region` callee parameters, non-duplicated last-use `Unique` transfers, and
+//!   value-copy boundaries for `ReferenceCounted`/`Deopt` (see
+//!   `docs/ir-fact-preserving-plan-pipeline.md`).
 //!
 //! The materialiser verifies the input plan and the resulting Low SSA program before returning;
 //! it never returns a function or module that fails verification. Unsupported plan shapes return
@@ -22,10 +26,10 @@
 
 use std::fmt;
 
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use smol_str::SmolStr;
 
-use crate::facts::{Facts, Provenance, Repr};
+use crate::facts::{Facts, Ownership, Provenance, Repr};
 use crate::ir::{BlockId, ConversionKind, Function, InstOp, Instruction, Terminator, ValueId};
 use crate::verify::{VerifyError, verify};
 
@@ -1066,6 +1070,22 @@ pub fn materialize_module(module: &PlanModule) -> Result<MaterializedModule, Mat
                 ),
             ));
         }
+        if call.result.is_none()
+            && callee_plan.source.ret_ty.holds_heap_reference()
+            && matches!(
+                call.result_convention.as_ref().map(|d| d.convention),
+                Some(Convention::Value | Convention::Unique)
+            )
+        {
+            return Err(MaterializeError::new(
+                Some(caller_plan.name.clone()),
+                MaterializeErrorKind::UnsafeConvention,
+                format!(
+                    "call#{} is resultless with a Value/Unique result convention but callee {} returns heap-bearing type {}; require a result slot",
+                    call.site, callee_plan.name, callee_plan.source.ret_ty
+                ),
+            ));
+        }
         if matches!(
             call.result_convention.as_ref().map(|d| d.convention),
             Some(Convention::Borrowed | Convention::Region(_))
@@ -1353,11 +1373,709 @@ fn value_type(f: &Function, value: ValueId) -> Option<crate::facts::Type> {
         .then(|| f.values[value].facts.ty.clone())
 }
 
+/// Union-find over SSA values that can denote the same runtime ownership token.
+///
+/// Alias and representation-conversion results denote their operand's token in both directions;
+/// a branch argument and its target block parameter denote the same forwarded token except when
+/// a natural-loop back edge passes a loop-local fresh value, whose current execution produces a
+/// new token rather than the header parameter's previous-iteration token; and an
+/// `ArraySetUnique` result is the consumed array token returned to the caller. The same-block
+/// token set feeds both same-call checks and the initial taint of the flow-sensitive post-call
+/// propagation.
+struct TokenAliases {
+    parent: FxHashMap<ValueId, ValueId>,
+}
+
+impl TokenAliases {
+    fn of_function(f: &Function) -> Self {
+        let mut aliases = TokenAliases {
+            parent: FxHashMap::default(),
+        };
+        let cfg = Cfg::new(f);
+        let mut def_blocks: FxHashMap<ValueId, BlockId> = FxHashMap::default();
+        for (bid, block) in f.blocks.iter() {
+            for &param in &block.params {
+                def_blocks.insert(param, bid);
+            }
+            for inst in &block.insts {
+                if let Some(result) = inst.result {
+                    def_blocks.insert(result, bid);
+                }
+            }
+        }
+        for (bid, block) in f.blocks.iter() {
+            for inst in &block.insts {
+                let Some(result) = inst.result else {
+                    continue;
+                };
+                match &inst.op {
+                    InstOp::Alias { value } | InstOp::ReprConvert { value, .. } => {
+                        aliases.union(*value, result);
+                    }
+                    InstOp::ArraySetUnique { array, .. } => {
+                        aliases.union(*array, result);
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(term) = &block.term {
+                for branch in term.branches() {
+                    if !f.block_exists(branch.target) {
+                        continue;
+                    }
+                    let params = &f.blocks[branch.target].params;
+                    let mut edge: Vec<(ValueId, ValueId)> = Vec::new();
+                    for (&arg, &param) in branch.args.iter().zip(params.iter()) {
+                        if !f.value_exists(arg) || !f.value_exists(param) {
+                            continue;
+                        }
+                        // A back-edge argument defined inside the loop produces a fresh token per
+                        // iteration. Its current value does not denote the token held by the target
+                        // parameter at the loop header; the parameter receives the previous
+                        // iteration's token. Forward taint propagation still follows the branch.
+                        let loop_local = cfg.dominates(branch.target, bid)
+                            && def_blocks
+                                .get(&arg)
+                                .is_some_and(|def| cfg.dominates(branch.target, *def));
+                        if !loop_local {
+                            aliases.union(arg, param);
+                        }
+                        edge.push((arg, param));
+                    }
+                    for left in 0..edge.len() {
+                        for right in (left + 1)..edge.len() {
+                            let left_root = aliases.find(edge[left].0);
+                            let right_root = aliases.find(edge[right].0);
+                            if left_root == right_root {
+                                aliases.union(edge[left].1, edge[right].1);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        aliases
+    }
+
+    fn find(&mut self, value: ValueId) -> ValueId {
+        let mut root = value;
+        while let Some(&parent) = self.parent.get(&root) {
+            if parent == root {
+                break;
+            }
+            root = parent;
+        }
+        let mut current = value;
+        while current != root {
+            let Some(&parent) = self.parent.get(&current) else {
+                break;
+            };
+            self.parent.insert(current, root);
+            if parent == root {
+                break;
+            }
+            current = parent;
+        }
+        root
+    }
+
+    fn union(&mut self, left: ValueId, right: ValueId) {
+        let left_root = self.find(left);
+        let right_root = self.find(right);
+        if left_root != right_root {
+            self.parent.insert(right_root, left_root);
+        }
+    }
+}
+
+fn extraction_result_owns_reference(f: &Function, result: Option<ValueId>) -> bool {
+    result.is_some_and(|value| {
+        f.value_exists(value)
+            && f.values[value].facts.ty.holds_heap_reference()
+            && matches!(
+                f.values[value].facts.ownership,
+                Some(Ownership::Owned | Ownership::Unique | Ownership::Shared)
+            )
+    })
+}
+
 /// Verifies a materialised function with the Low SSA verifier.
 pub fn verify_materialized_function(
     function: &MaterializedFunction,
 ) -> Result<(), Vec<VerifyError>> {
     verify(&function.function)
+}
+
+/// Checks the type and ownership preconditions of one materialised direct-call contract.
+///
+/// The shared-heap contract distinguishes by-value scalars (`Value`), borrowed/region read-only
+/// views, ownership transfer (`Unique`) and value-copy fallback (`ReferenceCounted`/`Deopt`).
+/// A heap-bearing value cannot silently use `Value`, and a `Unique` transfer must consume an
+/// owning token that the caller does not use again after the call.
+fn check_call_contract(
+    module: &MaterializedModule,
+    caller_index: usize,
+    call: &MaterializedCall,
+    caller: &MaterializedFunction,
+    callee: &MaterializedFunction,
+    errors: &mut Vec<MaterializeVerifyError>,
+) {
+    let f = &caller.function;
+    let cf = &callee.function;
+    let mut push = |site: CallSiteId, message: String| {
+        errors.push(MaterializeVerifyError {
+            function: Some(f.name.clone()),
+            site: Some(site),
+            message,
+        });
+    };
+    let mut token_aliases = TokenAliases::of_function(f);
+    let mut unique_args: Vec<ValueId> = Vec::new();
+    let mut unique_roots: FxHashMap<ValueId, (usize, ValueId)> = FxHashMap::default();
+    for (index, &arg) in call.args.iter().enumerate() {
+        let Some(convention) = call.arg_conventions.get(index).copied() else {
+            continue;
+        };
+        let Some(arg_facts) = f.value_exists(arg).then(|| &f.values[arg].facts) else {
+            continue;
+        };
+        let ty = &arg_facts.ty;
+        match convention {
+            Convention::Value => {
+                if ty.holds_heap_reference() {
+                    push(
+                        call.site,
+                        format!(
+                            "value convention cannot pass heap-bearing argument {index} of type {ty}; use Borrowed, Unique or ReferenceCounted"
+                        ),
+                    );
+                }
+            }
+            Convention::Borrowed => {
+                if !ty.holds_heap_reference() {
+                    push(
+                        call.site,
+                        format!(
+                            "borrowed convention requires a heap-bearing argument type, found {ty} at argument {index}"
+                        ),
+                    );
+                }
+                check_borrowed_parameter(module, call, callee, index, &mut push);
+            }
+            Convention::Region(region) => {
+                if !ty.holds_heap_reference() {
+                    push(
+                        call.site,
+                        format!(
+                            "region convention requires a heap-bearing argument type, found {ty} at argument {index}"
+                        ),
+                    );
+                }
+                if !cf.region_exists(region) {
+                    push(
+                        call.site,
+                        format!(
+                            "region convention names missing callee region {region:?} at argument {index}"
+                        ),
+                    );
+                }
+                check_borrowed_parameter(module, call, callee, index, &mut push);
+            }
+            Convention::Unique => {
+                if !ty.holds_heap_reference() {
+                    push(
+                        call.site,
+                        format!(
+                            "unique convention requires a heap-bearing argument type, found {ty} at argument {index}"
+                        ),
+                    );
+                }
+                if !matches!(
+                    arg_facts.ownership,
+                    Some(Ownership::Owned | Ownership::Unique)
+                ) {
+                    push(
+                        call.site,
+                        format!(
+                            "unique convention requires an owning Owned/Unique argument token, found {:?} at argument {index}",
+                            arg_facts.ownership
+                        ),
+                    );
+                }
+                if arg_facts.region.is_some() || arg_facts.repr == Repr::Region {
+                    push(
+                        call.site,
+                        format!("unique convention cannot transfer region-stored argument {index}"),
+                    );
+                }
+                let root = token_aliases.find(arg);
+                if let Some(&(_, first)) = unique_roots.get(&root) {
+                    push(
+                        call.site,
+                        format!(
+                            "unique convention transfers argument value {arg:?} more than once at one call (same token as {first:?})"
+                        ),
+                    );
+                } else {
+                    unique_roots.insert(root, (index, arg));
+                }
+                unique_args.push(arg);
+            }
+            Convention::ReferenceCounted | Convention::Deopt => {}
+        }
+    }
+    // A unique token also passed under another convention in the same call gives the callee a
+    // second view of the consumed token (for example a Unique transfer plus a Borrowed alias).
+    for (&root, &(unique_index, _)) in &unique_roots {
+        for (index, &arg) in call.args.iter().enumerate() {
+            if index == unique_index || !f.value_exists(arg) {
+                continue;
+            }
+            let Some(convention) = call.arg_conventions.get(index).copied() else {
+                continue;
+            };
+            if convention == Convention::Unique {
+                continue;
+            }
+            if token_aliases.find(arg) == root {
+                push(
+                    call.site,
+                    format!(
+                        "unique convention transfers the token of argument {unique_index} that is also passed with {convention:?} convention at argument {index}"
+                    ),
+                );
+            }
+        }
+    }
+    // A unique transfer consumes the caller's token. Propagate the transferred token forward over
+    // the CFG: fresh instruction results replace their value with a new token, branch edges
+    // reassign target parameters, and loop back-edges that pass fresh values do not taint them.
+    if !unique_args.is_empty() {
+        let transferred_roots: FxHashSet<ValueId> = unique_args
+            .iter()
+            .map(|arg| token_aliases.find(*arg))
+            .collect();
+        let mut seed: FxHashSet<ValueId> = FxHashSet::default();
+        for (value, _) in f.values.iter() {
+            if transferred_roots.contains(&token_aliases.find(value)) {
+                seed.insert(value);
+            }
+        }
+        if let Some(followed) = unique_transfer_reaches_use(f, call, &seed) {
+            push(
+                call.site,
+                if followed {
+                    "unique call transfer is followed by a use of the transferred caller token"
+                        .to_owned()
+                } else {
+                    "unique call transfer reaches a use of the transferred caller token".to_owned()
+                },
+            );
+        }
+    }
+    let result_type = match call.result {
+        Some(result) => f
+            .value_exists(result)
+            .then(|| f.values[result].facts.ty.clone()),
+        None => Some(cf.ret_ty.clone()),
+    };
+    if let Some(ty) = result_type {
+        match call.result_convention {
+            Some(Convention::Value) => {
+                if ty.holds_heap_reference() {
+                    if call.result.is_some() {
+                        push(
+                            call.site,
+                            format!(
+                                "value convention cannot return heap-bearing type {ty} from the call"
+                            ),
+                        );
+                    } else {
+                        push(
+                            call.site,
+                            format!(
+                                "resultless call with value convention cannot discard heap-bearing callee result type {ty}; require a result slot"
+                            ),
+                        );
+                    }
+                }
+            }
+            Some(Convention::Unique) => {
+                if let Some(result) = call.result {
+                    if !f.value_exists(result) {
+                        return;
+                    }
+                    let result_facts = &f.values[result].facts;
+                    if !result_facts.ty.holds_heap_reference() {
+                        push(
+                            call.site,
+                            format!(
+                                "unique result convention requires a heap-bearing type, found {ty}"
+                            ),
+                        );
+                    }
+                    if !matches!(
+                        result_facts.ownership,
+                        Some(Ownership::Owned | Ownership::Unique)
+                    ) {
+                        push(
+                            call.site,
+                            format!(
+                                "unique result convention requires an owning Owned/Unique caller result token, found {:?}",
+                                result_facts.ownership
+                            ),
+                        );
+                    }
+                    if result_facts.region.is_some() || result_facts.repr == Repr::Region {
+                        push(
+                            call.site,
+                            "unique result convention cannot return a region-stored result"
+                                .to_owned(),
+                        );
+                    }
+                } else if ty.holds_heap_reference() {
+                    push(
+                        call.site,
+                        format!(
+                            "resultless call with unique convention cannot discard heap-bearing callee result type {ty}; require a result slot"
+                        ),
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+    let _ = caller_index;
+}
+
+/// Checks that a borrowed/region callee parameter is only read without retaining or transferring
+/// ownership: no mutation, consume, sharing, owner-count observation, region retag, owning
+/// extraction, retaining container construction, escaping return/fail/defect, or ownership
+/// transfer to another call. Block-parameter forwarding and heap-bearing extraction/container
+/// results are followed so a borrowed view cannot be laundered through a branch argument,
+/// extraction result or container result.
+fn check_borrowed_parameter(
+    module: &MaterializedModule,
+    call: &MaterializedCall,
+    callee: &MaterializedFunction,
+    param_index: usize,
+    push: &mut impl FnMut(CallSiteId, String),
+) {
+    let cf = &callee.function;
+    let Some(&param) = cf.params.get(param_index) else {
+        return;
+    };
+    let mut aliases: Vec<ValueId> = vec![param];
+    loop {
+        let mut changed = false;
+        for (_, block) in cf.blocks.iter() {
+            for inst in &block.insts {
+                let Some(result) = inst.result else {
+                    continue;
+                };
+                if !cf.value_exists(result) {
+                    continue;
+                }
+                let alias = match &inst.op {
+                    InstOp::Alias { value } | InstOp::ReprConvert { value, .. } => {
+                        aliases.contains(value)
+                    }
+                    InstOp::ArrayGet { array, .. } | InstOp::ArrayGetProven { array, .. } => {
+                        aliases.contains(array)
+                    }
+                    InstOp::RecordGet { base, .. } => aliases.contains(base),
+                    InstOp::EnumField { value, .. } => aliases.contains(value),
+                    InstOp::RecordNew { fields } | InstOp::EnumNew { fields, .. } => {
+                        fields.iter().any(|value| aliases.contains(value))
+                    }
+                    InstOp::ArrayFromList { elems } => {
+                        elems.iter().any(|value| aliases.contains(value))
+                    }
+                    InstOp::ArrayRepeat { value, .. } => aliases.contains(value),
+                    InstOp::ArraySetUnique { array, value, .. } => {
+                        aliases.contains(array) || aliases.contains(value)
+                    }
+                    InstOp::ArraySetCopy { array, value, .. } => {
+                        aliases.contains(array) || aliases.contains(value)
+                    }
+                    _ => false,
+                };
+                if alias
+                    && cf.values[result].facts.ty.holds_heap_reference()
+                    && !aliases.contains(&result)
+                {
+                    aliases.push(result);
+                    changed = true;
+                }
+            }
+            if let Some(term) = &block.term {
+                for branch in term.branches() {
+                    if cf.block_exists(branch.target) {
+                        let target = &cf.blocks[branch.target];
+                        for (&arg, &target_param) in branch.args.iter().zip(target.params.iter()) {
+                            if aliases.contains(&arg) && !aliases.contains(&target_param) {
+                                aliases.push(target_param);
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    let mut reject = |what: &str, block: BlockId| {
+        push(
+            call.site,
+            format!(
+                "borrowed/region argument {param_index} of {} is used by {what} in block {block:?}",
+                cf.name
+            ),
+        );
+    };
+    for (bid, block) in cf.blocks.iter() {
+        for (inst_index, inst) in block.insts.iter().enumerate() {
+            let fields_alias =
+                |fields: &[ValueId]| fields.iter().any(|value| aliases.contains(value));
+            match &inst.op {
+                InstOp::Drop { value } if aliases.contains(value) => {
+                    reject("Drop", bid);
+                }
+                InstOp::Share { value } if aliases.contains(value) => {
+                    reject("Share", bid);
+                }
+                InstOp::ArraySetUnique { array, value, .. } => {
+                    if aliases.contains(array) {
+                        reject("ArraySetUnique", bid);
+                    }
+                    if aliases.contains(value) {
+                        reject("ArraySetUnique value", bid);
+                    }
+                }
+                InstOp::ArraySetCopy { array, value, .. } => {
+                    if aliases.contains(array) {
+                        reject("ArraySetCopy array", bid);
+                    }
+                    if aliases.contains(value) {
+                        reject("ArraySetCopy value", bid);
+                    }
+                }
+                InstOp::RecordNew { fields } if fields_alias(fields) => {
+                    reject("RecordNew", bid);
+                }
+                InstOp::EnumNew { fields, .. } if fields_alias(fields) => {
+                    reject("EnumNew", bid);
+                }
+                InstOp::ArrayFromList { elems } if fields_alias(elems) => {
+                    reject("ArrayFromList", bid);
+                }
+                InstOp::ArrayRepeat { value, .. } if aliases.contains(value) => {
+                    reject("ArrayRepeat", bid);
+                }
+                InstOp::ArrayGet { array, .. } | InstOp::ArrayGetProven { array, .. }
+                    if aliases.contains(array)
+                        && extraction_result_owns_reference(cf, inst.result) =>
+                {
+                    reject("an owning ArrayGet extraction", bid);
+                }
+                InstOp::RecordGet { base, .. }
+                    if aliases.contains(base)
+                        && extraction_result_owns_reference(cf, inst.result) =>
+                {
+                    reject("an owning RecordGet extraction", bid);
+                }
+                InstOp::EnumField { value, .. }
+                    if aliases.contains(value)
+                        && extraction_result_owns_reference(cf, inst.result) =>
+                {
+                    reject("an owning EnumField extraction", bid);
+                }
+                InstOp::OwnershipUnique { value } if aliases.contains(value) => {
+                    reject("OwnershipUnique", bid);
+                }
+                InstOp::ReprConvert { value, to, .. }
+                    if aliases.contains(value) && *to == Repr::Region =>
+                {
+                    reject("ReprConvert to Region", bid);
+                }
+                InstOp::DirectCall { args, .. } => {
+                    for (arg_index, arg) in args.iter().enumerate() {
+                        if !aliases.contains(arg) {
+                            continue;
+                        }
+                        let record = module.calls.iter().find(|record| {
+                            record.caller == call.callee
+                                && record.block == bid
+                                && record.instruction == inst_index
+                                && record.args == *args
+                        });
+                        let allowed = record.is_some_and(|record| {
+                            record
+                                .arg_conventions
+                                .get(arg_index)
+                                .is_some_and(|convention| {
+                                    matches!(
+                                        convention,
+                                        Convention::Borrowed | Convention::Region(_)
+                                    )
+                                })
+                        });
+                        if !allowed {
+                            reject("a direct call with a non-borrowing convention", bid);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(term) = &block.term {
+            match term {
+                Terminator::Return { value } if aliases.contains(value) => {
+                    reject("Return", bid);
+                }
+                Terminator::Fail { error, .. } if aliases.contains(error) => {
+                    reject("Fail", bid);
+                }
+                Terminator::Defect(defect) => match &defect.message {
+                    crate::ir::DefectMessage::None | crate::ir::DefectMessage::Static(_) => {}
+                    crate::ir::DefectMessage::Value(value) if aliases.contains(value) => {
+                        reject("a defect message", bid);
+                    }
+                    crate::ir::DefectMessage::ArraySetOutOfRange { index, size }
+                        if aliases.contains(index) || aliases.contains(size) =>
+                    {
+                        reject("a defect index/size operand", bid);
+                    }
+                    _ => {}
+                },
+                _ => {}
+            }
+        }
+    }
+    let _ = call;
+}
+
+/// Propagates the transferred-token taint forward from one direct call over the CFG.
+///
+/// The state at a program point is the set of SSA values whose current runtime token is one of
+/// the tokens transferred by the call. Fresh instruction results replace their value with a new
+/// token, branch edges assign target parameters from their arguments, and re-entering the call
+/// starts a new transfer after checking its arguments. The returned boolean is true when the
+/// offending use is in the call block after the call.
+fn unique_transfer_reaches_use(
+    f: &Function,
+    call: &MaterializedCall,
+    seed: &FxHashSet<ValueId>,
+) -> Option<bool> {
+    use std::collections::VecDeque;
+
+    let mut states: FxHashMap<(BlockId, usize), FxHashSet<ValueId>> = FxHashMap::default();
+    let mut queued: FxHashSet<(BlockId, usize)> = FxHashSet::default();
+    let mut work: VecDeque<(BlockId, usize)> = VecDeque::new();
+    let start = (call.block, call.instruction + 1);
+    let mut initial = seed.clone();
+    if f.block_exists(call.block)
+        && let Some(inst) = f.blocks[call.block].insts.get(call.instruction)
+        && let Some(result) = inst.result
+    {
+        initial.remove(&result);
+    }
+    states.insert(start, initial);
+    queued.insert(start);
+    work.push_back(start);
+    while let Some(point) = work.pop_front() {
+        queued.remove(&point);
+        let (bid, index) = point;
+        if !f.block_exists(bid) {
+            continue;
+        }
+        let block = &f.blocks[bid];
+        let state = states.get(&point).cloned().unwrap_or_default();
+        if index < block.insts.len() {
+            let inst = &block.insts[index];
+            let is_transfer_call = bid == call.block && index == call.instruction;
+            let used = crate::verify::inst_used_values(inst);
+            if used.iter().any(|value| state.contains(value)) {
+                return Some(bid == call.block && index > call.instruction);
+            }
+            let aliases_operand = if is_transfer_call {
+                false
+            } else {
+                match &inst.op {
+                    InstOp::Alias { value } | InstOp::ReprConvert { value, .. } => {
+                        state.contains(value)
+                    }
+                    InstOp::ArraySetUnique { array, .. } => state.contains(array),
+                    _ => false,
+                }
+            };
+            let mut out = state;
+            if is_transfer_call {
+                if let Some(result) = inst.result {
+                    out.remove(&result);
+                }
+                out.extend(seed.iter().copied());
+                if let Some(result) = inst.result {
+                    out.remove(&result);
+                }
+            } else if let Some(result) = inst.result {
+                out.remove(&result);
+                if aliases_operand {
+                    out.insert(result);
+                }
+            }
+            let next = (bid, index + 1);
+            if let Some(existing) = states.get_mut(&next) {
+                let before = existing.len();
+                existing.extend(out);
+                if existing.len() != before && queued.insert(next) {
+                    work.push_back(next);
+                }
+            } else {
+                states.insert(next, out);
+                queued.insert(next);
+                work.push_back(next);
+            }
+            continue;
+        }
+        let Some(term) = &block.term else {
+            continue;
+        };
+        let used = crate::verify::term_used_values(term);
+        if used.iter().any(|value| state.contains(value)) {
+            return Some(bid == call.block);
+        }
+        for branch in term.branches() {
+            if !f.block_exists(branch.target) {
+                continue;
+            }
+            let params = &f.blocks[branch.target].params;
+            let mut edge = state.clone();
+            for &param in params {
+                edge.remove(&param);
+            }
+            for (&arg, &param) in branch.args.iter().zip(params.iter()) {
+                if state.contains(&arg) {
+                    edge.insert(param);
+                }
+            }
+            let next = (branch.target, 0);
+            if let Some(existing) = states.get_mut(&next) {
+                let before = existing.len();
+                existing.extend(edge);
+                if existing.len() != before && queued.insert(next) {
+                    work.push_back(next);
+                }
+            } else {
+                states.insert(next, edge);
+                queued.insert(next);
+                work.push_back(next);
+            }
+        }
+    }
+    None
 }
 
 /// Verifies a materialised module: every Low SSA function and every direct-call operation.
@@ -1644,6 +2362,7 @@ pub fn verify_materialized_module(
                 message: format!("plan result slot {slot:?} does not exist in the caller"),
             });
         }
+        check_call_contract(module, call.caller, call, caller, callee, &mut errors);
         let specialization_ok = match &call.specialization {
             CallSpecialization::Deopt { .. } => {
                 call.result_convention == Some(Convention::Deopt)

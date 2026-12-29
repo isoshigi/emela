@@ -3,8 +3,10 @@
 //! This module sits on top of the fact-preserving SSA vocabulary in [`crate::facts`] and
 //! [`crate::ir`]. It records ownership, region, representation, calling convention and memory
 //! strategy decisions together with a keep / kill / derive fact-transition log, guards with
-//! explicit fallbacks, release points and a deterministic cost model. The existing compiler
-//! pipeline does not call this module; see `docs/ir-fact-preserving-plan.md`.
+//! explicit fallbacks, release points and a deterministic cost model. The default compiler
+//! pipeline does not call this module; the explicit opt-in driver boundary
+//! (`emela_driver::fact_pipeline`) does. See `docs/ir-fact-preserving-plan.md` and
+//! `docs/ir-fact-preserving-plan-pipeline.md`.
 
 mod analysis;
 mod cfg;

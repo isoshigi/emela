@@ -32,8 +32,11 @@
 //!   an absent defect order.
 //! - `Return` and `DirectCall` arguments perform recursive export liveness checks through record
 //!   and sum fields and array elements in both inline and boxed element layouts. `DirectCall`
-//!   also guards the shared context call depth at `EM_LOW_MAX_CALL_DEPTH` with the reference
-//!   evaluator's invalid-program outcome.
+//!   implements the shared-heap call contract: `Value` is heap-free by value, `Borrowed`/`Region`
+//!   are read-only views, `Unique` transfers ownership, and `ReferenceCounted`/`Deopt` deep-copy
+//!   heap arguments with generated copy helpers. `DirectCall` also guards the shared context call
+//!   depth at `EM_LOW_MAX_CALL_DEPTH` with the reference evaluator's invalid-program outcome. See
+//!   `docs/ir-fact-preserving-plan-pipeline.md`.
 
 use std::fmt;
 
@@ -130,6 +133,7 @@ pub struct LowCFunctionStats {
     pub array_releases: u32,
     pub region_resets: u32,
     pub direct_calls: u32,
+    pub call_boundary_copies: u32,
     pub loop_array_allocs: u32,
     pub loop_array_copies: u32,
     pub loop_array_shares: u32,
@@ -138,6 +142,7 @@ pub struct LowCFunctionStats {
     pub loop_array_releases: u32,
     pub loop_region_resets: u32,
     pub loop_direct_calls: u32,
+    pub loop_call_boundary_copies: u32,
 }
 
 impl LowCFunctionStats {
@@ -677,6 +682,150 @@ fn emit_export_live_stmt(table: &TypeTable, ty: &Type, lvalue: &str) -> Option<S
     export_live_call(table, ty, lvalue, false)
 }
 
+/// Whether a type needs a generated copy helper for value-copy call boundaries or for copying
+/// aggregate elements. Arrays always allocate a fresh object; records and sums only need a helper
+/// when they recursively hold an array (other values are copied by assignment).
+fn type_needs_copy_helper(ty: &Type) -> bool {
+    matches!(ty, Type::Array(_))
+        || (matches!(ty, Type::Record(_) | Type::Sum(_)) && holds_array_ref(ty))
+}
+
+/// Emits `emela_low_copy_t<N>` for `ty` when [`type_needs_copy_helper`] is true.
+fn emit_copy_helper_prototypes(table: &TypeTable, out: &mut String) {
+    for (index, ty) in table.types.iter().enumerate() {
+        if !type_needs_copy_helper(ty) {
+            continue;
+        }
+        let c_ty = table.c_type(ty);
+        match ty {
+            Type::Array(_) => out.push_str(&format!(
+                "static inline em_low_array *emela_low_copy_t{index}(em_low_ctx *ctx, em_low_array *v);\n"
+            )),
+            Type::Record(_) | Type::Sum(_) => out.push_str(&format!(
+                "static inline {c_ty} emela_low_copy_t{index}(em_low_ctx *ctx, const {c_ty} *v);\n"
+            )),
+            _ => {}
+        }
+    }
+}
+
+fn copy_value_expr(table: &TypeTable, ty: &Type, lvalue: &str) -> String {
+    match ty {
+        Type::Array(_) => format!("emela_low_copy_t{}(ctx, {lvalue})", table.index_of(ty)),
+        Type::Record(_) | Type::Sum(_) if holds_array_ref(ty) => {
+            format!("emela_low_copy_t{}(ctx, &({lvalue}))", table.index_of(ty))
+        }
+        _ => lvalue.to_owned(),
+    }
+}
+
+fn emit_copy_helpers(table: &TypeTable, out: &mut String) -> Result<(), LowCError> {
+    for (index, ty) in table.types.iter().enumerate() {
+        if !type_needs_copy_helper(ty) {
+            continue;
+        }
+        let c_ty = table.c_type(ty);
+        match ty {
+            Type::Array(elem) => {
+                let layout = table.layout_for_type(ty);
+                let storage =
+                    element_storage_from_layout(table, elem, &layout).map_err(|message| {
+                        LowCError::new(None, LowCErrorKind::UnsupportedLayout, message)
+                    })?;
+                let elem_size = storage.elem_size().to_owned();
+                let elem_mode = storage.elem_mode().to_owned();
+                out.push_str(&format!(
+                    "static inline em_low_array *emela_low_copy_t{index}(em_low_ctx *ctx, em_low_array *v) {{\n"
+                ));
+                out.push_str("  emela_low_array_check_live(ctx, v);\n");
+                out.push_str("  if (ctx->status != EM_LOW_OK) { return NULL; }\n");
+                out.push_str(&format!(
+                    "  if (!emela_low_array_check_layout(ctx, v, {elem_size}, {elem_mode})) {{ return NULL; }}\n"
+                ));
+                out.push_str(&format!(
+                    "  em_low_array *copy = emela_low_array_new(ctx, v->len, {elem_size}, {elem_mode});\n"
+                ));
+                out.push_str("  for (int32_t i = 0; i < v->len; i++) {\n");
+                match &storage {
+                    ElementStorage::Direct { c_type, .. } => {
+                        let elem_ty = table.c_type(elem);
+                        out.push_str(&format!("    {elem_ty} elem = {{0}};\n"));
+                        out.push_str(&format!(
+                            "    emela_low_array_get(ctx, v, i, {elem_size}, {elem_mode}, &elem);\n"
+                        ));
+                        out.push_str("    if (ctx->status != EM_LOW_OK) { return NULL; }\n");
+                        let copied = copy_value_expr(table, elem, "elem");
+                        out.push_str(&format!("    {elem_ty} copied = {copied};\n"));
+                        out.push_str("    if (ctx->status != EM_LOW_OK) { return NULL; }\n");
+                        out.push_str(&format!(
+                            "    unsigned char *slot = emela_low_array_set_unique_slot(ctx, copy, i, {elem_size}, {elem_mode});\n"
+                        ));
+                        out.push_str("    if (ctx->status != EM_LOW_OK) { return NULL; }\n");
+                        out.push_str("    memcpy(slot, &copied, sizeof(copied));\n");
+                        let _ = c_type;
+                    }
+                    ElementStorage::WordBoxed { c_type, .. } => {
+                        out.push_str(&format!("    {c_type} *box = NULL;\n"));
+                        out.push_str(&format!(
+                            "    memcpy(&box, v->data + (size_t)i * {elem_size}, sizeof(box));\n"
+                        ));
+                        out.push_str(
+                            "    if (box == NULL) { emela_low_set_invalid(ctx, \"missing boxed array element\"); return NULL; }\n",
+                        );
+                        let copied = copy_value_expr(table, elem, "*box");
+                        out.push_str(&format!("    {c_type} copied = {copied};\n"));
+                        out.push_str("    if (ctx->status != EM_LOW_OK) { return NULL; }\n");
+                        out.push_str(&format!(
+                            "    {c_type} *new_box = ({c_type} *)emela_low_box_copy(ctx, &copied, sizeof(copied));\n"
+                        ));
+                        out.push_str(&format!(
+                            "    memcpy(copy->data + (size_t)i * {elem_size}, &new_box, sizeof(new_box));\n"
+                        ));
+                    }
+                }
+                out.push_str("  }\n  return copy;\n}\n\n");
+            }
+            Type::Record(fields) => {
+                out.push_str(&format!(
+                    "static inline {c_ty} emela_low_copy_t{index}(em_low_ctx *ctx, const {c_ty} *v) {{\n"
+                ));
+                out.push_str(&format!("  {c_ty} out = {{0}};\n"));
+                for (field_index, field) in fields.iter().enumerate() {
+                    let expr = format!("v->f{field_index}");
+                    let copied = copy_value_expr(table, field, &expr);
+                    out.push_str(&format!("  out.f{field_index} = {copied};\n"));
+                }
+                out.push_str("  return out;\n}\n\n");
+            }
+            Type::Sum(variants) => {
+                out.push_str(&format!(
+                    "static inline {c_ty} emela_low_copy_t{index}(em_low_ctx *ctx, const {c_ty} *v) {{\n"
+                ));
+                out.push_str(&format!("  {c_ty} out = {{0}};\n"));
+                out.push_str("  out.tag = v->tag;\n");
+                out.push_str("  switch (v->tag) {\n");
+                for (variant_index, fields) in variants.iter().enumerate() {
+                    out.push_str(&format!("    case {variant_index}:\n"));
+                    for (field_index, field) in fields.iter().enumerate() {
+                        let expr = format!("v->u.v{variant_index}.f{field_index}");
+                        let copied = copy_value_expr(table, field, &expr);
+                        out.push_str(&format!(
+                            "      out.u.v{variant_index}.f{field_index} = {copied};\n"
+                        ));
+                    }
+                    out.push_str("      break;\n");
+                }
+                out.push_str("    default:\n");
+                out.push_str("      emela_low_set_invalid(ctx, \"invalid sum tag\");\n");
+                out.push_str("      break;\n");
+                out.push_str("  }\n  return out;\n}\n\n");
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 fn emit_type_definitions(table: &TypeTable, out: &mut String) {
     for (index, ty) in table.types.iter().enumerate() {
         match ty {
@@ -1057,13 +1206,16 @@ fn emit_module_with_table(
     emit_type_definitions(table, &mut out);
     emit_type_helper_prototypes(table, &mut out);
     emit_export_helper_prototypes(table, &mut out);
+    emit_copy_helper_prototypes(table, &mut out);
     if table.types.iter().any(type_needs_helpers)
         || table.types.iter().any(type_needs_export_helper)
+        || table.types.iter().any(type_needs_copy_helper)
     {
         out.push('\n');
     }
     emit_type_helpers(table, &mut out);
     emit_export_helpers(table, &mut out)?;
+    emit_copy_helpers(table, &mut out)?;
     let mut symbols = Vec::with_capacity(module.functions.len());
     for (index, function) in module.functions.iter().enumerate() {
         symbols.push(c_function_symbol(index, &function.function.name));
@@ -1220,6 +1372,13 @@ impl<'a> FunctionEmitter<'a> {
         }
     }
 
+    fn bump_boundary_copy(&mut self) {
+        self.stats.call_boundary_copies += 1;
+        if self.in_loop() {
+            self.stats.loop_call_boundary_copies += 1;
+        }
+    }
+
     fn next_temp(&mut self) -> String {
         let name = format!("low_tmp{}", self.temp_counter);
         self.temp_counter += 1;
@@ -1245,6 +1404,11 @@ impl<'a> FunctionEmitter<'a> {
                 .push_str(&format!("  (void){};\n", value_var(*param)));
         }
         self.out.push_str("  (void)out;\n");
+        // Each invocation tags and resets only its own frame identity, so recursive or mutually
+        // recursive calls of the same function do not reclaim another frame's region arrays.
+        self.out
+            .push_str("  uint64_t region_frame = emela_low_region_frame_new(ctx);\n");
+        self.out.push_str("  (void)region_frame;\n");
         let param_set: FxHashSet<ValueId> = function.params.iter().copied().collect();
         for (vid, value) in function.values.iter() {
             if param_set.contains(&vid) {
@@ -1390,7 +1554,7 @@ impl<'a> FunctionEmitter<'a> {
             RegionKind::Function | RegionKind::LoopIteration
         );
         self.line(format!(
-            "emela_low_tag_region(ctx, {}, {global}, {});",
+            "emela_low_tag_region(ctx, {}, region_frame, {global}, {});",
             value_var(result),
             if scoped { "true" } else { "false" }
         ));
@@ -2196,7 +2360,9 @@ impl<'a> FunctionEmitter<'a> {
                     )
                 })?;
                 self.bump_reset();
-                self.line(format!("emela_low_region_reset(ctx, {global});"));
+                self.line(format!(
+                    "emela_low_region_reset(ctx, region_frame, {global});"
+                ));
             }
             InstOp::DirectCall { callee, args } => {
                 self.emit_direct_call(block, inst_index, result, callee, args)?;
@@ -2346,19 +2512,28 @@ impl<'a> FunctionEmitter<'a> {
                 ),
             ));
         }
-        if record.result.is_none()
-            && result.is_none()
-            && !matches!(
-                record.result_convention,
-                Some(emela_ir::plan::Convention::Value | emela_ir::plan::Convention::Unique)
-            )
-        {
-            // The module verifier already rejects this; keep the emitter's own structured
-            // check so a direct caller of the emitter gets a clear refusal.
-            return Err(self.error(
-                LowCErrorKind::UnsupportedCall,
-                "resultless direct call uses a non-Value/Unique result convention",
-            ));
+        if record.result.is_none() && result.is_none() {
+            match record.result_convention {
+                Some(emela_ir::plan::Convention::Value | emela_ir::plan::Convention::Unique) => {
+                    let ret_ty = &callee_function.function.ret_ty;
+                    if ret_ty.holds_heap_reference() {
+                        return Err(self.error(
+                            LowCErrorKind::UnsupportedCall,
+                            format!(
+                                "resultless direct call with a Value/Unique result convention cannot discard heap-bearing callee result type {ret_ty}; require a result slot"
+                            ),
+                        ));
+                    }
+                }
+                _ => {
+                    // The module verifier already rejects this; keep the emitter's own structured
+                    // check so a direct caller of the emitter gets a clear refusal.
+                    return Err(self.error(
+                        LowCErrorKind::UnsupportedCall,
+                        "resultless direct call uses a non-Value/Unique result convention",
+                    ));
+                }
+            }
         }
         // Match the reference evaluator's direct-call nesting limit before argument export. The
         // counter is decremented after the callee returns so sibling calls reuse the same depth.
@@ -2369,16 +2544,65 @@ impl<'a> FunctionEmitter<'a> {
             let arg_ty = self.value_type(*arg)?.clone();
             self.emit_export_check_live(&arg_ty, &value_var(*arg));
         }
+        let mut arg_exprs: Vec<String> = Vec::with_capacity(args.len());
+        for (index, arg) in args.iter().enumerate() {
+            let arg_ty = self.value_type(*arg)?.clone();
+            let convention = record.arg_conventions[index];
+            match convention {
+                emela_ir::plan::Convention::Value => {
+                    if arg_ty.holds_heap_reference() {
+                        return Err(self.error(
+                            LowCErrorKind::UnsupportedCall,
+                            format!(
+                                "value convention cannot pass heap-bearing argument type {arg_ty}"
+                            ),
+                        ));
+                    }
+                    arg_exprs.push(value_var(*arg));
+                }
+                emela_ir::plan::Convention::ReferenceCounted
+                | emela_ir::plan::Convention::Deopt => {
+                    if holds_array_ref(&arg_ty) {
+                        if !type_needs_copy_helper(&arg_ty) {
+                            return Err(self.error(
+                                LowCErrorKind::UnsupportedOperation,
+                                format!("no copy helper for call argument type {arg_ty}"),
+                            ));
+                        }
+                        let temp = self.next_temp();
+                        let source = value_var(*arg);
+                        let copy_call = match &arg_ty {
+                            Type::Array(_) => format!(
+                                "emela_low_copy_t{}(ctx, {source})",
+                                self.table.index_of(&arg_ty)
+                            ),
+                            _ => format!(
+                                "emela_low_copy_t{}(ctx, &{source})",
+                                self.table.index_of(&arg_ty)
+                            ),
+                        };
+                        self.line(format!(
+                            "{} {temp} = {copy_call};",
+                            self.table.c_type(&arg_ty)
+                        ));
+                        self.emit_status_check();
+                        arg_exprs.push(temp);
+                    } else {
+                        arg_exprs.push(value_var(*arg));
+                    }
+                    if arg_ty.holds_heap_reference() {
+                        self.bump_boundary_copy();
+                    }
+                }
+                _ => arg_exprs.push(value_var(*arg)),
+            }
+        }
         self.bump_call();
         let callee_symbol = c_function_symbol(record.callee, &callee_function.function.name);
         let ret_ty = callee_function.function.ret_ty.clone();
         let out_var = self.next_temp();
         self.line(format!("{} {out_var} = {{0}};", self.table.c_type(&ret_ty)));
-        let args_text = args
-            .iter()
-            .map(|arg| value_var(*arg))
-            .collect::<Vec<_>>()
-            .join(", ");
+        let args_text = arg_exprs.join(", ");
         self.line("ctx->call_depth++;");
         if args_text.is_empty() {
             self.line(format!("{callee_symbol}(ctx, &{out_var});"));

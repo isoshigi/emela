@@ -110,6 +110,7 @@ em_low_array *emela_low_array_new(em_low_ctx *ctx, int32_t len, size_t elem_size
   array->owners = 1;
   array->len = len;
   array->region = EM_LOW_REGION_NONE;
+  array->region_frame = 0;
   array->elem_mode = elem_mode;
   array->freed = false;
   array->elem_size = elem_size;
@@ -255,7 +256,13 @@ em_low_array *emela_low_array_copy_checked(em_low_ctx *ctx, em_low_array *array,
   return copy;
 }
 
-void emela_low_tag_region(em_low_ctx *ctx, em_low_array *array, int32_t region, bool scoped) {
+uint64_t emela_low_region_frame_new(em_low_ctx *ctx) {
+  ctx->next_region_frame++;
+  return ctx->next_region_frame;
+}
+
+void emela_low_tag_region(em_low_ctx *ctx, em_low_array *array, uint64_t frame, int32_t region,
+                          bool scoped) {
   if (ctx->status != EM_LOW_OK) {
     return;
   }
@@ -267,16 +274,18 @@ void emela_low_tag_region(em_low_ctx *ctx, em_low_array *array, int32_t region, 
     emela_low_set_defect(ctx, EM_LOW_DEFECT_OWNERSHIP_VIOLATION);
     return;
   }
-  if (array->region != EM_LOW_REGION_NONE && array->region != region) {
+  if (array->region != EM_LOW_REGION_NONE &&
+      (array->region != region || array->region_frame != frame)) {
     emela_low_set_defect(ctx, EM_LOW_DEFECT_OWNERSHIP_VIOLATION);
     return;
   }
+  array->region_frame = frame;
   array->region = region;
 }
 
-void emela_low_region_reset(em_low_ctx *ctx, int32_t region) {
+void emela_low_region_reset(em_low_ctx *ctx, uint64_t frame, int32_t region) {
   for (em_low_array *array = ctx->arrays; array != NULL; array = array->next) {
-    if (array->region == region && !array->freed) {
+    if (array->region_frame == frame && array->region == region && !array->freed) {
       array->owners = 0;
       array->freed = true;
       emela_low_release_data(array);

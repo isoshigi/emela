@@ -9,8 +9,10 @@ monomorphic Core lowering slice for the fannkuch/n-body hot functions now lives 
 memory-strategy planner foundation lives in `crates/emela-ir/src/plan/` and is documented in
 [`ir-fact-preserving-plan.md`](ir-fact-preserving-plan.md); an explicit non-default C emission
 path for its verified Low SSA is in `emela-codegen-c::low` and documented in
-[`ir-fact-preserving-low-ssa-c.md`](ir-fact-preserving-low-ssa-c.md). The rest of the Core /
-Shape layers and pipeline integration are not implemented there.
+[`ir-fact-preserving-low-ssa-c.md`](ir-fact-preserving-low-ssa-c.md), with an explicit opt-in
+driver boundary in `emela_driver::fact_pipeline` documented in
+[`ir-fact-preserving-plan-pipeline.md`](ir-fact-preserving-plan-pipeline.md). The rest of the
+Core / Shape layers and default pipeline integration are not implemented there.
 
 This record states the concrete vocabulary and rules of the foundation. The existing
 optimisation architecture is in [`optimization.md`](optimization.md).
@@ -478,11 +480,14 @@ Deliberately not in this change:
   the pipeline or target lowering.
 - No target call ABI/backend lowering for the plan vocabulary, finalizer/`with` callback
   execution semantics, ownership or region balance proof beyond the structural verifiers and
-  reference evaluator, or effects/handler state machines. The Low SSA fragment now has explicit
+  reference evaluator, or effects/handler state machines. The Low SSA fragment has explicit
   `Alias`, `RegionReset` and `DirectCall` operations with verifier and reference-evaluator
-  semantics; `DirectCall` uses by-value reference semantics in the evaluator. A separate
-  non-default C emission path for verified materialised Low SSA exists in `emela-codegen-c::low`
-  ([`ir-fact-preserving-low-ssa-c.md`](ir-fact-preserving-low-ssa-c.md)); default target codegen
-  and the final shared-heap call contract remain future work.
+  semantics; `DirectCall` uses the shared-heap ownership/calling-convention contract recorded in
+  [`ir-fact-preserving-plan-pipeline.md`](ir-fact-preserving-plan-pipeline.md) (including
+  convention-aware evaluator APIs and value-copy fallback boundaries). A separate non-default C
+  emission path for verified materialised Low SSA exists in `emela-codegen-c::low`
+  ([`ir-fact-preserving-low-ssa-c.md`](ir-fact-preserving-low-ssa-c.md)), reachable through the
+  explicit opt-in driver boundary; default target codegen and default pipeline replacement remain
+  future work.
 - No replacement of existing analyses (`Values`, `ArrayElementForm`, `sizes`, `ranges`,
   ownership, effects) yet; their facts are the source vocabulary this design consolidates.

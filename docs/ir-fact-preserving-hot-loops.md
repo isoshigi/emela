@@ -7,7 +7,9 @@ lowering slice using this vocabulary for the real benchmark hot functions is imp
 [`ir-fact-preserving-core-lowering.md`](ir-fact-preserving-core-lowering.md). A Plan IR and
 memory-strategy planner foundation on top of these facts and hot-loop models is recorded in
 [`ir-fact-preserving-plan.md`](ir-fact-preserving-plan.md); it does not replace the reference
-models or wire into the compiler pipeline yet.
+models or wire into the default compiler pipeline yet. An explicit opt-in driver boundary and the
+finalized shared-heap direct-call contract are recorded in
+[`ir-fact-preserving-plan-pipeline.md`](ir-fact-preserving-plan-pipeline.md).
 
 ## 1. Scope
 
@@ -252,7 +254,10 @@ compiler lowering, not a backend implementation.
 - The default step limit is 10,000,000 operations; `eval_with_limit` sets another limit.
 - Effects and observation events are counted but the evaluator does not model host calls,
   suspension scheduling, `with` releases or finalizers. The `Fail` terminator returns
-  `Outcome::Failed` with its error value and order token. Calls are absent from the fragment.
+  `Outcome::Failed` with its error value and order token. Source lowering emits no `DirectCall`;
+  the Plan materialiser adds explicit `DirectCall` operations with shared-heap evaluation
+  (`eval_module*` shared heap; `materialized_module` convention-aware APIs) as described in
+  [`ir-fact-preserving-plan-pipeline.md`](ir-fact-preserving-plan-pipeline.md).
 
 ## 5. Models and expected results
 
@@ -384,13 +389,13 @@ they do not execute the Emela compiler or replace the existing LIR pipeline.
 - Complete the surrounding language semantics not in this fragment (whole-program calls,
   output/host operations, finalizers, `with` release order, suspend/fail landings,
   strings/show), or document where a lower layer handles them, before wiring the new lowering
-  into the compiler pipeline.
+  into the default compiler pipeline.
 - The Plan IR foundation (`crates/emela-ir/src/plan/`) plans these shapes with explicit element
   layouts, borrow/unique/region/RC strategies, release points and direct-call conventions,
   verifies the decisions and materialises them into verified Low SSA. An explicit non-default
-  native C path for those materialised functions exists in `emela-codegen-c::low` and is
-  recorded in [`ir-fact-preserving-low-ssa-c.md`](ir-fact-preserving-low-ssa-c.md); neither the
-  plan layer nor the C path is used by the existing LIR pipeline yet. See
-  [`ir-fact-preserving-plan.md`](ir-fact-preserving-plan.md) and
-  [`ir-fact-preserving-low-ssa-c.md`](ir-fact-preserving-low-ssa-c.md) for the exact
-  boundaries.
+  native C path for those materialised functions exists in `emela-codegen-c::low`
+  ([`ir-fact-preserving-low-ssa-c.md`](ir-fact-preserving-low-ssa-c.md)), and an explicit opt-in
+  driver boundary in `emela_driver::fact_pipeline` lowers/plans/materialises/emits/executes
+  supported monomorphic Core functions with structured fallback and per-function reports
+  ([`ir-fact-preserving-plan-pipeline.md`](ir-fact-preserving-plan-pipeline.md)); neither is used
+  by the default LIR pipeline yet.

@@ -300,9 +300,12 @@ Core/LIR/codegen path and its observable output are unchanged. The reasons are c
 - The new lowering is a reference evaluator and verifier slice, not a C/WASM/JS backend. A
   separate explicit C emission path for the tested Low SSA materialisation exists in
   `emela-codegen-c::low` (see [`ir-fact-preserving-low-ssa-c.md`](ir-fact-preserving-low-ssa-c.md)),
-  but it is not wired into `emela-core`/`emela-lir`/codegen: doing that before backend contract
-  implementation and reachable whole-program coverage would create a second unvalidated code
-  path; an env-gated pipeline hook was therefore not added.
+  and an explicit opt-in driver boundary in `emela_driver::fact_pipeline` (see
+  [`ir-fact-preserving-plan-pipeline.md`](ir-fact-preserving-plan-pipeline.md)) runs supported
+  monomorphic Core functions through plan/materialise/Low C with per-function reports and falls
+  back to the existing native compiler for unsupported whole-program entries. Neither is wired
+  into the default `emela-core`/`emela-lir`/codegen pipeline, and no default-behaviour env hook or
+  default replacement was added.
 - This slice deliberately does not perform fact-producing analyses or guard removal. The next
   steps are range/size/loop-invariant proof production, `ArrayGetProven` conversion with
   translation validation, ownership/`Drop` balancing (including aggregate destruction that

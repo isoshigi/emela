@@ -11,6 +11,7 @@ mod ide;
 mod ir_fact_core_lowering;
 mod ir_fact_low_c;
 mod ir_fact_plan;
+mod ir_fact_plan_pipeline;
 mod opt;
 mod project;
 mod runtime;

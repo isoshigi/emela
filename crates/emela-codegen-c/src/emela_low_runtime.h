@@ -28,9 +28,11 @@
  *   defect rather than a use-after-free. The element buffer is released when the object becomes
  *   freed; the header stays registered in the context until context destruction so stale
  *   pointers are still diagnosed.
- * - `RegionReset` frees the element buffers of every live array tagged with the region and
- *   marks them freed. It does not touch independently owned objects or release nested arrays
- *   held in element slots (matching the reference evaluator's non-cascading reset).
+ * - Region tags combine the active invocation's frame identity with the module-global region
+ *   id. `RegionReset` frees the element buffers of every live array tagged with the current
+ *   invocation's frame and region and marks them freed; it does not touch independently owned,
+ *   untagged, or other-invocation objects and does not release nested arrays held in element
+ *   slots (matching the reference evaluator's non-cascading reset).
  * - Context destruction releases every remaining array header/data and every box/string buffer
  *   allocated through the context.
  * - `call_depth` counts active direct calls. The generated code checks it against
@@ -114,6 +116,7 @@ typedef struct em_low_array {
   uint32_t owners;
   int32_t len;
   int32_t region; /* EM_LOW_REGION_NONE, or a module-unique region id */
+  uint64_t region_frame; /* invocation frame identity paired with `region` */
   int32_t elem_mode;
   bool freed;
   size_t elem_size;
@@ -153,6 +156,7 @@ typedef struct em_low_ctx {
   size_t owned_len;
   size_t owned_cap;
   uint32_t call_depth;
+  uint64_t next_region_frame;
 } em_low_ctx;
 
 static inline double emela_low_f64_from_bits(uint64_t bits) {
@@ -215,8 +219,10 @@ unsigned char *emela_low_array_set_unique_slot(em_low_ctx *ctx, em_low_array *ar
                                                int32_t elem_mode);
 em_low_array *emela_low_array_copy_checked(em_low_ctx *ctx, em_low_array *array, int32_t index,
                                            size_t elem_size, int32_t elem_mode);
-void emela_low_tag_region(em_low_ctx *ctx, em_low_array *array, int32_t region, bool scoped);
-void emela_low_region_reset(em_low_ctx *ctx, int32_t region);
+uint64_t emela_low_region_frame_new(em_low_ctx *ctx);
+void emela_low_tag_region(em_low_ctx *ctx, em_low_array *array, uint64_t frame, int32_t region,
+                          bool scoped);
+void emela_low_region_reset(em_low_ctx *ctx, uint64_t frame, int32_t region);
 
 void emela_low_set_defect(em_low_ctx *ctx, int32_t kind);
 void emela_low_set_invalid(em_low_ctx *ctx, const char *message);

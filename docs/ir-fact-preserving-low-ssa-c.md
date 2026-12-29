@@ -5,9 +5,12 @@ Status: implemented as a separate, explicit C emission path in `emela-codegen-c:
 `crates/emela-codegen-c/src/emela_low_runtime.{h,c}`. It consumes verified
 `emela_ir::plan::MaterializedFunction` and `MaterializedModule` values and is covered by
 `crates/emela-codegen-c/tests/low.rs` (3 emission/refusal tests) and
-`crates/emela-driver/tests/ir_fact_low_c.rs` (15 differential tests). It is not connected to the
-default Core/LIR/codegen pipeline, changes no compiler or runtime behaviour, leaves the existing
-Heap IR C runner and `emela_runtime.c` untouched, and adds nothing to `spec/`.
+`crates/emela-driver/tests/ir_fact_low_c.rs` (30 differential tests). The explicit opt-in driver
+boundary (`emela_driver::fact_pipeline`) and the finalized shared-heap direct-call contract are
+recorded in [`ir-fact-preserving-plan-pipeline.md`](ir-fact-preserving-plan-pipeline.md). It is
+not connected to the default Core/LIR/codegen pipeline, changes no compiler or runtime behaviour,
+leaves the existing Heap IR C runner and `emela_runtime.c` untouched, and adds nothing to
+`spec/`.
 
 This record covers the supported fragment, the deterministic C layout and ABI, runtime and
 ownership/region/COW semantics, guard and defect behaviour, the direct-call shared-heap ABI,
@@ -74,11 +77,16 @@ helper names and function symbols are deterministic and independent of hash-map 
   definitions). `emela_low_export_live_t<N>` for arrays whose element type recursively contains
   an array and for record/sum types containing arrays (recursive export liveness for `Return`
   and direct-call arguments). Generated helpers are `static inline`;
+- `emela_low_copy_t<N>` for array types and record/sum types that recursively hold arrays, used
+  by the value-copy boundary of `ReferenceCounted`/`Deopt` direct-call arguments (arrays are
+  fresh one-owner objects with recursively copied elements; scalar fields copy by value);
 - `emela_low_fn_<module_index>_<sanitized_name>` for functions;
 - `v<raw_value_index>` for SSA values, `low_tmp<N>` for emitter temporaries and
   `emela_low_b<raw_block_index>` for block labels;
-- module-global region ids are assigned sequentially over functions and their region arenas, so
-  shared-heap calls cannot confuse a caller region with a callee region.
+- module-global region ids are assigned sequentially over functions and their region arenas, and
+  tag helpers pair them with a fresh per-invocation frame identity obtained from the context, so
+  shared-heap calls, including recursive and mutually recursive calls of the same function, cannot
+  confuse a caller region with a callee region.
 
 ### 2.1 Array element layout
 
@@ -109,12 +117,14 @@ the same deterministic default as Core lowering when a nested value has no expli
 The default Heap IR runtime is not included or modified.
 
 - `em_low_array` fields: `owners` (uint32), `len`, `region` (`EM_LOW_REGION_NONE` or a
-  module-global region id), `elem_mode`, `freed`, `elem_size`, `data`, `next`. Headers remain
+  module-global region id), `region_frame` (the tagging invocation's frame identity),
+  `elem_mode`, `freed`, `elem_size`, `data`, `next`. Headers remain
   registered in the context after becoming freed so stale pointers are diagnosed; element
   buffers are released when the object becomes freed by owner count zero or a region reset.
 - `em_low_ctx` carries the outcome status, defect/failure fields, message storage, the ordered
   trace of observation/drop/defect/fail events, the array registry, the list of context-owned
-  allocations (word-layout boxes and appended-string buffers) and the active direct-call depth.
+  allocations (word-layout boxes and appended-string buffers), the active direct-call depth and
+  the invocation frame counter used for region tags.
   Order tokens are stored as `uint32_t` in trace events and context outcome fields; an absent
   defect order is represented by `has_defect_order` (and `has_fail_order` tracks the failure
   order), so token `0` remains distinct from absence. The harness prints order tokens as
@@ -186,10 +196,12 @@ The emitted runtime follows the reference evaluator's observable ownership rules
   Retain/release helpers for records and sums are generated once per structural type and
   recurse through record/sum fields, retaining or releasing each array field object once;
   retaining an array reference does not traverse that array's elements.
-- `RegionReset` walks the context registry and, for every live array tagged with the target
-  module-global region, marks it freed, zeroes its owner count and releases its element buffer.
-  It does not cascade to nested arrays and does not touch untagged or independently owned
-  objects. `ReprConvert` to `Region`, and any instruction result carrying a region fact, tag the
+- `RegionReset` walks the context registry and, for every live array tagged with the current
+  invocation frame and target module-global region, marks it freed, zeroes its owner count and
+  releases its element buffer. It does not cascade to nested arrays and does not touch
+  untagged, independently owned or other-invocation objects; a recursive callee's reset therefore
+  leaves the caller frame's arrays live, while loop-iteration regions still reset prior
+  iterations in the same frame. `ReprConvert` to `Region`, and any instruction result carrying a region fact, tag the
   array with the evaluator's live/owner/conflict checks. An owning extraction result from a
   region container retains the extracted array, so it remains live after the container's reset;
   stale uses after a reset observe `OwnershipViolation`, not use-after-free.
@@ -225,36 +237,57 @@ The emitted runtime follows the reference evaluator's observable ownership rules
 `DirectCall` instructions are emitted as C calls to the callee symbol after matching the
 instruction to exactly one `MaterializedCall` record and checking the callee name, indices,
 argument convention count and result rules. The module verifier remains authoritative for the
-convention agreement and fast-convention safety preconditions.
+convention agreement, fast-convention safety preconditions and the shared-heap call contract
+described in [`ir-fact-preserving-plan-pipeline.md`](ir-fact-preserving-plan-pipeline.md).
 
-The C ABI passes scalar, string, record and sum values by value and array values as
-`em_low_array *` references into the shared evaluation context. No implicit retain/release is
-inserted at the call boundary: the materialized IR keeps explicit `Share`/`Drop` operations and
-ownership conventions, and the shared heap preserves array identity. Before the call, each
-argument's reachable arrays undergo the evaluator's recursive export liveness check (through
-record/sum fields and array elements in inline and boxed element layouts). A call attempted at
-active depth `EM_LOW_MAX_CALL_DEPTH` (64) sets the invalid-program status with the message
-`direct call nesting exceeds 64` and does not enter the callee, matching the evaluator's depth
-limit without overflowing the C stack; recursive modules remain allowed by module
-verification. Otherwise the generated code increments `ctx->call_depth`, calls the callee and
-decrements the depth after the callee returns. After the call the status is propagated and a
-returned value is bound to the call result (with result region tagging). Defects, failures and
-trace events from the callee remain in the shared context and propagate in order.
+All functions called from one Low C entry execute in one `em_low_ctx` heap/context and share
+array identity. The C ABI passes scalar, string, record and sum values by value and array values
+as `em_low_array *` references into that shared context. The call boundary applies the chosen
+conventions explicitly:
 
-This differs from the reference module evaluator's call boundary, which exports arguments into
-a fresh evaluator (deep-copying arrays) and imports returned values into a new parent heap. The
-C ABI instead passes array arguments as shared `em_low_array *` pointers into the same context
-with no implicit retain/release at the call boundary. Therefore a callee's array mutations
-(`ArraySetUnique`/`ArraySetCopy` or slot writes) are visible in the caller's array object, owner
-count changes and region tags persist across the call, multiple arguments or nested container
-fields that alias the same array share one runtime object and owner count, and returned arrays
-are the same shared objects rather than fresh imports. Calls whose observable behaviour is the
-value result and ordered trace without observing those shared-heap effects (such as the tested
-read-only shared-array length call and the liveness-defect case before callee entry) agree with
-the evaluator. Cases that observe array identity, mutation visibility or owner counts across
-the call boundary are not claimed to equal the evaluator's deep-copy semantics; a later
-integration must state the final call ownership contract for unique/region transfer and array
-results explicitly.
+- `Value` passes only heap-free scalars/inline values by value; the verifier/emitter rejects
+  heap-bearing `Value` arguments or results. A resultless `Value` call is allowed only when the
+  callee return type is scalar or inline; a heap-bearing callee return requires a result slot.
+- `Borrowed` and `Region` pass a shared pointer without copying, retaining or releasing. The
+  module verifier checks the callee parameter is used only as a read-only non-retaining view: it
+  rejects `Drop`, `Share`, `ArraySetUnique`, `ArraySetCopy`, `OwnershipUnique`, container
+  construction/repeat/store of the alias (`RecordNew`, `EnumNew`, `ArrayFromList`, `ArrayRepeat`
+  value), owning `ArrayGet`/`ArrayGetProven`/`RecordGet`/`EnumField` extraction, `ToRegion`,
+  escape through `Return`/`Fail`/defect or a container result, and non-borrowing call, following
+  aliases, extraction results, container results and branch parameters. Region ids are
+  module-global across functions and paired with a per-invocation frame identity at tag time, so a
+  callee region reset cannot reclaim a caller-frame object, including in recursive invocations.
+- `Unique` transfers ownership with no copy and no owner-count change; the callee sees the same
+  object (and may mutate it in place when its owner count is one), and a `Unique` result transfers
+  the returned token back. A resultless `Unique` call is allowed only for scalar/inline callee
+  return types; heap-bearing results require a result slot. `Unique` arguments and result slots
+  must be non-region `Owned`/`Unique` values (no `facts.region`, not `Repr::Region`). The verifier
+  builds an undirected token alias equivalence over `Alias`, `ReprConvert`, `ArraySetUnique`
+  results and non-loop-local branch argument/parameter pairs, rejects duplicate or
+  mixed-convention same-token uses in one call, and propagates the transferred token
+  flow-sensitively over the CFG to reject post-call uses or aliases while accepting loop-carried
+  transfers whose back edge carries a fresh value.
+- `ReferenceCounted` and `Deopt` copy heap-bearing arguments before the call: generated
+  `emela_low_copy_t<N>` helpers recursively copy arrays and records/sums containing arrays
+  (fresh arrays, recursively copied elements/fields); strings, errors and records/sums without
+  array fields copy by value. The copies isolate callee mutations, drops, owner-count probes and
+  region tags from the caller's objects and owner counts. Returned values transfer to the caller
+  without a second copy. Every heap-bearing `ReferenceCounted`/`Deopt` argument increments
+  `call_boundary_copies` (and `loop_call_boundary_copies` when the call is in a loop block).
+
+Before the call, each argument's reachable arrays undergo the evaluator's recursive export
+liveness check (through record/sum fields and array elements in inline and boxed element
+layouts); a call attempted at active depth `EM_LOW_MAX_CALL_DEPTH` (64) sets the invalid-program
+status with the message `direct call nesting exceeds 64` and does not enter the callee, matching
+the evaluator's depth limit without overflowing the C stack. Otherwise the generated code
+increments `ctx->call_depth`, calls the callee and decrements the depth after the callee returns.
+After the call the status is propagated and a returned value is bound to the call result (with
+result region tagging). Defects, failures and trace events from the callee remain in the shared
+context and propagate in order. The reference evaluator now implements the same shared-heap
+contract in `eval_materialized_module_traced_with_limit` (with the bare `eval_module*` APIs using
+the shared heap without convention-boundary copies), so array aliasing, mutation isolation,
+owner-count observations, region crossings, returned arrays, failure and defect order are
+differentially tested against emitted C.
 
 ## 7. Deterministic output and differential harness
 
@@ -278,9 +311,10 @@ trace events and one outcome line:
 - `outcome failed <order> <error>`
 - `outcome unreachable` / `outcome invalid <message|->`
 
-The driver differential helper converts `eval_traced_with_limit` /
-`eval_module_traced_with_limit` results to exactly the same lines, so differences in values,
-Float bits, trace order, defect messages or orders fail the comparison directly.
+The driver differential helper converts `eval_traced_with_limit` (standalone functions) /
+`eval_materialized_module_traced_with_limit` (modules with call records) results to exactly the
+same lines, so differences in values, Float bits, trace order, defect messages or orders fail the
+comparison directly.
 
 ## 8. Differential tests and results
 
@@ -308,12 +342,60 @@ hot functions and synthetic materialisation fixtures:
   array unchanged and returns the independently written copy; region extraction survives its
   container's reset; a loop-iteration region resets across block-parameter back edges and returns
   the expected sum.
-- **Direct call**: a materialized module with a read-only shared array parameter and direct call
-  result slot prints the same trace/returned value as `eval_module_traced_with_limit`; a
-  recursive direct-call module matches the evaluator up to depth 64 and returns the exact
-  invalid-program outcome at depth 65 and deeper, without overflowing the C stack; a call whose
-  argument contains a freed nested array is rejected by recursive export liveness before the
-  callee executes, and the callee's observation trace is absent.
+- **Direct call contract**: a materialized module with a borrowed read-only shared array
+  parameter and direct call result slot prints the same trace/returned value as
+  `eval_materialized_module_traced_with_limit`; a recursive direct-call module matches the
+  evaluator up to depth 64 and returns the exact invalid-program outcome at depth 65 and deeper,
+  without overflowing the C stack; a call whose argument contains a freed nested array is
+  rejected by recursive export liveness before the callee executes, and the callee's observation
+  trace is absent. `direct_call_contract_shared_heap_low_ssa_c_matches_evaluator` checks
+  `Unique` transfer with in-place mutation, owner-count probe and returned array identity;
+  `ReferenceCounted` deep copy with caller mutation isolation, `OwnershipUnique` probe after the
+  call and returned copy; nested `Array[Array[Int]]` deep copying with a replaced inner array;
+  and asserts `call_boundary_copies`/`loop_call_boundary_copies` (0 for `Unique`, 1 for the
+  copied array arguments). `direct_call_region_transfer_resets_do_not_cross_low_ssa_c_matches_evaluator`
+  checks a caller-region array surviving a callee's own function-region reset (both sides emit
+  resets and the call uses `Region`, with 0 boundary copies).
+  `direct_call_deopt_failure_and_trace_order_low_ssa_c_matches_evaluator` checks a `Deopt`
+  argument copy with callee mutation, ordered observation events and a defect, asserting one
+  boundary copy. `direct_call_reference_counted_drop_and_fail_low_ssa_c_matches_evaluator`
+  checks a callee drop of its copied argument leaving the caller token unique, and ordered suspend
+  observation, fail and failed outcome (asserting one and two boundary copies respectively for
+  the array and array/error heap-bearing arguments). `direct_call_boundary_copy_record_sum_and_string_low_ssa_c`
+  covers both `ReferenceCounted` and `Deopt` with record, sum and string arguments: the callee
+  retains its extracted record/sum field and appends to its string copy, while the caller's
+  original array owner count remains one, the returned record/string values match the evaluator,
+  and each heap-bearing argument counts one boundary copy. `direct_call_loop_boundary_copy_stats_low_ssa_c`
+  places a `ReferenceCounted` direct call in a natural loop and asserts
+  `direct_calls`/`loop_direct_calls` and `call_boundary_copies`/`loop_call_boundary_copies` are
+  each one. `direct_call_contract_refuses_unsupported_shapes_low_ssa_c` checks structured
+  refusals for heap-bearing `Value`, post-call use of a `Unique` transfer, duplicate unique
+  transfer, and a borrowed callee parameter that drops its argument (both
+  `verify_materialized_module` and `emit_low_module` refuse it).
+  `direct_call_contract_refuses_borrowed_containers_and_owning_extractions_low_ssa_c` covers
+  `RecordNew`, `EnumNew`, `ArrayFromList`, `ArrayRepeat`, `ArraySetCopy` array/value and
+  `ArraySetUnique` value retention, owning `ArrayGet`/`ArrayGetProven`/`RecordGet`/`EnumField`
+  extraction, returned container and failed alias escape, `Region` convention rejection, and a
+  valid read-only branch-forwarded non-owning extraction that runs identically in C and the
+  evaluator. `direct_call_contract_refuses_unique_transfers_through_branch_and_conversion_aliases_low_ssa_c`
+  covers post-transfer use through a branch parameter, duplicate transfer of one token through
+  two branch parameters, reverse `ReprConvert` alias use, and a valid branch-forwarded `Unique`
+  transfer. `direct_call_contract_checks_resultless_heap_results_low_ssa_c` refuses resultless
+  `Value`/`Unique` calls returning a heap array and executes scalar and inline resultless
+  `Value`/`Unique` calls. `recursive_region_frame_reset_low_ssa_c_matches_evaluator` allocates a
+  function-region array before a recursive call and returns the outer frame's live length after
+  the inner invocation's reset (matching the evaluator and returning `6`), and does the same for
+  a mutually recursive function pair (returning `4`), proving region tags are call-frame-qualified. `direct_call_contract_refuses_region_stored_unique_low_ssa_c` refuses
+  `Unique` arguments with `facts.region` or `Repr::Region`, refuses region-stored `Unique` result
+  slots, and still executes a plain `Unique` identity transfer differentially.
+  `direct_call_contract_mixed_conventions_same_token_low_ssa_c` refuses the same token passed as
+  `Unique` and `Borrowed` directly or through a branch parameter, and runs a valid call with
+  distinct tokens differentially. `direct_call_contract_loop_carried_unique_transfers_low_ssa_c`
+  runs valid loop-carried `Unique` transfers whose back edge carries a fresh `ArrayRepeat` value
+  or a fresh call result (returning `5` in both C and the evaluator), while a back edge carrying
+  the consumed token is still refused. `direct_call_contract_borrowed_read_only_gaps_low_ssa_c`
+  covers read-only refusals for `Share`, `OwnershipUnique`, `ArraySetUnique` array-side branch
+  alias use, `ReprConvert` to `Region`, and defect-message escapes.
 - **Nested aggregates**: arrays of records containing nested arrays in both `InlineAggregate` and
   word-boxed layouts run extraction, `OwnershipUnique` probes and `ArraySetCopy`; the probes
   observe owner-count changes from owning extraction and COW retention, and source/copy values
@@ -362,6 +444,13 @@ timing are not measured here.
 | n-body `velocities` | 2 / 1 | 0 | 2 / 1 | 0 | 0 / 0 | 0 | 2 / 2 | 0 |
 | n-body `simulate` | 4 / 3 | 0 | 4 / 3 | 0 | 0 / 0 | 0 | 3 / 3 | 0 |
 
+`LowCFunctionStats` also reports `call_boundary_copies`/`loop_call_boundary_copies` for
+`ReferenceCounted`/`Deopt` heap-argument copies (one per heap-bearing argument, including arrays,
+records/sums, strings and errors); the real benchmark hot functions contain no direct calls, so
+these counts are 0 there and are covered and asserted by the synthetic direct-call contract tests. Static emitted C module/function source byte sizes measured through the explicit driver
+boundary are recorded in [`ir-fact-preserving-plan-pipeline.md`](ir-fact-preserving-plan-pipeline.md)
+§5.
+
 Compiled-code check: each generated module was compiled with
 `cc -std=c11 -O2 -ffp-contract=off -fno-strict-aliasing -pthread -I. -c` and `objdump -dr` was
 used to count relocations to `emela_low_array_{share,drop,retain_ref,release_ref}`. The counts
@@ -383,20 +472,20 @@ baselines; no performance or code-size claim is made.
 
 ## 10. Remaining gaps and recommended next split
 
-- **Default pipeline replacement**: the new path is not wired into `emela-core`, `emela-lir` or
-  default `emela-codegen-c` compilation, and no old pass is removed. The next split should define
-  the integration boundary, route selected monomorphic Core functions/materialized plans through
-  `low`, and keep the existing compiler path and differential tests as the fallback until
-  full-program comparison passes.
-- **Shared-heap call ownership contract**: finalize the target call ABI for unique/region
-  transfers, array arguments that may mutate/escape, array results, and cross-call ownership
-  observations; the current C ABI passes array references through the shared context without
-  implicit reference-count changes (so caller-visible mutations, shared owner counts/region
-  tags and returned-array identity differ from the evaluator's deep-copy boundary; the exact
-  differences are described in §6), while the reference evaluator deep-copies at call
-  boundaries. The direct-call nesting limit already matches the evaluator's depth-64 defined
-  invalid-program outcome. Add differential/translation-validation tests once the target
-  contract is fixed.
+- **Default pipeline replacement**: the new path is still not wired into `emela-core`,
+  `emela-lir` or default `emela-codegen-c` compilation, and no old pass is removed. An explicit
+  opt-in driver boundary (`emela_driver::fact_pipeline`) now lowers/plans/materialises/emits
+  supported monomorphic Core functions, runs them through Low C, reports per-function stats and
+  falls back to the existing native compiler path for unsupported whole-program entries; see
+  [`ir-fact-preserving-plan-pipeline.md`](ir-fact-preserving-plan-pipeline.md). The next split
+  should keep this boundary explicit until whole-program comparison passes, then migrate the
+  default pipeline and remove old passes.
+- **Shared-heap call ownership contract**: finalized and implemented in the reference evaluator
+  and C path (see [`ir-fact-preserving-plan-pipeline.md`](ir-fact-preserving-plan-pipeline.md)
+  §1): shared-heap `Value`/`Borrowed`/`Region`/`Unique` semantics with verifier-enforced
+  read-only and last-use rules, and value-copy boundaries for `ReferenceCounted`/`Deopt`
+  heap arguments. Real finalizer callbacks, host calls, a target reference-count ABI without
+  copies and effects/suspension state machines remain outside this path.
 - **Finalizer and host callbacks**: `Observe`/`Drop` ordering is emitted and tested, but real
   finalizer/`with` callbacks and host calls are not executed; the C path does not claim callback
   semantics yet.
@@ -417,11 +506,12 @@ cargo test -p emela-ir
 cargo test -p emela-codegen-c
 cargo test -p emela-codegen-c --test low
 cargo test -p emela-driver --test tests ir_fact_low_c -- --nocapture
+cargo test -p emela-driver --test tests ir_fact_plan_pipeline -- --nocapture
 cargo test -p emela-driver --test tests ir_fact_plan -- --nocapture
 cargo test -p emela-driver --test tests ir_fact_core_lowering -- --nocapture
 cargo test -p emela-core -p emela-lir --lib
 cargo check --workspace
-cargo clippy -p emela-ir -p emela-codegen-c --all-targets -- -D warnings
+cargo clippy -p emela-ir -p emela-codegen-c -p emela-driver --all-targets -- -D warnings
 cargo fmt --all -- --check
 PYTHONDONTWRITEBYTECODE=1 python3 -B -m unittest discover -s benchmark/ir-measurement/tests -v
 ```

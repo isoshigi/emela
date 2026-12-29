@@ -14,6 +14,7 @@ mod backend;
 mod check;
 mod command;
 mod diagnostic;
+mod fact_pipeline;
 mod frontend;
 mod ide;
 mod js_host;
@@ -42,6 +43,13 @@ pub use diagnostic::{Diagnostic, HELP_PREFIX, Label, Location, Severity, Span, e
 /// The lowered program the output stages read ([`Backend`]).
 pub use emela_core::Module as CoreModule;
 pub use emela_resolve::OsFs;
+pub use fact_pipeline::{
+    FactPipelineError, FactPipelineOptions, FactPipelineReport, FactPipelineStage,
+    FunctionFallback, FunctionPipelineReport, FunctionPreparation, LowCFunctionOutcome,
+    LowCFunctionRun, ProgramRunOutcome, compile_native_program, inspect_core_module,
+    prepare_core_function, prepare_core_functions, prepare_fact_function, run_core_function_low_c,
+    run_core_program_with_fallback, run_planned_function_low_c,
+};
 pub use frontend::{Lower, ParseOnly, Resolve, Typecheck};
 pub use ide::actions::{CodeAction, CodeActionKind};
 pub use ide::complete::{Completion, CompletionKind};

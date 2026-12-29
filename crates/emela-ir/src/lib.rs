@@ -39,9 +39,10 @@ pub use contracts::{
     CONTRACTS, ContractId, ContractSpec, GuardKind, OwnershipContract, contract, contract_for_op,
 };
 pub use eval::{
-    EvalResult, EvalValue, OpCounts, Outcome, TraceEvent, TracedEvalResult, eval, eval_module,
-    eval_module_traced_with_limit, eval_module_with_limit, eval_traced, eval_traced_with_limit,
-    eval_with_limit,
+    EvalResult, EvalValue, OpCounts, Outcome, TraceEvent, TracedEvalResult, eval,
+    eval_materialized_module, eval_materialized_module_traced_with_limit,
+    eval_materialized_module_with_limit, eval_module, eval_module_traced_with_limit,
+    eval_module_with_limit, eval_traced, eval_traced_with_limit, eval_with_limit,
 };
 pub use facts::*;
 pub use from_core::{LowerError, LowerErrorKind, lower_function, lower_monomorphic};

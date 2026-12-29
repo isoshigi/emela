@@ -6,9 +6,13 @@ Status: implemented as an explicit layer in `crates/emela-ir/src/plan/` and cove
 `crates/emela-driver/tests/ir_fact_plan.rs`. An explicit non-default C emission path for the
 materialised Low SSA is implemented in `emela-codegen-c::low`, recorded in
 [`ir-fact-preserving-low-ssa-c.md`](ir-fact-preserving-low-ssa-c.md) and covered by
-`crates/emela-codegen-c/tests/low.rs` and `crates/emela-driver/tests/ir_fact_low_c.rs`. The
-Plan IR and its C path are not connected to the existing Core/LIR/codegen pipeline, change no
-compiler or runtime behaviour, and add nothing to `spec/`. The fact vocabulary and SSA fragment
+`crates/emela-codegen-c/tests/low.rs` and `crates/emela-driver/tests/ir_fact_low_c.rs` (30
+differential tests), with an explicit opt-in driver boundary in
+`emela_driver::fact_pipeline` covered by `crates/emela-driver/tests/ir_fact_plan_pipeline.rs`
+(7 tests) and recorded in
+[`ir-fact-preserving-plan-pipeline.md`](ir-fact-preserving-plan-pipeline.md). The Plan IR and
+its C path are not connected to the default Core/LIR/codegen pipeline, change no compiler or
+runtime behaviour, and add nothing to `spec/`. The fact vocabulary and SSA fragment
 they build on are recorded in [`ir-fact-preserving-design.md`](ir-fact-preserving-design.md),
 [`ir-fact-preserving-hot-loops.md`](ir-fact-preserving-hot-loops.md) and
 [`ir-fact-preserving-core-lowering.md`](ir-fact-preserving-core-lowering.md).
@@ -439,18 +443,42 @@ and its own fallback/guard/release-emission checks, then builds Low SSA and veri
   argument/result types and uniqueness of non-empty function names, scans every function
   instruction for `DirectCall` and requires exactly one matching record, checks argument
   convention count and that `Borrowed`/`Region` cannot be result conventions, requires a result
-  slot for non-`Value`/`Unique` results, rejects unrecorded source `DirectCall` instructions,
-  checks specialization agreement, and requires fast ownership conventions (`Borrowed`,
-  `Unique`, `Region`) only when fail/suspend are `Known(false)` and host interaction is false
-  (`Unknown` is not safe). `Value` scalar/inline pass-by-value is not an ownership-cleanup fast
-  convention, matching the planner and plan verifier, so it stays valid on failing, suspending or
-  host calls. The explicit non-default C path in `emela-codegen-c::low` emits `DirectCall` with
-  the materialised call records and a shared-heap pointer ABI (see
-  [`ir-fact-preserving-low-ssa-c.md`](ir-fact-preserving-low-ssa-c.md)); target call ABIs for
-  the default backends and the final unique/region transfer contract remain future work. The
-  reference module evaluator (`eval_module`, `eval_module_traced_with_limit`) gives by-value call
-  semantics: arguments are exported into a fresh callee evaluation and the returned value is
-  imported into the caller.
+  slot for non-`Value`/`Unique` results and for `Value`/`Unique` results whose callee return type
+  is heap-bearing (a resultless `Value`/`Unique` call is valid only for a scalar or inline
+  return type), rejects unrecorded source `DirectCall` instructions, checks specialization
+  agreement, and requires fast ownership conventions (`Borrowed`, `Unique`, `Region`) only when
+  fail/suspend are `Known(false)` and host interaction is false (`Unknown` is not safe). The
+  module verifier refuses a `Borrowed`/`Region` callee parameter used by `Drop`, `Share`,
+  `ArraySetUnique`, `ArraySetCopy` (array or value), `OwnershipUnique`, `RecordNew`, `EnumNew`,
+  `ArrayFromList`, `ArrayRepeat` value, owning `ArrayGet`/`ArrayGetProven`/`RecordGet`/`EnumField`
+  extraction, `ReprConvert` to `Region`, escaping `Return`/`Fail`/defect message, or a
+  non-borrowing direct call; the alias closure follows `Alias`, `ReprConvert`, heap-bearing
+  extraction results, container results and branch parameters so only read-only non-retaining
+  uses are accepted. For `Unique` transfers it requires non-region `Owned`/`Unique` argument and
+  result tokens (rejecting a `facts.region` fact or `Repr::Region` representation, including
+  region-stored results), builds an undirected token equivalence over `Alias`, `ReprConvert`,
+  `ArraySetUnique` results and non-loop-local branch argument/parameter pairs, rejects duplicate
+  or mixed-convention same-call uses of the same token through any alias, and propagates the
+  transferred token flow-sensitively after the call: fresh instruction results replace their
+  value with a new token, branch parameters are reassigned from their arguments, and loop-local
+  back-edge values do not alias the previous iteration's header token. This rejects post-call uses
+  of the consumed token or its aliases (including a use of the original value after a branch or
+  conversion alias was transferred) while accepting loop-carried `Unique` transfers whose back
+  edge carries a fresh allocation or fresh call result. `Value` scalar/inline pass-by-value is not an
+  ownership-cleanup fast convention, matching the planner and plan verifier, so it stays valid on
+  failing, suspending or host calls. The explicit non-default C path in `emela-codegen-c::low`
+  emits `DirectCall` with the materialised call records and the finalized shared-heap contract:
+  `Value` is heap-free by value, `Borrowed`/`Region` are read-only zero-copy views (read-only and
+  region-lifetime rules checked by the module verifier), `Unique` is a zero-copy ownership
+  transfer with verifier-enforced last-use, and `ReferenceCounted`/`Deopt` deep-copy heap
+  arguments at the call boundary and transfer results without a copy back (see
+  [`ir-fact-preserving-plan-pipeline.md`](ir-fact-preserving-plan-pipeline.md) and
+  [`ir-fact-preserving-low-ssa-c.md`](ir-fact-preserving-low-ssa-c.md)). Target call ABIs for
+  the default backends and real finalizer/host callbacks remain future work. Both the reference
+  evaluator (`eval_module`, `eval_module_traced_with_limit`, shared heap without implicit
+  boundary operations) and the convention-aware materialised-module evaluator
+  (`eval_materialized_module`, `eval_materialized_module_traced_with_limit`) share heap objects
+  across calls; the convention-aware API applies the same boundary copies/transfers as emitted C.
 
 **What is kept, killed and derived:**
 
@@ -485,8 +513,10 @@ plans with missing decision/guard/call fallbacks, dropped finalizer or `with` re
 region resets, unsafe fast conventions or unproved fast strategies, with structured
 `MaterializeErrorKind` errors.
 
-**Reference evaluator semantics:** `RegionReset` marks every live heap object tagged with that
-region as freed (owners zero), so later reads observe an ownership defect; `ArrayLen`,
+**Reference evaluator semantics:** Region tags pair a region id with the call-frame identity of
+the invocation that tagged the object. `RegionReset` marks every live heap object tagged with the
+current invocation's frame and region as freed (owners zero), so later reads observe an ownership
+defect; loop-iteration regions reset prior iterations within the same invocation frame; `ArrayLen`,
 `OwnershipUnique`, `Alias`, array reads/stores, `Share`, `Drop`, `tag_region` and `export`
 reject freed or unowned arrays with an `OwnershipViolation` defect; `ReprConvert` to a region
 tags the underlying array object with the result value's region fact and rejects tagging a
@@ -498,15 +528,24 @@ owner counts, and every container field or element slot construction, repeat, st
 retains the nested array references of its value, including a stored non-owning view, so the
 stored slot keeps that array object live; `Alias` returns the same runtime value with no
 reference-count change;
-`DirectCall` evaluates its arguments, runs the
-callee in a fresh evaluator with by-value arguments, binds the returned value and propagates
-outcomes; `OpCounts` counts aliases, region resets and direct calls. Real finalizer callbacks,
-host calls and shared-heap call ABIs are not modelled by the reference evaluator; release
-ordering is represented by preserved `Drop` and `Observe(WithRelease)` events and compared
-through `eval_traced_with_limit`.
+`DirectCall` evaluates its arguments on the shared heap, checks recursive argument liveness and
+the call-depth limit (64), applies the call record's argument conventions (deep copies for
+`ReferenceCounted`/`Deopt`, no copy for `Value`/`Borrowed`/`Region`/`Unique`), runs the callee as
+a child frame over the same `SharedState { heap, trace, steps, trace_enabled, call_depth,
+next_region_frame }` with a fresh call-frame identity and parameters bound to those arguments,
+binds the returned value without a copy back, and propagates defects, failures and ordered trace
+events; `OpCounts` counts aliases, region resets and direct calls. Each invocation gets a unique
+frame identity (including recursive and mutually recursive invocations of the same function), so
+a callee's region reset does not reclaim caller region storage. The bare `eval_module*` APIs use the same shared heap without
+convention boundary copies; the convention-aware `eval_materialized_module*` APIs apply the
+recorded boundary copies and transfers. Real finalizer callbacks and host calls are not modelled
+by the reference evaluator; release ordering is represented by preserved `Drop` and
+`Observe(WithRelease)` events and compared through `eval_traced_with_limit` for standalone
+functions and `eval_materialized_module_traced_with_limit` for materialised modules.
 
 **Supported fragment and structured refusals:** direct-call materialisation requires a call block
-and supports resultless calls, unused result slots, and call result slots used only by dominated
+and supports resultless calls for scalar/inline `Value`/`Unique` results (heap-bearing results
+require a result slot), unused result slots, and call result slots used only by dominated
 terminators. Result-slot analysis checks source instructions before conversion insertion, then
 collects the original slot and its materializer-inserted conversion chain; a fresh `DirectCall`
 result replaces dominated terminator uses of converted values with the same type and
@@ -610,6 +649,10 @@ fallback. Direct monomorphic calls carry the callee-side conventions on the call
   returns a structured `PlanError` whose function is the callee and whose message begins
   `input contract:` and states that the convention requires a result slot; the verifier
   independently rejects a result-less call with a non-`Value`/`Unique` result convention.
+  The materialised-call verifier additionally refuses a result-less `Value` or `Unique` call
+  when the callee return type is heap-bearing, because discarding the returned owning value
+  would lose its ownership; scalar and inline results remain valid result-less calls. A
+  heap-bearing `Value`/`Unique` result therefore requires `result = Some(value)` as well.
 
 The plan verifier checks the caller/callee convention agreement, call result agreement,
 parameter/result value-plan compatibility on both sides, safe-function preconditions,
@@ -754,9 +797,11 @@ the existing reference evaluator:
   and `with` release semantics in this foundation are represented by preserved release points,
   obligations and ordered observation/drop events. No target code is generated from a plan by
   this evaluator or by the default compiler pipeline; the separate explicit C emission path in
-  `emela-codegen-c::low` generates C for verified materialised Low SSA functions (see
-  [`ir-fact-preserving-low-ssa-c.md`](ir-fact-preserving-low-ssa-c.md)) and likewise records
-  ordered events rather than invoking callbacks.
+  `emela-codegen-c::low` (reachable through the explicit opt-in driver boundary
+  `emela_driver::fact_pipeline`, recorded in
+  [`ir-fact-preserving-plan-pipeline.md`](ir-fact-preserving-plan-pipeline.md)) generates C for
+  verified materialised Low SSA functions and likewise records ordered events rather than
+  invoking callbacks.
 
 ## 7. Tests and evidence
 
@@ -961,26 +1006,29 @@ conservative fallback.
 ## 8. Remaining integration work
 
 The foundation deliberately does not change the default pipeline. The real analyses and the
-verified Low SSA materialisation are implemented above, and an explicit native C emission path
-for the materialised Low SSA is implemented in `emela-codegen-c::low` and recorded in
-[`ir-fact-preserving-low-ssa-c.md`](ir-fact-preserving-low-ssa-c.md). That path emits
-deterministic C for the supported fragment, has its own minimal runtime shim, and is validated
-against the evaluator and existing native path for the benchmark hot functions and synthetic
-fixtures; it is not wired into the default compiler. Remaining work:
+verified Low SSA materialisation are implemented above, an explicit native C emission path for
+the materialised Low SSA is implemented in `emela-codegen-c::low` and recorded in
+[`ir-fact-preserving-low-ssa-c.md`](ir-fact-preserving-low-ssa-c.md), and an explicit opt-in
+driver boundary in `emela_driver::fact_pipeline` lowers/plans/materialises/emits supported
+monomorphic Core functions, reports per-function residual counts and falls back to the existing
+native compiler for whole-program entries; it is recorded in
+[`ir-fact-preserving-plan-pipeline.md`](ir-fact-preserving-plan-pipeline.md). Remaining work:
 
-- Replace the default pipeline in a controlled integration: connect the materialised Low SSA
-  functions and explicit `DirectCall` operations to the existing Core/LIR/codegen path, keep
-  the fallback until whole-program differential checks pass, and only then remove old passes.
-  WASM/JS lowering and the remaining language features (effects, handlers, closures, host
-  boundaries, error construction) are still outside both the evaluator slice and the C path.
-- Finalize the shared-heap call ABI/ownership contract for each backend: the C path passes
-  array references through its shared context without implicit retain/release at call
-  boundaries, while the reference evaluator deep-copies arguments and returns; array results,
-  unique/region transfers and owner-count observations across calls need an agreed target
-  contract and more differential tests.
+- Replace the default pipeline in a controlled integration: the explicit driver boundary is not
+  used by default `emela run`/`CoreC`; connect the materialised Low SSA functions and `DirectCall`
+  operations to the default Core/LIR/codegen path, keep the fallback until whole-program
+  differential checks pass, and only then remove old passes. WASM/JS lowering and the remaining
+  language features (effects, handlers, closures, host boundaries, error construction) are still
+  outside both the evaluator slice and the C path.
+- Call ownership contract: the shared-heap contract is finalized and differentially tested for
+  `Value`/`Borrowed`/`Region`/`Unique` and value-copy `ReferenceCounted`/`Deopt` boundaries in
+  [`ir-fact-preserving-plan-pipeline.md`](ir-fact-preserving-plan-pipeline.md). A target
+  reference-count ABI without copies for fallback calls, real callbacks/host boundaries and
+  cross-target (WASM/JS) call lowerings remain future work.
 - Model real finalizer/`with` release callbacks and host call boundaries; the C path preserves
-  and tests ordered `Observe(WithRelease)`/`Drop` trace events but does not execute callbacks,
-  and the reference evaluator likewise only records order.
+  and tests ordered `Observe(WithRelease)`/`Drop` trace events (including through the explicit
+  driver boundary) but does not execute callbacks, and the reference evaluator likewise only
+  records order.
 - Replace `Share` aliases/RC fallback only when a stronger proof establishes shared-free
   semantics; keep explicit COW/guard fallbacks for unproven shared arrays such as the real
   fannkuch arrays. The current Low SSA region verifier is a structural CFG/fact check (not a
