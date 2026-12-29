@@ -434,3 +434,14 @@ stays clean.
 Suggested follow-ups (not started): quiescent re-run of §2 and §7.2;
 committing the measurement scripts under `benchmark/` after review;
 the §8 Phase 1 doc fixes.
+
+## Addendum (2026-12-29): §7.2 re-measured, knock-on default reverted
+
+The quiescent re-run of §7.2 requested above was done in
+`docs/ir-optimization-wasmagg-ab.md` (integration base, interleaved CPU-time
+rounds, wasmtime fuel and peak pages): the record-array probe regresses
++8–11% in CPU time and +16% in fuel with `aggregate_arrays` on, confirming
+§7.2's direction and magnitude; a `map_range` build+fold shape regresses
++25–28% in CPU time. The E2 default flip that was integrated after Phase 0
+was therefore reverted to off (opt-in). This addendum does not change any
+conclusion above; §7.2's No-Go stands as written.
