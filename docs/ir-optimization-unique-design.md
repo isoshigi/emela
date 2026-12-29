@@ -617,10 +617,16 @@ S3 is split so the intraprocedural win does not wait on the
 fixpoint's soundness argument being reviewed; S4 after S2 because
 its n-body sites are exactly the cross-boundary ones; S5 last
 because it is a different pass's eligibility problem and its win
-(0.84×-class upper bound) does not block S3/S4's. Total to S4:
-**~4–6 focused weeks** — inside the plan's 4–8 week envelope, but
-now decomposed so the first user-visible win (S3a) lands in ~2 weeks
-and every step can be stopped without leaving the tree
+(0.84×-class upper bound) does not block S3/S4's. Total to S4: the
+S0–S4 estimates above sum to 25–42 focused person-days
+(3–4 + 5–10 + 5–10 + 4–6 + 8–12), i.e. **5–8.4 focused weeks** for
+one engineer working sequentially. That straddles the plan's 4–8
+week envelope and exceeds it at the top end; fitting inside the
+envelope would need the low ends of every range, parallelism, or
+trimmed scope, none of which the table assumes. On the table's
+order the first user-visible win (S3a, part of S3's 4–6 d) comes
+after S0–S2 (13–24 person-days), so it cannot land in ~2 weeks;
+every step can still be stopped without leaving the tree
 half-rewired. Default flips for S3/S4 happen only through §6.
 
 ## 8. Open questions for a maintainer (before coding S2+)

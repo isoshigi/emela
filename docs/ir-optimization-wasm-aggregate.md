@@ -10,8 +10,8 @@
 
 Base: `refactor/shared-lir-foundation` at `c2860cfd` (the shared-LIR refactor: the C and WASM
 backends share the `Values` analysis and `ArrayElementForm` from `emela-lir`). Branch:
-`perf/ir-wasm-aggregate`. This record is the measurement behind flipping
-`WasmOptions::aggregate_arrays` on by default; the flip itself is the following commit.
+`perf/ir-wasm-aggregate`. This record was the measurement behind flipping
+`WasmOptions::aggregate_arrays` on by default; the flip itself was the following commit.
 
 ## How the option reaches code generation
 

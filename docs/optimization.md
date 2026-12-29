@@ -97,7 +97,8 @@ WASM, the 203 that build change only where an array element is an all-scalar rec
 tuple — seven programs, an aggregate growth of 0.012% and a largest single growth of 1.183%
 (`array_repeat`), inside the rule in `crates/emela-lir/src/opt/mod.rs` that a default change
 needs a reason and approval only for a size increase over 2%. The `n-body` benchmark (an
-`Array[Body]` of six `Float`s) shrinks by 0.057%; `fannkuch-redux`, `binary-trees` and the
+`Array[Body]` of six `Float`s) shrinks by 0.057% at the codegen level (the driver build fails
+in either form on the missing `sqrt` external); `fannkuch-redux`, `binary-trees` and the
 empty program are byte-identical, as is every program pinned in `bytes_stable.rs`. Distinct
 elements no longer retain a heap box each: 10,000 `Point`s need seven 64 KiB pages with boxed
 elements and three inline, and a 200,000-element array of distinct `Point`s needs 123 pages

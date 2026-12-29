@@ -10,9 +10,9 @@ Branch: `perf/ir-bounds-cse`. Rules under test: `reduce::bounds` (A11/PR-040) an
 Both rules are implemented but off in `Rules::default`. Should either turn on by default?
 
 The size gate is the repo convention in `crates/emela-lir/src/opt/mod.rs` ("Feature flags"):
-a pass whose default-on build grows the native binary by more than 2% stays opt-in until a
-measured runtime gain and explicit approval justify it (drop specialisation is the precedent:
-up to 7.5% binary and 3.7% C source growth, no measured gain, kept opt-in). `docs/optimization.md`
+turning a pass on by default requires a reason and approval for a size increase over 2%
+(drop specialisation is the precedent: up to 7.5% binary and 3.7% C source growth, no measured
+gain, kept opt-in). `docs/optimization.md`
 applies the same discipline per artifact (per-program WASM bytes and linked binaries; e.g. the
 E1 step 6 measurement reports a median per-item delta and the largest single-item move). Pipeline
 order is not at issue: `bounds` already sits after the fusions and before δ, `cse` after folding
