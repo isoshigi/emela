@@ -400,10 +400,7 @@ fn var_reads(e: &Expr, var: Local) -> usize {
 
 /// The first `let` in `e` (pre-order) whose value calls one of `targets`, with the reads of its
 /// variable in its body.
-fn let_binding_calling(
-    e: &Expr,
-    targets: &[FnId],
-) -> Option<(Local, usize)> {
+fn let_binding_calling(e: &Expr, targets: &[FnId]) -> Option<(Local, usize)> {
     if let Expr::Let { var, value, body } = e
         && contains_direct_call(value, targets)
     {
@@ -559,7 +556,8 @@ fn main() {
         .find_map(|owner| let_binding_calling(&m.functions[owner].body, &ticks))
         .unwrap_or_else(|| panic!("no let binds the tick call:\n{}", dump(&m)));
     assert_eq!(
-        reads, 2,
+        reads,
+        2,
         "the argument local is read twice by the expanded body ({var:?}):\n{}",
         dump(&m)
     );
