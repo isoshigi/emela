@@ -1,10 +1,10 @@
-# `sizes` order facts and `Expr::Loop` counters (IR optimisation plan, Phase 2 row 1)
+# `sizes` order facts and `Expr::Loop` counters
 
-Date: 2026-12-29. Base: the wave-1 integration tip `7ab62c5f` (which turned the `bounds`
-rule on by default). Branch: `perf/ir-sizes-loop`. This records what landed, the evidence
+Date: 2026-12-29. Base: `refactor/shared-lir-foundation` at
+`c2860cfd34a6c13ac5e8329aff71c316391e6c2d`. This records what landed, the evidence
 for it, what remains unimplemented and why, and whether the landed step unblocks the
-accumulator-as-reader `array_compose` (plan Phase 2 row 2). `array_pipeline` stays
-deferred per Phase 0 and is not touched.
+accumulator-as-reader `array_compose`. `array_pipeline` stays deferred (no hot
+workload shows its shape; see the measurement report) and is not touched.
 
 ## What landed
 
@@ -74,7 +74,7 @@ guard, steps other than 1, and unknown inits all stay unproved — each has a te
 
 ## Evidence
 
-Method (as in Phase 0 / wave 1): a temporary, env-gated IR dump in `lower_with`
+Method (as in the earlier measurements): a temporary, env-gated IR dump in `lower_with`
 (`ir::dump::dump` of the final module plus the `in_range` / `bounds` counters), built at
 the base and at this branch, dumped, and reverted before committing; the built binaries
 were copied to private paths because the shared `CARGO_TARGET_DIR` binary can be
@@ -174,7 +174,7 @@ Float operations identical.
    with the `ranges` induction summaries, not inside `sizes` alone.
 4. Element-value bounds (`k = a[i]` implies `k < size(a)` for permutation-like arrays):
    a separate analysis; not a `sizes` extension.
-5. Corpus re-measure of `in_range` firings (Phase 0 measured 76) once (1) lands, to
+5. Corpus re-measure of `in_range` firings (the measurement report counted 76) once (1) lands, to
    decide whether `bounds` (pre-mono, literal lengths) and `in_range` (post-mono,
    symbolic) still want their current split.
 
@@ -190,11 +190,12 @@ Float operations identical.
   experimental corpus: `ensure`, `option_error_operators`,
   `option_error_operators_main_fails` do not build with `--no-opt`).
 
-Note on the shared target dir: during the runs the integration-binary test count in
+Note on the shared target dir: during the runs the test count in
 `emela-core` wobbled between 393 and 398 passed across identical invocations, and one
-link failed with a linker bus error before succeeding on retry. Both match the Phase 0
-warning that parallel tracks share this target dir; final numbers above are from a
-clean re-run. Nothing rests on the difference (no test failed in any run).
+link failed with a linker bus error before succeeding on retry. Both match the
+warning in the measurement report that parallel builds share this target dir; final
+numbers above are from a clean re-run. Nothing rests on the difference (no test
+failed in any run).
 
 ## Reviewer scrutiny points
 
