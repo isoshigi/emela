@@ -1,10 +1,8 @@
-# IR optimisation plan — Phase 0 measurement report
+# IR optimisation measurement report
 
 Base: `refactor/shared-lir-foundation` at
-`c2860cfd34a6c13ac5e8329aff71c316391e6c2d` (the plan
-`/home/isoshigi/.opencode/plan/ir-optimization-plan.md` was written against
-`org/main` `ffb1a24f…`; every claim below was re-verified on this base).
-Branch: `perf/ir-phase0`. This report is measurement only: no compiler
+`c2860cfd34a6c13ac5e8329aff71c316391e6c2d`; every claim below was
+re-verified on this base. This report is measurement only: no compiler
 behaviour changes are committed. Temporary instrumentation patches used to
 collect `Stats`/dump evidence were reverted before committing (each is
 described where its numbers appear).
@@ -118,7 +116,7 @@ There are no `Some`/option allocations in the loop. What remains is
 existing `bounds` rule cannot prove these (it needs a statically known
 length and a constant interval, §7.1), and (b) the per-write ownership
 test, which is a runtime decision an interprocedural uniqueness proof
-(Phase 3) would have to replace.
+would have to replace.
 
 ### n-body (`positions`, `velocities`, `energy`)
 
@@ -252,8 +250,8 @@ What the dumps show:
   Corpus-wide, user-code hot functions contain 85 indirect-call sites,
   but almost all take a genuine function *parameter* (higher-order
   combinators), which β cannot remove; the probe shape is the provable
-  case. This supports the plan's Phase 1 question (run β/forward after
-  mono-δ) as a cheap completeness fix, not a measured performance item.
+  case. This supports running β/forward after mono-δ
+  as a cheap completeness fix, not a measured performance item.
 - Bounds tests and `Array.size` reads remain in Core hot functions
   (corpus-wide in loop-containing functions: `bounds_if` 177 sites,
   `Array.size` 247; benchmarks: n-body 5/10, fannkuch 4/6). For native
@@ -285,7 +283,7 @@ Origins on this base (all deliberate, all at boundaries):
   `fn() -> any`).
 
 Measurement (final Core dumps of the 291 attempted builds, 4,702
-loop-containing functions; searched with `phase0_any.py` (§9), which
+loop-containing functions; searched with `count_any.py` (§9), which
 counts type-token `any` occurrences per function chunk — a function is
 hot when its chunk contains `loop(` or `recur(`, and the identifier
 `List.any` is excluded): **in the dumps searched, no user hot loop body
@@ -297,13 +295,13 @@ The only two hot functions containing `Any` tokens are
 `Any` anywhere in user code. Total `Any` tokens corpus-wide: 378, almost
 all in duplicated scheduler/runtime copies.
 
-**Verdict: the Phase 3 gate for `Any` tracking is not triggered.** In
+**Verdict: the gate for `Any` tracking is not triggered.** In
 the dumps searched there is no evidence of `Any` leaking onto hot
 paths; the boundary uses are cold (per task start / per export call)
 and their cost is a word-sized
 boxed channel that the runtime already pays by design.
 
-## 7. Phase 1 probes
+## 7. Follow-up probes
 
 Each probe is a temporary patch on this base, reverted before commit,
 measured over the same WASM corpus plus the benchmarks (size comparisons
@@ -347,12 +345,12 @@ anyway, so it may not be the shape the feature helps (construction via
 allocation saving is real by construction (no per-element box), but on
 this evidence the layout change does not pay at run time.
 
-### 7.3 `ParameterEscape` connection (Phase 3 probe, done here)
+### 7.3 `ParameterEscape` connection probe
 
 `escape.rs` documents that the interprocedural `ParameterEscape` summary
 exists but SRA does not consume it (`escaping()` seeds every parameter as
 escaping; closure SRA does not consult escape at all on this base — the
-plan's claim that it calls the intraprocedural version is outdated).
+claim that it calls the intraprocedural version is outdated).
 Probe: SRA's tuple planning switched to a summary-based escape set
 (`Seed::FromBody` + `Calls::Summaries`), summary verified `Known` at run
 time. Result over the same corpus: `sra_tuples` 21 → 21, every LIR applied
@@ -362,9 +360,9 @@ use-shape conditions (`other` uses, field reads, tag switches) or are
 already non-escaping; parameter-derived tuples that escape do so through
 their uses, which the summary does not change.
 
-## 8. Go / No-Go per plan item
+## 8. Go / No-Go per item
 
-### Phase 1
+### Short-term items
 
 | item | verdict | evidence |
 |---|---|---|
@@ -374,7 +372,7 @@ their uses, which the summary does not change.
 | `algebra` basic laws | **Defer (insufficient evidence)** | Corpus-wide `x * 1` residuals: 45 in dumps (mostly runtime copies); `x + 0`: 0 with the dump pattern searched. No hot-loop site identified in the benchmarks. Revisit if a residual census on user code shows sites. |
 | doc inconsistencies | **Go (0.5 d, confirmed on this base)** | `opt/mod.rs:151` still describes the pre-D3 `Laws::default` (actual: all implemented laws); `crates/emela-driver/src/backend/c.rs` `lir_options` doc says reuse does not run by default (it does); `ownership.rs` Consumer section says reuse reads its facts (reuse.rs makes its own one-use proof + runtime test and never calls `unique_after`). |
 
-### Phase 2 (reserved items)
+### Analysis items reserved for later
 
 | item | verdict | evidence |
 |---|---|---|
@@ -382,7 +380,7 @@ their uses, which the summary does not change.
 | accumulator-as-reader `array_compose` | **Go** | Reproduced directly (dot probe, §5): producer loop + accumulator reader loop + a built intermediate array. Expected gain is unmeasured quiescent; the probe is the before/after rig. |
 | `array_pipeline` law | **No-Go / defer** | No committed workload shows the `filter`+`map`→`Array.from_list` shape hot (`array_filter` applied 5 times, `filter_map` 1). The design-verification day is only justified when such a workload appears; the new-builtin wiring cost is not. |
 
-### Phase 3
+### Larger items
 
 | item | verdict | evidence |
 |---|---|---|
@@ -402,18 +400,16 @@ their uses, which the summary does not change.
 
 ## 9. Reproduction
 
-All measurement scripts are uncommitted helpers in `/tmp/opencode/`
-(`phase0_measure.py`, `phase0_stats.py`, `phase0_aggregate.py`,
-`phase0_any.py`, `phase0_residual.py`, probes in `/tmp/opencode/phase0/probes/`).
-The orchestrator can reproduce the deterministic parts with:
+The measurement scripts are committed under `benchmark/ir-measurement/`
+(`measure.py`, `collect_stats.py`, `aggregate_stats.py`, `count_any.py`,
+`count_residual.py`, probes in `benchmark/ir-measurement/probes/`).
+The deterministic parts reproduce with:
 
 ```console
-cd /tmp/opencode/wt-ir-phase0   # branch perf/ir-phase0 @ c2860cfd
-export CARGO_TARGET_DIR=/tmp/opencode/ir-shared-target
 cargo build --bin emela
-python3 /tmp/opencode/phase0_measure.py builds     # sizes + build s (load-contaminated)
-python3 /tmp/opencode/phase0_measure.py runtime    # 5 interleaved rounds, max sizes
-python3 /tmp/opencode/phase0_measure.py corpus     # 209 + 74 programmes, wasm/js sizes
+IR_MEASURE_WT=$PWD python3 benchmark/ir-measurement/measure.py builds     # sizes + build s (load-contaminated)
+IR_MEASURE_WT=$PWD python3 benchmark/ir-measurement/measure.py runtime    # 5 interleaved rounds, max sizes
+IR_MEASURE_WT=$PWD python3 benchmark/ir-measurement/measure.py corpus     # 209 + 74 programmes, wasm/js sizes
 ```
 
 Stats/dump numbers additionally need the temporary instrumentation
@@ -422,45 +418,41 @@ described in §4 (reverted; re-apply by printing `RuleStats` in
 `emela-lir/src/opt/mod.rs`, and the final module in `lower_with`), then:
 
 ```console
-python3 /tmp/opencode/phase0_stats.py baseline wasm 8
-python3 /tmp/opencode/phase0_aggregate.py /tmp/opencode/phase0/results/stats-baseline-wasm.json
-python3 /tmp/opencode/phase0_any.py /tmp/opencode/phase0/results/dumps/*.core.txt
+IR_MEASURE_WT=$PWD python3 benchmark/ir-measurement/collect_stats.py baseline wasm 8
+python3 benchmark/ir-measurement/aggregate_stats.py ir-measurement-results/stats-baseline-wasm.json
+python3 benchmark/ir-measurement/count_any.py ir-measurement-results/dumps/*.core.txt
 ```
 
 Two hazards found during measurement, for whoever re-runs this: (1) the
-shared `CARGO_TARGET_DIR` binary can be overwritten by parallel tracks —
+shared cargo target dir binary can be overwritten by parallel builds —
 copy the built binary to a private path before running a collection, and
-audit that every programme emitted `PHASE0` lines (one run lost 91/288
+audit that every programme emitted `IRMEASURE` lines (one run lost 91/288
 programmes this way and was discarded and re-run); (2) `benchmark/run.py`
-writes into the worktree's `benchmark/results/` — the numbers here come
-from the equivalent uncommitted script writing to `/tmp`, so the tree
-stays clean.
+writes into the worktree's `benchmark/results/` — the measurement script
+writes to its own results directory instead, so the tree stays clean.
 
 Suggested follow-ups (not started): quiescent re-run of §2 and §7.2;
-committing the measurement scripts under `benchmark/` after review;
-the §8 Phase 1 doc fixes.
+the doc fixes listed in §8.
 
 ## Addendum (2026-12-29): §7.2 re-measured, knock-on default reverted
 
 The quiescent re-run of §7.2 requested above was done in
-`docs/ir-optimization-wasmagg-ab.md` (integration base, interleaved CPU-time
+`docs/ir-optimization-wasmagg-ab.md` (interleaved CPU-time
 rounds, wasmtime fuel and peak pages): the record-array probe regresses
 +8–11% in CPU time and +16% in fuel with `aggregate_arrays` on, confirming
 §7.2's direction and magnitude; a `map_range` build+fold shape regresses
-+25–28% in CPU time. The E2 default flip that was integrated after Phase 0
-was therefore reverted to off (opt-in). This addendum does not change any
++25–28% in CPU time. The `aggregate_arrays` default flip was therefore
+reverted to off (opt-in) before merging. This addendum does not change any
 conclusion above; §7.2's No-Go stands as written.
 
-## Addendum (2026-12-29): §5 and §7.1 implemented during integration
+## Addendum (2026-12-29): §5 and §7.1, later outcome
 
-Two Phase 1 items above were implemented during the IR optimisation
-integration. §5's recommendation (run β after mono-δ) is in
+Two items above were later implemented. §5's recommendation (run β after mono-δ) is in
 `after_monomorphization` in `crates/emela-core/src/opt/mod.rs`: β
 applies the let-bound lambdas δ copied in, before the forwarding and
 fusion laws run again on what δ and β exposed. §7.1's defaults were
 settled by the measurement in `docs/ir-optimization-bounds-cse.md`:
-in the integration from which this record was extracted, neither
-default was changed — `bounds` measured 9 applications and −24 bytes
+neither default was changed — `bounds` measured 9 applications and −24 bytes
 corpus-wide, so flipping it was not taken up, and `cse` was left off
 (no demonstrated benefit; see the `cse` field in
 `crates/emela-core/src/opt/mod.rs`). This addendum does not change any

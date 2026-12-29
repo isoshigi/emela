@@ -1,17 +1,17 @@
-# WASM E2 `aggregate_arrays`: evaluation and default decision
+# WASM `aggregate_arrays`: evaluation and default decision
 
 > **Superseded (2026-12-29).** The default flip decided below was reverted:
 > `WasmOptions::aggregate_arrays` is off by default again (opt-in). The quiescent A/B
-> re-measure demanded by Phase 0 (`docs/ir-optimization-phase0.md` §7.2) confirmed the
+> re-measure demanded by the measurement report (`docs/ir-optimization-measurement.md` §7.2) confirmed the
 > record-array probe's CPU-time regression (+8–11%, fuel +16%) and a +25–28% CPU regression
 > on `map_range` construction, with the peak-memory gain for distinct elements reversing
 > for repeated values. The measurements below are unchanged history; the decision and its
 > trade-off acceptance are superseded by `docs/ir-optimization-wasmagg-ab.md`.
 
 Base: `refactor/shared-lir-foundation` at `c2860cfd` (the shared-LIR refactor: the C and WASM
-backends share the `Values` analysis and `ArrayElementForm` from `emela-lir`). Branch:
-`perf/ir-wasm-aggregate`. This record was the measurement behind flipping
-`WasmOptions::aggregate_arrays` on by default; the flip itself was the following commit.
+backends share the `Values` analysis and `ArrayElementForm` from `emela-lir`).
+This record was the measurement behind flipping `WasmOptions::aggregate_arrays`
+on by default; the flip was later reverted (see the superseded banner above).
 
 ## How the option reaches code generation
 

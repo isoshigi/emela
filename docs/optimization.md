@@ -59,7 +59,7 @@ Lowering and code generation
                     the WASM backend since E1 step 6, and in C where
                     eligible), inline array elements (shared
                     `ArrayElementForm`; opt-in in WASM (`aggregate_arrays`, off
-                    by default; see the E2 record below)
+                    by default; see the inline-array-elements record below)
                     and in C with by-value values), tagging, dead code and import
                     pruning, switches
 Runtime
@@ -84,13 +84,13 @@ function or operation, or of a call that may suspend, and a function value passe
 operation together with its parameters and result. An array element is stored inline when the
 shared `ArrayElementForm` gives an all-scalar record or tuple and `aggregate_arrays` is on; the
 element layout comes from `emela-lir` rather than the WASM emitter. `aggregate_arrays` is off by
-default (it is opt-in; see the E2 record below). `WasmOptions::boxed()` selects the
+default (it is opt-in; see below). `WasmOptions::boxed()` selects the
 representation from before E1 step 6.
 
-### Inline array elements (E2): a default flip measured and reverted before merging
+### Inline array elements: a default flip measured and reverted before merging
 
 `WasmOptions::aggregate_arrays` is **off by default** (opt-in). Turning it on by default was
-measured on the integration branch and reverted there before merging; the measurement behind
+measured and reverted before merging; the measurement behind
 that attempt (on the shared-LIR base, `values` on in
 both builds): of the 209 programs of `crates/emela-codegen-c/tests/programs` that lower for
 WASM, the 203 that build change only where an array element is an all-scalar record or
@@ -111,12 +111,12 @@ a `map_range` build followed by a fold 1.20 (the closure's result is boxed, copi
 element slots and dropped), and reads of an already-built array about 0.99. The full record
 is `docs/ir-optimization-wasm-aggregate.md`.
 
-The Phase 0 report (`docs/ir-optimization-phase0.md`, §7.2) ruled No-Go on the same evidence
+The measurement report (`docs/ir-optimization-measurement.md`, §7.2) ruled No-Go on the same evidence
 plus one record-array probe that was about 11% slower in CPU time with the option on, and
-asked for a quiescent re-measure. That re-measure (`docs/ir-optimization-wasmagg-ab.md`, on
-the integration base, interleaved CPU-time rounds with wasmtime fuel and peak pages as
+asked for a quiescent re-measure. That re-measure (`docs/ir-optimization-wasmagg-ab.md`,
+interleaved CPU-time rounds with wasmtime fuel and peak pages as
 deterministic controls) confirms the probe regression and finds it is shape-dependent:
-the Phase 0 probe (an `Array.map` construction plus `Array.get` reads per repetition) is
+the earlier record-array probe (an `Array.map` construction plus `Array.get` reads per repetition) is
 1.08–1.11× in CPU time and 1.16× in fuel with the option on; a `map_range` build followed
 by a fold is 1.25–1.28× in CPU time and 1.20× in fuel; reads of an already-built array of
 distinct elements are 0.93–0.96× in CPU time, 0.99× in fuel and 49 pages against 123;

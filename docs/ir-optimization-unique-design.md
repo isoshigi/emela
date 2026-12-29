@@ -2,11 +2,11 @@
 
 Status: **design only**. No behaviour-changing code is proposed for commit
 with this document; every step below is sized, ordered and gated so a
-maintainer can stop after any step. Base: branch `perf/ir-unique-design`
-at `7ab62c5f` (the wave-1 integration tip). Plan item: Phase 3.3 of
-`/home/isoshigi/.opencode/plan/ir-optimization-plan.md`, scoped Go in
-`docs/ir-optimization-phase0.md` §8 ("Interprocedural uniqueness / static
-unique `Unpack` | **Go, scoped and measured**").
+maintainer can stop after any step. Base:
+`refactor/shared-lir-foundation` at
+`c2860cfd34a6c13ac5e8329aff71c316391e6c2d`. The measurement report
+(`docs/ir-optimization-measurement.md` §8) scoped this item Go
+("Interprocedural uniqueness / static unique `Unpack` | **Go, scoped and measured**").
 
 All references are to this base unless a branch is named. The LLVM native
 backend is not on this base (it lives on `pre-impl/project-binary-native`);
@@ -121,15 +121,15 @@ Clean generated-C copies, 7 interleaved rounds, same flags as
 | fannkuch 10, `v0 = em_array_own(v0)` inserted at `flip` entry + `flip`'s two tests removed wholesale (bounds also removed — an upper bound, *not* the design) | output identical | **0.84×** (0.358 s → 0.300 s) |
 
 Read honestly: even the upper bound closes only a fraction of the
-Phase-0 fannkuch gap (Emela-native 1.99× handwritten C, Phase 0 §2) —
+measured fannkuch gap (Emela-native 1.99× handwritten C, measurement report §2) —
 bounds tests and call overhead in `at`/`flip` turns remain. This
 mechanism is a ~0.84–0.90×-class improvement on these two benchmarks
 (load-contaminated), not a 2× fix. The quiescent gate in §6 is what
 decides default-on.
 
-### 2.4 What Phase 0 already ruled out nearby (do not re-propose)
+### 2.4 What the measurements already ruled out nearby (do not re-propose)
 
-- **`ParameterEscape` → SRA: measured zero delta.** Phase 0 §7.3 wired
+- **`ParameterEscape` → SRA: measured zero delta.** §7.3 of the measurement report wired
   SRA's tuple planning to the interprocedural summary in
   `crates/emela-lir/src/opt/analysis/escape.rs`
   (`Seed::FromBody` + `Calls::Summaries`): `sra_tuples` 21 → 21, every
@@ -147,14 +147,15 @@ decides default-on.
   `Fact<T>`/`AnalysisId` plumbing (`analysis/mod.rs:40-112`).
 - Record SRA rewrites nothing on the corpus and stays off; its
   "demand" does not exist for this design either.
-- `Type::Any` on hot paths: Phase 0 §6 found none in user loop bodies;
+- `Type::Any` on hot paths: §6 of the measurement report found none in user loop bodies;
   no `Any` tracking is needed (or proposed) here.
 - The existing consumers of ownership facts today are exactly one:
   `rc` cleanup's local-base borrow elision (`opt/rc.rs:67-87,141-169`,
   `LirRules::rc_borrow`). Perceus `reuse` does **not** read ownership
-  (it tests at run time; `ownership.rs:40-44,59-62` — Phase 0 §8 doc
-  fix already landed on this base). Wave 1 changed no part of this
-  picture; it is re-verified above, not assumed.
+  (it tests at run time; `ownership.rs:40-44,59-62` — the doc fix
+  listed in §8 of the measurement report already landed on this base).
+  The earlier optimisation commits changed no part of this picture; it
+  is re-verified above, not assumed.
 
 ## 3. The analysis: ownership with a uniqueness summary
 
@@ -550,7 +551,7 @@ skipped, `reuse.rs:67-69`) and is conservative everywhere else.
 
 ## 6. Measurement gate (pre-registered)
 
-No default flip on load-contaminated numbers (Phase 0's warning
+No default flip on load-contaminated numbers (the measurement report's warning
 applies verbatim). The gate has four parts; all must pass.
 
 **Counters and markers (Stage 0, ships with the flag-off code).**
@@ -590,7 +591,7 @@ WASM `bytes_stable` and C snapshot diffs audited to flagged sites
 only. Size: because flags only delete arms, growth should be ≤ 0 per
 site; the one additive item is WASM's `array_set_unique` runtime
 function (§5.2), emitted once per module that uses it. Census it
-over the 212-programme WASM corpus as Phase 0 §7.2 did: any single
+over the 212-programme WASM corpus as §7.2 of the measurement report did: any single
 programme growing > 2% needs the rule's explicit approval with a
 measured runtime gain, even if the corpus total shrinks. A programme
 with one flagged store and a tiny body is the foreseeable case.
@@ -669,7 +670,7 @@ half-rewired. Default flips for S3/S4 happen only through §6.
   but the summary is not keyed by statements).
 - **OQ8 — JS follow-up ownership.** Is the JS analogue (§5.2,
   extending `linear_arrays` or a Core-level summary) in scope for the
-  same milestone, or a separate track? Phase 0's JS gaps (fannkuch
+  same milestone, or a separate track? the measurement report's JS gaps (fannkuch
   7.74×, n-body 11× vs handwritten C) are larger than anything here,
   but they are not caused by ownership tests.
 - **OQ9 — Default-on approval route.** §6 pre-registers ≥3%
@@ -679,11 +680,9 @@ half-rewired. Default flips for S3/S4 happen only through §6.
 ## 9. Reproduction of §2 (this doc's only measurements)
 
 ```console
-cd /tmp/opencode/wt-ir-unique   # perf/ir-unique-design @ 7ab62c5f
-export CARGO_TARGET_DIR=/tmp/opencode/ir-shared-target
 mkdir -p /tmp/opencode/unique-probe
 cargo build --bin emela
-cp "$CARGO_TARGET_DIR/debug/emela" /tmp/opencode/unique-probe/emela
+cp target/debug/emela /tmp/opencode/unique-probe/emela
 /tmp/opencode/unique-probe/emela build --target native \
   --out-dir /tmp/opencode/unique-probe/fann \
   benchmark/problems/fannkuch-redux/emela

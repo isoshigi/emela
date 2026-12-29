@@ -1,7 +1,7 @@
-# `bounds` / `cse` default evaluation (IR optimisation plan, Phase 1)
+# `bounds` / `cse` default evaluation
 
 Date: 2026-12-29. Base: `refactor/shared-lir-foundation` = `c2860cfd34a6c13ac5e8329aff71c316391e6c2d`.
-Branch: `perf/ir-bounds-cse`. Rules under test: `reduce::bounds` (A11/PR-040) and
+Rules under test: `reduce::bounds` (A11/PR-040) and
 `reduce::cse` (A12/PR-041) in `crates/emela-core/src/opt/reduce/`, gated by `Rules::bounds` /
 `Rules::cse` in `crates/emela-core/src/opt/mod.rs`.
 
