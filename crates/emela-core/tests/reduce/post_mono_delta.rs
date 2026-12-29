@@ -339,6 +339,43 @@ fn main() {
     );
 }
 
+/// The same generic `Option.or` at the element type `()`. After monomorphisation the call
+/// carries no type arguments, so the element type is the callee copy's result type: `()`. It
+/// has no representation, so `option_or` deopts on that fallback and the copy keeps
+/// `Array.get` with no `ArrayGetOr` (which would carry a value without a representation).
+#[test]
+fn a_generic_let_bound_read_or_of_units_is_left_after_monomorphisation() {
+    let files = [(
+        "main.emel",
+        "\
+import Std.Array.{Array}
+
+fn or_default[A](a: Array[A], i: Int, d: A) -> A {
+  t = Array.get(a, i)
+  r = Option.or(t, d)
+  if i == 0 { r } else { or_default(a, i - 1, r) }
+}
+
+fn main() {
+  dbg(or_default(Array.from_list([dbg(())]), 5, ()))
+}
+",
+    )];
+    let (m, stats) = lower_files_mono_with_stats(&files, "c", true);
+    assert_eq!(
+        builtins_in(&m, "or_default", Builtin::ArrayGetOr),
+        0,
+        "{stats:?}\n{}",
+        dump(&m)
+    );
+    assert_eq!(
+        builtins_in(&m, "or_default", Builtin::ArrayGet),
+        1,
+        "{}",
+        dump(&m)
+    );
+}
+
 /// The number of indirect calls in `e`.
 fn indirect_calls(e: &Expr) -> usize {
     let mut count = usize::from(matches!(
