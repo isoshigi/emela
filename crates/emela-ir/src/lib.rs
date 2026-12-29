@@ -23,6 +23,7 @@
 pub mod contracts;
 pub mod eval;
 pub mod facts;
+pub mod from_core;
 pub mod ir;
 pub mod rewrite;
 pub mod verify;
@@ -32,6 +33,7 @@ pub use contracts::{
 };
 pub use eval::{EvalResult, EvalValue, OpCounts, Outcome, eval, eval_with_limit};
 pub use facts::*;
+pub use from_core::{LowerError, LowerErrorKind, lower_function, lower_monomorphic};
 pub use ir::*;
 pub use rewrite::replace_value;
 pub use verify::{ErrorKind, VerifyError, verify, verify_function};

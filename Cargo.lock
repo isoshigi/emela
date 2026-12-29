@@ -477,6 +477,7 @@ dependencies = [
  "emela-codegen-wasm",
  "emela-core",
  "emela-fmt",
+ "emela-ir",
  "emela-lir",
  "emela-pome",
  "emela-resolve",

@@ -8,6 +8,7 @@ mod wasm_common;
 
 mod check;
 mod ide;
+mod ir_fact_core_lowering;
 mod opt;
 mod project;
 mod runtime;
