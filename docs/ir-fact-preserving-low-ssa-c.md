@@ -4,8 +4,8 @@ Status: implemented as a separate, explicit C emission path in `emela-codegen-c:
 (`crates/emela-codegen-c/src/low.rs`) with the minimal runtime shim
 `crates/emela-codegen-c/src/emela_low_runtime.{h,c}`. It consumes verified
 `emela_ir::plan::MaterializedFunction` and `MaterializedModule` values and is covered by
-`crates/emela-codegen-c/tests/low.rs` (3 emission/refusal tests) and
-`crates/emela-driver/tests/ir_fact_low_c.rs` (30 differential tests). The explicit opt-in driver
+`crates/emela-codegen-c/tests/low.rs` (4 emission/refusal tests) and
+`crates/emela-driver/tests/ir_fact_low_c.rs` (33 differential tests). The explicit opt-in driver
 boundary (`emela_driver::fact_pipeline`) and the finalized shared-heap direct-call contract are
 recorded in [`ir-fact-preserving-plan-pipeline.md`](ir-fact-preserving-plan-pipeline.md). It is
 not connected to the default Core/LIR/codegen pipeline, changes no compiler or runtime behaviour,
@@ -141,7 +141,9 @@ The default Heap IR runtime is not included or modified.
 Every `ReprConvert` emits an explicit assignment of the same runtime value and then applies the
 result value's region tag if it is an array (the tag check is the evaluator's tag operation:
 live, owner count one for scoped regions, no conflicting existing tag). The Low SSA verifier
-already checks the conversion kind, provenance and surrounding region rules. Non-array values do
+checks the conversion kind, provenance and surrounding region rules, and requires the result to
+preserve the input's ownership, range, size facts, element layout, effects row and defects row
+exactly; a conversion cannot strengthen ownership or rewrite those facts. Non-array values do
 not allocate distinct `Box`/`Ref`/`Region` heap objects in this path; the explicit conversion
 node remains in the emitted C as the assignment and tag boundary, while the canonical C value
 model above holds the value. This is a deliberate scope limit recorded in §10.
@@ -157,9 +159,32 @@ fragment, subject to the type/layout checks:
   constants;
 - `RecordNew`/`RecordGet`, `EnumNew`/`EnumTag`/`EnumField`, `StringAppend`, `ArrayLen`;
 - `ArrayRepeat`, `ArrayFromList`, `ArrayGet`, `ArrayGetProven`, `ArraySetUnique`,
-  `ArraySetCopy`, `OwnershipUnique`, `Share`;
+  `ArraySetCopy`, `OwnershipUnique`, `Share`, `Move`, `CopyValue`;
 - `Drop`, `Alias`, `ReprConvert` (`Box`, `Unbox`, `Inline`, `ToRef`, `ToRegion`), `RegionReset`,
   `Observe`, `DirectCall`;
+- static pure-data functions (`Function.static_pure_data`, produced by Plan materialisation):
+  `CopyValue` uses the generated recursive `emela_low_copy_t<N>` helper (or assignment for
+  scalar/inline values), `Move` emits an assignment after the liveness check, and nested
+  retains/releases are omitted for construction, extraction, stores, repeat/list allocation and
+  `ArraySetCopy`; `ArraySetCopy` deep-copies the source elements except the overwritten index,
+  stores the element without owner-count updates through `emela_low_array_set_static_slot`, and
+  uses a generated `emela_low_copy_skip_t<N>` helper emitted only for array types with a
+  reachable static `ArraySetCopy`; the helper checks liveness and layout, then checks the
+  destination index against the array length before allocating the result array or copying any
+  surviving element, so an out-of-bounds store raises `IndexOutOfBounds` without constructing a
+  discarded copy, matching the reference evaluator's order and allocation count; the skipped
+  slot is written by that store and no discarded deep copy of the overwritten source element is
+  allocated; `ArrayRepeat`/`ArrayFromList` copy heap-bearing elements recursively per slot;
+  `OwnershipUnique` guards are statically resolved so no probe remains on a reachable path, and
+  static `ArraySetUnique` stores call the owner-count-free slot helper rather than the non-static
+  `OwnershipUnique`/`array_set_unique_slot` owner-count check. The emitter computes blocks
+  reachable from entry using structural branches plus constant boolean conditions for
+  `CondBr`/`Guard` (the materialiser resolves static COW guards to constant boolean branches),
+  emits only reachable blocks and their calls, and skips unreachable resolved COW arms. A static
+  function's statistics still count explicit `CopyValue` sites in
+  `value_copies`/`loop_value_copies` separately from `array_copies` (ArraySetCopy),
+  `ownership_probes`/`loop_ownership_probes`, and the RC/drop counters; the real benchmark hot
+  functions report zero for all RC/drop/retain/release/share/probe counters.
 - block parameters and branch arguments (simultaneous assignment through temporaries, including
   permutation-safe loop back edges), `Br`, `CondBr`, explicit `Guard`, `Defect` with all
   `DefectMessage` forms, `Fail`, `Return`, `Unreachable`.
@@ -180,11 +205,14 @@ The emitted runtime follows the reference evaluator's observable ownership rules
 - `OwnershipUnique` tests `owners == 1` after checking liveness; `Share` increments; `Drop` on
   an array decrements and tombstones at zero; `Drop` on a record/sum/string/error records the
   trace event and otherwise has the evaluator's no-op behaviour (aggregate drop does not release
-  nested arrays). `ArraySetUnique` requires a live array with `owners == 1` and bounds, loads the
-  old element, retains nested references of the new element, releases the old element and writes
-  in place. `ArraySetCopy` checks liveness/bounds, copies the element buffer, retains nested
-  references for every copied slot, retains the new value, overwrites the slot and releases the
-  overwritten old slot; the source array is unchanged and the result is a fresh one-owner array.
+  nested arrays). Non-static `ArraySetUnique` requires a live array with `owners == 1` and
+  bounds, loads the old element, retains nested references of the new element, releases the old
+  element and writes in place through `emela_low_array_set_unique_slot`; static
+  `ArraySetUnique` uses `emela_low_array_set_static_slot`, which checks liveness, layout and
+  bounds but not the owner count. `ArraySetCopy` checks liveness/bounds, copies the element
+  buffer, retains nested references for every copied slot, retains the new value, overwrites the
+  slot and releases the overwritten old slot; the source array is unchanged and the result is a
+  fresh one-owner array.
 - `ArrayGet`/`ArrayGetProven`, `RecordGet` and `EnumField` retain nested references only when the
   result facts claim owning ownership (`Owned`/`Unique`/`Shared`), and leave owner counts
   unchanged for a non-owning view. `RecordNew`, `EnumNew`, `ArrayFromList`, `ArrayRepeat`,
@@ -205,6 +233,39 @@ The emitted runtime follows the reference evaluator's observable ownership rules
   array with the evaluator's live/owner/conflict checks. An owning extraction result from a
   region container retains the extracted array, so it remains live after the container's reset;
   stale uses after a reset observe `OwnershipViolation`, not use-after-free.
+
+### 4.1 Static pure-data function semantics
+
+For a function produced from a verified `StaticOwnershipPlan` (`static_pure_data = true`), the C
+emitter treats array storage as statically owned value storage: no `Share`/`Drop`/retain/release
+or nested owner-count update is emitted, `Move` copies the value identity without an owner-count
+change and preserves the source type, representation, ownership, region, range, layout, size,
+effects and defects facts exactly, `CopyValue` allocates an independent deep copy (arrays
+recursively; records/sums copy fields recursively; scalars by value), `ArraySetUnique` writes in place into the statically
+proof-unique storage through `emela_low_array_set_static_slot` with no owner-count check, and
+`ArraySetCopy` deep-copies the source elements except the overwritten slot, stores the moved
+value at that slot, and returns a fresh one-owner array. The generated recursive copy helpers
+store into their freshly allocated arrays through `emela_low_array_set_static_slot` as well; the
+static `ArraySetCopy` skip-copy helper leaves the overwritten slot for the immediate
+`emela_low_array_set_static_slot` store, and the reference evaluator copies the other source
+elements directly into the single result array object, so both paths allocate one fresh array
+and one recursive copy per surviving nested element without copying or leaking the overwritten
+element. Both the evaluator and the emitted helper check the destination bounds before copying
+or allocating; an out-of-bounds static `ArraySetCopy` raises `IndexOutOfBounds` with no result
+array allocation. `RecordNew`/`EnumNew` and extraction instructions store or load field
+values without retaining nested arrays; the plan inserted explicit `CopyValue` operations
+wherever a value is observed through another alias or live container. Static `Share` resolution
+to `CopyValue` or `Move` names the resolved source operand in the result's derived provenance
+while retaining sources already declared by the result. `ArrayRepeat`/
+`ArrayFromList` allocate fresh copies of heap-bearing elements. `Return` still performs the
+recursive export liveness check (all statically owned arrays have `owners > 0`), and region
+reset/trace observation/defect operations remain unchanged. The reference evaluator mirrors
+these semantics when `Function.static_pure_data` is set: nested retains/releases are skipped,
+`ArraySetUnique` is the planned in-place store without an owner-count check, `ArraySetCopy` and
+`ArrayRepeat`/`ArrayFromList` deep-copy values, and `Move`/`CopyValue` execute as defined; no
+reachable `OwnershipUnique` or `Share`/`Drop` exists in these functions. Finalizer/`with`
+obligated, unsafe, host-boundary, string/error, direct-call and unknown-escape functions never
+select this mode and keep sections 4 and 5 semantics unchanged.
 
 ## 5. Guards, defects, observations and finalizer/`with` order
 
@@ -399,7 +460,18 @@ hot functions and synthetic materialisation fixtures:
 - **Nested aggregates**: arrays of records containing nested arrays in both `InlineAggregate` and
   word-boxed layouts run extraction, `OwnershipUnique` probes and `ArraySetCopy`; the probes
   observe owner-count changes from owning extraction and COW retention, and source/copy values
-  match the evaluator.
+  match the evaluator. Static pure-data shared-input and nested-array fixtures run through C and
+  the evaluator with matching outcomes; the nested fixture's reachable in-place store asserts
+  that emitted C calls `emela_low_array_set_static_slot` and has no
+  `emela_low_array_set_unique_slot` call or runtime owner-count check.
+  `static_array_set_copy_skips_overwritten_nested_array_copy_low_ssa_c` checks a reachable
+  static `ArraySetCopy` over nested arrays emits and calls `emela_low_copy_skip_t`, skips the
+  overwritten slot in that helper, matches the evaluator outcome in C, and keeps the evaluator
+  heap allocation count at six array objects (no discarded deep copy of the overwritten nested
+  array); `static_array_set_copy_oob_checks_bounds_before_copy_low_ssa_c` checks an
+  out-of-bounds static `ArraySetCopy` matches the evaluator's `IndexOutOfBounds` defect and
+  allocation count and that the skip-copy helper emits its bounds check before allocating the
+  result array.
 - **Nested export liveness**: `Return` and `DirectCall` argument checks recurse through nested
   arrays, inline record elements and word-boxed record elements, producing the same
   `OwnershipViolation` defect and trace as the evaluator when a nested element is freed.
@@ -421,57 +493,64 @@ Static emitted call-site counts are printed by `low_c_residual_stats_report` and
 real benchmark functions. "Loop" means blocks in at least one natural-loop body (union over loop
 headers). Counts are static call sites in the emitted C function body; helper definitions are
 emitted once per aggregate type. `retain`/`release` are the nested-array reference operations
-lowered by this C path (the evaluator's implicit slot retention/release on aggregate
-extraction/store); `share`/`drop` are explicit Low SSA `Share`/`Drop` operations; `copy` is
-`ArraySetCopy`; `alloc` is `ArrayRepeat`/`ArrayFromList`. Recursive export-liveness helper calls to
-`emela_low_array_check_live`/`emela_low_array_check_layout` are checks and are not counted as
-retain/release/drop/copy/alloc sites. Evaluation of function calls, dynamic execution counts and
-timing are not measured here.
+lowered by this C path; `share`/`drop` are explicit Low SSA `Share`/`Drop` operations; `probe` is
+an emitted `OwnershipUnique` call; `copy` is `ArraySetCopy`; `value_copy` is an explicit
+`CopyValue` (entry/live-`Share`/operand/extraction copy); `alloc` is `ArrayRepeat`/
+`ArrayFromList`. Recursive export-liveness helper calls to `emela_low_array_check_live`/
+`emela_low_array_check_layout` are checks and are not counted as retain/release/drop/copy/alloc
+sites. Evaluation of function calls, dynamic execution counts and timing are not measured here.
 
-| Function | IR Share total/loop | IR Drop | Emitted Share total/loop | Drop | Retain total/loop | Release | Copy total/loop | Alloc |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| fannkuch `run` | 6 / 6 | 0 | 6 / 6 | 0 | 4 / 4 | 0 | 6 / 6 | 0 |
-| fannkuch `next` | 3 / 1 | 0 | 3 / 1 | 0 | 2 / 0 | 0 | 3 / 3 | 0 |
-| fannkuch `count_flips` | 1 / 1 | 0 | 1 / 1 | 0 | 0 / 0 | 0 | 2 / 2 | 0 |
-| fannkuch `flip` | 1 / 0 | 0 | 1 / 0 | 0 | 0 / 0 | 0 | 2 / 2 | 0 |
-| fannkuch `shift` | 1 / 0 | 0 | 1 / 0 | 0 | 0 / 0 | 0 | 1 / 1 | 0 |
-| fannkuch `refill` | 1 / 0 | 0 | 1 / 0 | 0 | 0 / 0 | 0 | 1 / 1 | 0 |
-| n-body `planets` | 0 / 0 | 0 | 0 / 0 | 0 | 0 / 0 | 0 | 0 / 0 | 1 / 0 |
-| n-body `offset_momentum` | 0 / 0 | 0 | 0 / 0 | 0 | 0 / 0 | 0 | 1 / 0 | 0 |
-| n-body `energy$outer` | 0 / 0 | 0 | 0 / 0 | 0 | 0 / 0 | 0 | 0 / 0 | 0 |
-| n-body `attract` | 1 / 0 | 0 | 1 / 0 | 0 | 0 / 0 | 0 | 2 / 1 | 0 |
-| n-body `positions` | 1 / 0 | 0 | 1 / 0 | 0 | 0 / 0 | 0 | 1 / 1 | 0 |
-| n-body `velocities` | 2 / 1 | 0 | 2 / 1 | 0 | 0 / 0 | 0 | 2 / 2 | 0 |
-| n-body `simulate` | 4 / 3 | 0 | 4 / 3 | 0 | 0 / 0 | 0 | 3 / 3 | 0 |
+Before static pure-data ownership the same report showed nonzero loop `Share`/retain/copy
+fallback sites for every mutating hot function (for example fannkuch `run` 6/4/6 loop
+share/retain/copy and n-body `simulate` 3 loop shares/copies; see the before table in
+[`ir-fact-preserving-plan-pipeline.md`](ir-fact-preserving-plan-pipeline.md) §5). After static
+pure-data ownership:
 
-`LowCFunctionStats` also reports `call_boundary_copies`/`loop_call_boundary_copies` for
-`ReferenceCounted`/`Deopt` heap-argument copies (one per heap-bearing argument, including arrays,
-records/sums, strings and errors); the real benchmark hot functions contain no direct calls, so
-these counts are 0 there and are covered and asserted by the synthetic direct-call contract tests. Static emitted C module/function source byte sizes measured through the explicit driver
-boundary are recorded in [`ir-fact-preserving-plan-pipeline.md`](ir-fact-preserving-plan-pipeline.md)
-§5.
+| Function | IR Share total/loop | IR Drop | Emitted Share total/loop | Drop | Retain | Release | Probe total/loop | array Copy total/loop | value Copy total/loop | Alloc |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| fannkuch `run` | 0 / 0 | 0 | 0 / 0 | 0 | 0 | 0 | 0 / 0 | 0 / 0 | 3 / 1 | 0 |
+| fannkuch `next` | 0 / 0 | 0 | 0 / 0 | 0 | 0 | 0 | 0 / 0 | 0 / 0 | 2 / 0 | 0 |
+| fannkuch `count_flips` | 0 / 0 | 0 | 0 / 0 | 0 | 0 | 0 | 0 / 0 | 0 / 0 | 1 / 0 | 0 |
+| fannkuch `flip` | 0 / 0 | 0 | 0 / 0 | 0 | 0 | 0 | 0 / 0 | 0 / 0 | 1 / 0 | 0 |
+| fannkuch `shift` | 0 / 0 | 0 | 0 / 0 | 0 | 0 | 0 | 0 / 0 | 0 / 0 | 1 / 0 | 0 |
+| fannkuch `refill` | 0 / 0 | 0 | 0 / 0 | 0 | 0 | 0 | 0 / 0 | 0 / 0 | 1 / 0 | 0 |
+| n-body `planets` | 0 / 0 | 0 | 0 / 0 | 0 | 0 | 0 | 0 / 0 | 0 / 0 | 0 / 0 | 1 / 0 |
+| n-body `offset_momentum` | 0 / 0 | 0 | 0 / 0 | 0 | 0 | 0 | 0 / 0 | 0 / 0 | 1 / 0 | 0 |
+| n-body `energy$outer` | 0 / 0 | 0 | 0 / 0 | 0 | 0 | 0 | 0 / 0 | 0 / 0 | 0 / 0 | 0 |
+| n-body `attract` | 0 / 0 | 0 | 0 / 0 | 0 | 0 | 0 | 0 / 0 | 0 / 0 | 1 / 0 | 0 |
+| n-body `positions` | 0 / 0 | 0 | 0 / 0 | 0 | 0 | 0 | 0 / 0 | 0 / 0 | 1 / 0 | 0 |
+| n-body `velocities` | 0 / 0 | 0 | 0 / 0 | 0 | 0 | 0 | 0 / 0 | 0 / 0 | 1 / 0 | 0 |
+| n-body `simulate` | 0 / 0 | 0 | 0 / 0 | 0 | 0 | 0 | 0 / 0 | 0 / 0 | 1 / 0 | 0 |
 
-Compiled-code check: each generated module was compiled with
-`cc -std=c11 -O2 -ffp-contract=off -fno-strict-aliasing -pthread -I. -c` and `objdump -dr` was
-used to count relocations to `emela_low_array_{share,drop,retain_ref,release_ref}`. The counts
-equal the emitted share+retain sites: `fannkuch run` 10, `next` 5, `count_flips`/`flip`/`shift`/
-`refill` 1 each; n-body `planets`/`offset_momentum`/`energy$outer` 0, `attract`/`positions` 1,
-`velocities` 2, `simulate` 4. The runtime helpers are in a separate translation unit and no LTO
-is used, so this checks that the compiler did not add or remove app-level RC calls; no code-size
-or timing comparison was performed. The apparent residual operations in n-body
-`velocities`/`simulate` are the explicit Low SSA `Share` instructions in loop blocks and the COW
-`ArraySetCopy` calls; `energy$outer`, `offset_momentum` and `planets` have no emitted RC/drop
-calls at all, and `attract`/`positions` have no RC/drop in loop blocks (their COW copy fallback
-remains inside the loop).
-
-Limitations of these counts: they are static emitted C call sites, not dynamic per-iteration
-counts; type-level retain/release helper bodies repeat nested operations and are not multiplied
-into caller counts; the C runtime keeps arrays in a context registry and boxes word-layout
-aggregates/strings, so allocation/copy costs are not claimed to match the handwritten C
-baselines; no performance or code-size claim is made.
+Every real benchmark hot function now has zero RC/drop/retain/release/share/ownership-probe
+call sites in loop blocks (and total); explicit copies remain as reported in the `value Copy`
+column. Fannkuch `run` has one loop `CopyValue` at the live-`Share` snapshot per outer
+permutation (the other two are entry copies); `next` has two entry copies; the other fannkuch
+functions have one entry copy; the n-body mutating functions have one entry copy outside their
+loops, with `planets`/`energy$outer` unchanged. The fannkuch `run` value copy count includes one
+`CopyValue` inside a loop, which is an explicit value-semantics copy and not an RC/drop
+operation. The `low_c_residual_stats_report` test asserts these exact counts plus the
+`ownership_probes` and `value_copies` fields; synthetic differential tests cover shared-input
+copying arms, live-`Share` copies, nested arrays, static `ArraySetCopy` skip-copy behavior, and
+finalizer/`with` release order. The `Move` verifier requires the result to preserve the
+operand's type, representation, ownership, region, range, layout, size, effects and defects facts
+exactly, so a static `Share` move cannot strengthen a shared token into `Unique`. No timing or
+linked-object size comparison is claimed; static C source bytes are in
+[`ir-fact-preserving-plan-pipeline.md`](ir-fact-preserving-plan-pipeline.md) §5. The earlier
+object-file relocation check observed the same emitted share+retain call-site counts; after
+static ownership the corresponding emitted calls are zero, with explicit `CopyValue` calls to
+the generated copy helpers instead.
 
 ## 10. Remaining gaps and recommended next split
 
+- **Static ownership coverage:** the explicit C path now emits no runtime RC/drop/retain/
+  release/Share/ownership-probe operations for the pure-data benchmark hot loops, using
+  explicit `CopyValue`/`Move` and static resolution of COW probes. The static plan applies only
+  to eligible pure-data loop kernels (no direct calls, strings, conversions, observations,
+  finalizer/`with`/host/unknown obligations); explicit copies can remain in loops (for example
+  the fannkuch snapshot copy and nested-array extraction) and copy hoisting/minimization is
+  future work. Static-mode C semantics rely on the verified plan and Low SSA static invariants;
+  the runtime still keeps owner counts for fallback/non-static functions.
 - **Default pipeline replacement**: the new path is still not wired into `emela-core`,
   `emela-lir` or default `emela-codegen-c` compilation, and no old pass is removed. An explicit
   opt-in driver boundary (`emela_driver::fact_pipeline`) now lowers/plans/materialises/emits
@@ -486,9 +565,10 @@ baselines; no performance or code-size claim is made.
   read-only and last-use rules, and value-copy boundaries for `ReferenceCounted`/`Deopt`
   heap arguments. Real finalizer callbacks, host calls, a target reference-count ABI without
   copies and effects/suspension state machines remain outside this path.
-- **Finalizer and host callbacks**: `Observe`/`Drop` ordering is emitted and tested, but real
-  finalizer/`with` callbacks and host calls are not executed; the C path does not claim callback
-  semantics yet.
+- **Finalizer and host callbacks**: `Observe`/`Drop` ordering is emitted and tested, and
+  finalizer/`with`-obligated functions stay on the reference-counted path (never the static
+  pure-data plan), but real finalizer/`with` callbacks and host calls are not executed; the C
+  path does not claim callback semantics yet.
 - **Representation layouts**: boxed/ref/region non-array values currently use the canonical C
   value model and explicit conversion nodes; if later target work needs heap boxes or distinct
   layouts for them, the layout/ABI and conversion emission must be extended with matching tests.

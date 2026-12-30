@@ -96,11 +96,17 @@ Per-kind rules when a value is replaced or rewritten:
   `Type::Record`, multi-variant enums to `Type::Sum`.
 - **Representation**: Keep only in a value replacement. Box/unbox/inline/ref/region changes are
   explicit conversion nodes. A conversion result has the same Type, a different Representation,
-  and `Derived` provenance naming its input.
+  and `Derived` provenance naming its input. A conversion preserves Ownership, Range, Size
+  relationships, Element layout, Effects row and Defects row exactly as they are on its input;
+  it may only change the representation selected by its conversion kind and change the Region
+  under the scoped-region rules below (preserve the region, drop it on a region-to-absence
+  conversion, or introduce it on a conversion of a uniquely owned fresh allocation result).
 - **Ownership**: Keep if the replacement has the same ownership fact. Kill with the reason why
   the claim no longer applies. Derive when a proof establishes a new relation (for example an
   ownership-taking operation produces a `Unique` token, or a view becomes `Borrowed`). A
-  replacement that changes ownership must not silently Keep it.
+  replacement that changes ownership must not silently Keep it. A `ReprConvert` does not change
+  Ownership: the result must carry the input's ownership fact exactly, so a conversion cannot
+  strengthen a shared token into a unique one or hide a weakening before another instruction.
 - **Region**: Keep only if the same `RegionId` is present. A region fact is killed when storage is
   no longer tied to that region, and derived when an allocation, copy or conversion places the
   result in a known region. A conversion or array store result may introduce a scoped (`Function`
@@ -226,11 +232,16 @@ Instructions are total computations, observation events, or conversions:
   `Inline` (any non-inline source to `InlineAggregate`), `ToRef` (any non-ref source to `Ref`),
   or `ToRegion` (any non-region source to `Region`). The source and result types agree, the
   target representation differs from the source, the conversion kind agrees with the
-  target/source, and the result's provenance is `Derived` naming the input. Introducing a
-  scoped region fact on the result is accepted only when the input already carries the same
-  region or is a uniquely owned fresh allocation result; otherwise the conversion is rejected
-  with `InvalidRegionReset`. Type and Representation facts are not freely rewritten through
-  `replace_value`; conversion is the explicit operation.
+  target/source, and the result's provenance is `Derived` naming the input. A conversion is a
+  value-preserving representation change: Ownership, Range, Size relationships, Element layout,
+  Effects row and Defects row on the result must equal the input's facts exactly (including
+  absent facts), with no strengthening or weakening of those facts. The Region may stay the
+  same, be dropped when a region value converts to another representation, or be introduced
+  under the scoped-region rules; introducing a scoped region fact on the result is accepted
+  only when the input already carries the same region or is a uniquely owned fresh allocation
+  result, and changing an existing scoped region id is rejected with `InvalidRegionReset`. Type
+  and Representation facts are not freely rewritten through `replace_value`; conversion is the
+  explicit operation.
 - The hot-loop extension adds the vocabulary needed by the hot-loop slices: strict IEEE-754 `FloatBinary`
   (`Add`, `Sub`, `Mul`, `Div`, comparisons), `FloatNeg` (sign-bit negation without arithmetic
   reassociation) and pure external `Sqrt` (no reassociation, contraction or reordering; `Eq` is
@@ -332,9 +343,21 @@ in `crates/emela-ir/src/plan/` sits above this vocabulary and records ownership,
 representation, calling-convention and memory-strategy decisions with a keep/kill/derive decision
 log, guards/fallbacks and release points. Its proof analysis derives planner facts from lowered
 functions and Core shapes (including direct-call effect/defect joins and conservative unknown
-constraints, shared-free uniqueness flow, and nested type obligations), and its verified
-materialisation emits Low SSA with explicit `ReprConvert`, `Alias`, `Drop`, `Share`, `Observe`,
-`RegionReset` and `DirectCall` operations. The Low SSA verifier checks strict scoped-region lifetimes across storage aliases
+constraints, shared-free uniqueness flow, and nested type obligations), derives a static
+pure-data ownership plan for pure-data loop kernels (`ownership.rs`: explicit entry/operand/
+extraction copies, `Share` moves/copies and static resolution of `OwnershipUnique` COW probes),
+and its verified materialisation emits Low SSA with explicit `ReprConvert`, `Alias`, `Drop`,
+`Share`, `Observe`, `RegionReset`, `DirectCall`, `Move` and `CopyValue` operations; static plans
+set `Function.static_pure_data` so evaluator/C semantics skip nested retains/releases and owner
+counts while executing explicit copies/moves; static in-place stores use the owner-count-free
+slot helper while non-static stores keep the runtime owner-count check. Static `ArraySetCopy`
+omits the overwritten slot from its deep copy in both the evaluator and a generated C skip-copy
+helper. The Low SSA verifier
+checks static-mode invariants (no reachable `Share`/`Drop`/ownership probe/uniqueness guard,
+region reset, representation conversion, alias, string append or `Fail` terminator, exact
+`Move` ownership, representation, effects and defects preservation, and
+well-formed `Move`/`CopyValue` facts) in addition to strict scoped-region lifetimes across
+storage aliases
 (allowing `Unique` owners, forwarding SSA block parameters/conversions and non-owning
 `Borrowed` alias views while owning `Shared`/`Owned`/`Unique` extraction results remain
 independent and scoped-region containers require owning extraction results, rejecting region
@@ -404,7 +427,8 @@ external `sqrt` validation, and structured recursion/unsupported-feature errors,
 `crates/emela-driver/tests/ir_fact_core_lowering.rs` performs the real benchmark differential
 checks; both are described in
 [`ir-fact-preserving-core-lowering.md`](ir-fact-preserving-core-lowering.md).
-`crates/emela-ir/tests/plan.rs` unit-tests the Plan IR planner, verifier, reference translation
+`crates/emela-ir/tests/plan.rs` unit-tests the Plan IR planner, verifier, static pure-data
+ownership plan, reference translation
 and deterministic reports, and `crates/emela-driver/tests/ir_fact_plan.rs` plans the real lowered
 benchmark functions and compares planned-translation evaluation with the reference evaluator;
 both are described in [`ir-fact-preserving-plan.md`](ir-fact-preserving-plan.md).
@@ -481,8 +505,9 @@ Deliberately not in this change:
 - No target call ABI/backend lowering for the plan vocabulary, finalizer/`with` callback
   execution semantics, ownership or region balance proof beyond the structural verifiers and
   reference evaluator, or effects/handler state machines. The Low SSA fragment has explicit
-  `Alias`, `RegionReset` and `DirectCall` operations with verifier and reference-evaluator
-  semantics; `DirectCall` uses the shared-heap ownership/calling-convention contract recorded in
+  `Alias`, `RegionReset`, `DirectCall`, `Move` and `CopyValue` operations with verifier and
+  reference-evaluator semantics, plus the static pure-data ownership mode for pure-data loop
+  kernels; `DirectCall` uses the shared-heap ownership/calling-convention contract recorded in
   [`ir-fact-preserving-plan-pipeline.md`](ir-fact-preserving-plan-pipeline.md) (including
   convention-aware evaluator APIs and value-copy fallback boundaries). A separate non-default C
   emission path for verified materialised Low SSA exists in `emela-codegen-c::low`

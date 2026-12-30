@@ -405,7 +405,8 @@ fn pure_scalars_and_inline_records_use_no_rc_and_transition_every_fact() {
         assert_eq!(record.fact_transitions, value.fact_transitions);
     }
     let source_result = eval_with_limit(&b.f, &[EvalValue::Int(4), EvalValue::Int(9)], 1000);
-    let plan_result = interpret_plan(&plan, &[EvalValue::Int(4), EvalValue::Int(9)]);
+    let plan_result =
+        interpret_plan(&plan, &[EvalValue::Int(4), EvalValue::Int(9)]).expect("plan interprets");
     assert_eq!(source_result.outcome, plan_result.result.result.outcome);
     assert_eq!(
         plan_result.result.result.outcome,
@@ -444,13 +445,305 @@ fn pure_data_read_only_loop_plans_borrowed_array_with_zero_rc_or_drop_ops() {
         EvalValue::Int(8),
     ];
     let source = eval_with_limit(&fixture.f, &args, 10_000);
-    let planned = interpret_plan(&plan, &args);
+    let planned = interpret_plan(&plan, &args).expect("plan interprets");
     assert_eq!(source.outcome, planned.result.result.outcome);
     assert_eq!(
         planned.result.result.outcome,
         Outcome::Returned(EvalValue::Int(36))
     );
     assert_eq!(planned.plan_counts.rc_or_drop_ops(), 0);
+}
+
+fn read_only_array_param_function(
+    name: &str,
+    repr: Repr,
+    ownership: Option<Ownership>,
+) -> (Function, ValueId) {
+    let layout = ArrayElementLayout::Word;
+    let mut b = B::new(name, Type::Int);
+    let mut param_facts = array_facts(Type::Int, ownership, Some(layout), Vec::new());
+    param_facts.repr = repr;
+    let a = b.param("a", param_facts);
+    let entry = b.f.entry;
+    let zero = b.c_int(entry, 0);
+    let len = b.array_len(entry, a);
+    let cond = b.bin(entry, BinaryOp::Lt, zero, len);
+    let pass = b.block("pass");
+    let defect = b.defect_block("oob", DefectKind::IndexOutOfBounds);
+    b.guard_br(
+        entry,
+        cond,
+        Branch::new(pass, Vec::new()),
+        Branch::new(defect, Vec::new()),
+    );
+    let get_op = InstOp::ArrayGet {
+        array: a,
+        index: zero,
+        guard: cond,
+    };
+    let mut get_facts = base_facts(Type::Int, Repr::Scalar(Scalar::I32));
+    get_facts.effects = Some(Row::effects([EffectAtom::ReadMemory]));
+    get_facts.defects = Some(Row::pure());
+    let elem = b.alloc("elem", get_facts);
+    b.emit(pass, Some(elem), get_op);
+    b.ret(pass, elem);
+    (b.f, a)
+}
+
+#[test]
+fn read_only_region_repr_array_param_plans_materializes_and_evaluates() {
+    let (function, a) = read_only_array_param_function(
+        "read_only_region_param",
+        Repr::Region,
+        Some(Ownership::Shared),
+    );
+    let plan = plans_for(&function, &FunctionMetadata::new());
+    let a_plan = plan.value(a).expect("array plan");
+    assert_eq!(a_plan.planned_facts.repr, Repr::Region);
+    assert_eq!(a_plan.planned_facts.ownership, Some(Ownership::Shared));
+    let materialized =
+        materialize_function(&plan).expect("region-repr read-only array materialises");
+    verify_materialized_function(&materialized).expect("materialised read-only array verifies");
+
+    let args = [EvalValue::Array(vec![
+        EvalValue::Int(11),
+        EvalValue::Int(22),
+    ])];
+    let source = eval_with_limit(&function, &args, 10_000);
+    let planned = interpret_plan(&plan, &args).expect("plan interprets");
+    let low = eval_with_limit(&materialized.function, &args, 10_000);
+    assert_eq!(source.outcome, Outcome::Returned(EvalValue::Int(11)));
+    assert_eq!(planned.result.result.outcome, source.outcome);
+    assert_eq!(low.outcome, source.outcome);
+}
+
+#[test]
+fn read_only_word_record_array_param_preserves_word_layout_through_plan_and_materialization() {
+    let layout = ArrayElementLayout::Word;
+    let elem_ty = Type::Record(vec![Type::Int]);
+    let mut b = B::new("read_only_word_record_array", Type::Int);
+    let a = b.param(
+        "a",
+        array_facts(
+            elem_ty,
+            Some(Ownership::Shared),
+            Some(layout.clone()),
+            Vec::new(),
+        ),
+    );
+    let entry = b.f.entry;
+    let len = b.array_len(entry, a);
+    b.ret(entry, len);
+    let plan = plans_for(&b.f, &FunctionMetadata::new());
+    assert!(plan.static_ownership.is_none());
+    let a_plan = plan.value(a).expect("array plan");
+    assert!(matches!(
+        a_plan.strategy,
+        StrategyPlan::Selected {
+            strategy: MemoryStrategy::Borrowed,
+            ..
+        }
+    ));
+    assert_eq!(a_plan.input_facts.element_layout, Some(layout.clone()));
+    assert_eq!(a_plan.planned_facts.element_layout, Some(layout.clone()));
+    assert_eq!(a_plan.shape.array_layout(), Some(layout.clone()));
+    let materialized = materialize_function(&plan).expect("read-only array plan materialises");
+    verify_materialized_function(&materialized).expect("materialised read-only array verifies");
+    assert!(
+        materialized.conversions.is_empty(),
+        "same-representation borrow emits no conversion"
+    );
+    let mapped = materialized.value_map[&a];
+    assert_eq!(
+        materialized.function.values[mapped].facts.element_layout,
+        Some(layout),
+        "materialised value keeps the source layout"
+    );
+    let args = [EvalValue::Array(vec![EvalValue::Record(vec![
+        EvalValue::Int(7),
+    ])])];
+    let source = eval_with_limit(&b.f, &args, 10_000);
+    let planned = interpret_plan(&plan, &args).expect("plan interprets");
+    let low = eval_with_limit(&materialized.function, &args, 10_000);
+    assert_eq!(source.outcome, Outcome::Returned(EvalValue::Int(1)));
+    assert_eq!(planned.result.result.outcome, source.outcome);
+    assert_eq!(low.outcome, source.outcome);
+}
+
+#[test]
+fn verifier_rejects_forged_same_repr_facts_and_conversion_preservation() {
+    // Read-only Array[Record[Int]] parameter with a Word layout plans Borrowed with no conversion.
+    let layout = ArrayElementLayout::Word;
+    let elem_ty = Type::Record(vec![Type::Int]);
+    let mut b = B::new("forged_same_repr_layout", Type::Int);
+    let a = b.param(
+        "a",
+        array_facts(
+            elem_ty.clone(),
+            Some(Ownership::Shared),
+            Some(layout.clone()),
+            Vec::new(),
+        ),
+    );
+    let entry = b.f.entry;
+    let len = b.array_len(entry, a);
+    b.ret(entry, len);
+    verify(&b.f).expect("source function verifies");
+    let plan = plans_for(&b.f, &FunctionMetadata::new());
+    let a_plan = plan.value(a).expect("array plan");
+    assert_eq!(a_plan.input_facts.repr, a_plan.planned_facts.repr);
+    assert_eq!(a_plan.input_facts.element_layout, Some(layout.clone()));
+    assert_eq!(a_plan.planned_facts.element_layout, Some(layout));
+
+    let forged_layout = ArrayElementLayout::InlineAggregate {
+        fields: vec![Repr::Scalar(Scalar::I32)],
+    };
+    let mut forged = plan.clone();
+    {
+        let value_plan = forged.value_mut(a).unwrap();
+        value_plan.planned_facts.element_layout = Some(forged_layout.clone());
+        if let ShapePlan::Array {
+            layout: shape_layout,
+            ..
+        } = &mut value_plan.shape
+        {
+            *shape_layout = forged_layout.clone();
+        }
+    }
+    update_value_transitions(
+        &mut forged,
+        a,
+        PlanFactTransition {
+            kind: FactKind::ElementLayout,
+            action: PlanFactAction::Derive {
+                fact: Fact::ElementLayout(forged_layout),
+                proof: SmolStr::from("forged same-representation layout proof"),
+                sources: vec![a],
+            },
+        },
+    );
+    let errors = verify_plan_function(&forged).unwrap_err();
+    assert!(
+        errors.iter().any(|error| {
+            error.kind == PlanErrorKind::UnsupportedRepresentation
+                && error.message.contains("element layout")
+        }),
+        "{errors:?}"
+    );
+    let error = materialize_function(&forged).unwrap_err();
+    assert!(
+        matches!(
+            error.kind,
+            MaterializeErrorKind::ConversionImpossible | MaterializeErrorKind::PlanInvalid
+        ),
+        "{error:?}"
+    );
+
+    // A same-representation plan may not change another input fact such as the effects row.
+    let forged_effects = Row::effects([EffectAtom::ReadMemory]);
+    let mut forged = plan.clone();
+    forged.value_mut(a).unwrap().planned_facts.effects = Some(forged_effects.clone());
+    update_value_transitions(
+        &mut forged,
+        a,
+        PlanFactTransition {
+            kind: FactKind::Effects,
+            action: PlanFactAction::Derive {
+                fact: Fact::Effects(forged_effects),
+                proof: SmolStr::from("forged same-representation effects proof"),
+                sources: vec![a],
+            },
+        },
+    );
+    let errors = verify_plan_function(&forged).unwrap_err();
+    assert!(
+        errors.iter().any(|error| {
+            error.kind == PlanErrorKind::UnsupportedRepresentation
+                && error.message.contains("preserve all input facts")
+        }),
+        "{errors:?}"
+    );
+    let error = materialize_function(&forged).unwrap_err();
+    assert!(
+        matches!(
+            error.kind,
+            MaterializeErrorKind::ConversionImpossible | MaterializeErrorKind::PlanInvalid
+        ),
+        "{error:?}"
+    );
+
+    // A representation-changing plan must preserve the input ownership fact of its conversion.
+    let (fresh, _, _) = fresh_function("forged_conversion_ownership");
+    verify(&fresh).expect("fresh allocation source verifies");
+    let fresh_plan = plans_for(&fresh, &FunctionMetadata::new());
+    let array_value = fresh_plan
+        .values
+        .iter()
+        .find(|value| matches!(value.ty, Type::Array(_)))
+        .expect("fresh array plan")
+        .value;
+    let array_plan = fresh_plan.value(array_value).expect("array plan");
+    assert_ne!(array_plan.input_facts.repr, array_plan.planned_facts.repr);
+    let mut forged = fresh_plan.clone();
+    forged
+        .value_mut(array_value)
+        .unwrap()
+        .planned_facts
+        .ownership = Some(Ownership::Shared);
+    update_value_transitions(
+        &mut forged,
+        array_value,
+        PlanFactTransition {
+            kind: FactKind::Ownership,
+            action: PlanFactAction::Derive {
+                fact: Fact::Ownership(Ownership::Shared),
+                proof: SmolStr::from("forged conversion ownership proof"),
+                sources: vec![array_value],
+            },
+        },
+    );
+    let errors = verify_plan_function(&forged).unwrap_err();
+    assert!(
+        errors.iter().any(|error| {
+            error.kind == PlanErrorKind::UnsupportedRepresentation
+                && error.message.contains("preserve the input ownership fact")
+        }),
+        "{errors:?}"
+    );
+    let error = materialize_function(&forged).unwrap_err();
+    assert!(
+        matches!(
+            error.kind,
+            MaterializeErrorKind::ConversionImpossible | MaterializeErrorKind::PlanInvalid
+        ),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn read_only_array_param_repr_and_ownership_combinations_materialize() {
+    for repr in [Repr::Ref, Repr::Region] {
+        for ownership in [Some(Ownership::Shared), Some(Ownership::Unique), None] {
+            let name = format!("read_only_param_{repr:?}_{ownership:?}");
+            let (function, _) = read_only_array_param_function(&name, repr, ownership);
+            let plan = plans_for(&function, &FunctionMetadata::new());
+            let materialized = materialize_function(&plan).unwrap_or_else(|error| {
+                panic!("{name}: plan materialises: {error}");
+            });
+            verify_materialized_function(&materialized).unwrap_or_else(|errors| {
+                panic!("{name}: materialisation verifies: {errors:?}");
+            });
+            let args = [EvalValue::Array(vec![
+                EvalValue::Int(11),
+                EvalValue::Int(22),
+            ])];
+            let source = eval_with_limit(&function, &args, 10_000);
+            let planned = interpret_plan(&plan, &args).expect("plan interprets");
+            let low = eval_with_limit(&materialized.function, &args, 10_000);
+            assert_eq!(planned.result.result.outcome, source.outcome, "{name}");
+            assert_eq!(low.outcome, source.outcome, "{name}");
+        }
+    }
 }
 
 struct SumLoopFixture {
@@ -521,6 +814,98 @@ fn build_sum_loop() -> SumLoopFixture {
     b.br(body, header, vec![arr, i2, sum2]);
     b.ret(exit, exit_sum);
     SumLoopFixture { f: b.f, a, header }
+}
+
+#[test]
+fn nested_array_shape_preserves_inner_value_layout_fact() {
+    // fn inner_len(a: Array[Array[Record[Int]]]) -> Int { Array.size(a[0]) }
+    let layout = ArrayElementLayout::Word;
+    let inner_ty = Type::Array(Box::new(Type::Record(vec![Type::Int])));
+    let mut b = B::new("nested_record_array_layout", Type::Int);
+    let a = b.param(
+        "a",
+        array_facts(
+            inner_ty.clone(),
+            Some(Ownership::Shared),
+            Some(layout.clone()),
+            Vec::new(),
+        ),
+    );
+    let entry = b.f.entry;
+    let zero = b.c_int(entry, 0);
+    let len_outer = b.array_len(entry, a);
+    let cond = b.bin(entry, BinaryOp::Lt, zero, len_outer);
+    let pass = b.block("pass");
+    let defect = b.defect_block("oob_outer", DefectKind::IndexOutOfBounds);
+    b.guard_br(
+        entry,
+        cond,
+        Branch::new(pass, Vec::new()),
+        Branch::new(defect, Vec::new()),
+    );
+    let get_op = InstOp::ArrayGet {
+        array: a,
+        index: zero,
+        guard: cond,
+    };
+    let inner_facts = result_facts(
+        &get_op,
+        inner_ty,
+        Repr::Ref,
+        Some(Ownership::Shared),
+        Some(layout.clone()),
+        Vec::new(),
+    );
+    let inner = b.alloc("inner", inner_facts);
+    b.emit(pass, Some(inner), get_op);
+    let inner_len = b.array_len(pass, inner);
+    b.ret(pass, inner_len);
+    verify(&b.f).expect("source function verifies");
+    let plan = plans_for(&b.f, &FunctionMetadata::new());
+    verify_plan_function(&plan).unwrap_or_else(|errors| {
+        panic!(
+            "nested layout plan verifies: {:#?}",
+            errors.iter().map(ToString::to_string).collect::<Vec<_>>()
+        )
+    });
+    let a_plan = plan.value(a).expect("outer array plan");
+    match &a_plan.shape {
+        ShapePlan::Array {
+            layout: outer_layout,
+            element,
+            ..
+        } => {
+            assert_eq!(outer_layout, &layout);
+            match &**element {
+                ShapePlan::Array {
+                    layout: inner_layout,
+                    ..
+                } => assert_eq!(
+                    inner_layout, &layout,
+                    "nested inner array shape preserves the inner value layout fact"
+                ),
+                other => panic!("nested element is not an array: {other:?}"),
+            }
+        }
+        other => panic!("outer shape is not an array: {other:?}"),
+    }
+    let inner_plan = plan.value(inner).expect("inner array plan");
+    assert_eq!(
+        inner_plan.shape.array_layout(),
+        Some(layout),
+        "inner value shape preserves its own layout fact"
+    );
+    let materialized = materialize_function(&plan).expect("nested layout plan materialises");
+    verify_materialized_function(&materialized).expect("materialised nested layout verifies");
+    let args = [EvalValue::Array(vec![EvalValue::Array(vec![
+        EvalValue::Record(vec![EvalValue::Int(7)]),
+    ])])];
+    let source = eval_with_limit(&b.f, &args, 10_000);
+    let planned = interpret_plan(&plan, &args).expect("plan interprets");
+    let low = eval_with_limit(&materialized.function, &args, 10_000);
+    assert_eq!(source.outcome, Outcome::Returned(EvalValue::Int(1)));
+    assert_eq!(planned.result.result.outcome, source.outcome);
+    assert_eq!(low.outcome, source.outcome);
 }
 
 #[test]
@@ -659,7 +1044,7 @@ fn nbody_record_array_plans_inline_layout_without_rc() {
     ]);
     let args = [bodies_value, EvalValue::Int(2)];
     let source = eval_with_limit(&b.f, &args, 10_000);
-    let planned = interpret_plan(&plan, &args);
+    let planned = interpret_plan(&plan, &args).expect("plan interprets");
     assert_eq!(source.outcome, planned.result.result.outcome);
     match planned.result.result.outcome {
         Outcome::Returned(EvalValue::Float(value)) => assert_eq!(value.to_bits(), 3.5f64.to_bits()),
@@ -794,7 +1179,7 @@ fn nested_array_shapes_are_explicit_and_read_only_plan_borrows_without_rc() {
         EvalValue::Int(6),
     ])])];
     let source = eval_with_limit(&b.f, &args, 1000);
-    let planned = interpret_plan(&plan, &args);
+    let planned = interpret_plan(&plan, &args).expect("plan interprets");
     assert_eq!(source.outcome, planned.result.result.outcome);
     assert_eq!(
         planned.result.result.outcome,
@@ -879,7 +1264,7 @@ fn shared_read_only_value_aliases_share_without_rc_dup_and_preserves_semantics()
     }));
     let args = [EvalValue::Array(vec![EvalValue::Int(21)])];
     let source = eval_with_limit(&b.f, &args, 1000);
-    let planned = interpret_plan(&plan, &args);
+    let planned = interpret_plan(&plan, &args).expect("plan interprets");
     assert_eq!(source.outcome, planned.result.result.outcome);
     assert_eq!(
         planned.result.result.outcome,
@@ -951,6 +1336,11 @@ fn finalizer_and_with_release_fallbacks_preserve_exact_release_and_observation_o
             PlanOp::Alias { .. } => "alias",
             PlanOp::RcShare { .. } => "rc-share",
             PlanOp::RegionReset { .. } => "reset",
+            PlanOp::StaticEntryCopy { .. } => "static-entry-copy",
+            PlanOp::StaticShareMove { .. } => "static-share-move",
+            PlanOp::StaticShareCopy { .. } => "static-share-copy",
+            PlanOp::ElideOwnershipProbe { .. } => "elide-ownership-probe",
+            PlanOp::StaticSetUnique { .. } => "static-set-unique",
         })
         .collect();
     assert_eq!(
@@ -969,7 +1359,7 @@ fn finalizer_and_with_release_fallbacks_preserve_exact_release_and_observation_o
         EvalValue::String("x".to_owned()),
     ];
     let source_trace = eval_traced_with_limit(&b.f, &args, 1000);
-    let planned = interpret_plan(&plan, &args);
+    let planned = interpret_plan(&plan, &args).expect("plan interprets");
     assert_eq!(source_trace.result.outcome, planned.result.result.outcome);
     assert_eq!(source_trace.trace, planned.result.trace);
     let expected = vec![
@@ -1165,7 +1555,7 @@ fn fresh_nonescaping_allocation_plans_loop_region_and_elides_pure_drop() {
     assert_eq!(plan.stats.rc_drop_ops, 0);
     let args = [EvalValue::Int(5)];
     let source = eval_with_limit(&function, &args, 10_000);
-    let planned = interpret_plan(&plan, &args);
+    let planned = interpret_plan(&plan, &args).expect("plan interprets");
     assert_eq!(source.outcome, planned.result.result.outcome);
     assert_eq!(
         planned.result.result.outcome,
@@ -1208,12 +1598,142 @@ fn fresh_nonescaping_allocation_plans_loop_region_and_elides_pure_drop() {
             && !point.preserved
     }));
     let source = eval_with_limit(&fresh, &[], 1000);
-    let planned = interpret_plan(&fresh_plan, &[]);
+    let planned = interpret_plan(&fresh_plan, &[]).expect("plan interprets");
     assert_eq!(source.outcome, planned.result.result.outcome);
     assert_eq!(
         planned.result.result.outcome,
         Outcome::Returned(EvalValue::Int(4))
     );
+}
+
+#[test]
+fn fresh_repr_region_allocation_without_region_fact_plans_consistent_conversion() {
+    let region_favouring = CostModel {
+        unique_value: 100,
+        rc_value: 100,
+        region_alloc: 0,
+        region_loop_reset: 0,
+        region_function_reset: 0,
+        ..CostModel::default()
+    };
+    for (repr, model) in [
+        (Repr::Ref, CostModel::default()),
+        (Repr::Region, CostModel::default()),
+        (Repr::Region, region_favouring),
+    ] {
+        let (mut function, header, arr) = build_region_loop();
+        function.values[arr].facts.repr = repr;
+        verify(&function).expect("source verifies");
+        let plan =
+            plan_function(&function, &FunctionMetadata::new(), &model).expect("fixture plans");
+        verify_plan_function(&plan).unwrap_or_else(|errors| {
+            panic!(
+                "{repr:?}: plan verifies: {:#?}",
+                errors.iter().map(ToString::to_string).collect::<Vec<_>>()
+            )
+        });
+        let arr_plan = plan.value(arr).expect("array plan");
+        assert!(arr_plan.input_facts.region.is_none());
+        if repr == Repr::Ref {
+            let StrategyPlan::Selected {
+                strategy: MemoryStrategy::Region(region),
+                ..
+            } = arr_plan.strategy
+            else {
+                panic!(
+                    "Ref fresh allocation selects Region: {:?}",
+                    arr_plan.strategy
+                );
+            };
+            assert_eq!(arr_plan.planned_facts.repr, Repr::Region);
+            assert_eq!(arr_plan.planned_facts.region, Some(region));
+            let plan_region = plan
+                .regions
+                .iter()
+                .find(|entry| entry.id == region)
+                .expect("plan region exists");
+            assert_eq!(plan_region.kind, RegionKind::LoopIteration);
+            assert_eq!(plan_region.scope_block, Some(header));
+        } else {
+            assert!(
+                !matches!(
+                    arr_plan.strategy,
+                    StrategyPlan::Selected {
+                        strategy: MemoryStrategy::Region(_),
+                        ..
+                    }
+                ),
+                "fresh Region input without region fact cannot select Region strategy"
+            );
+            assert!(
+                matches!(
+                    arr_plan.strategy,
+                    StrategyPlan::Selected {
+                        strategy: MemoryStrategy::Unique,
+                        ..
+                    }
+                ),
+                "Region input selects a feasible unique strategy: {:?}",
+                arr_plan.strategy
+            );
+            assert_eq!(arr_plan.planned_facts.repr, Repr::Ref);
+            assert!(arr_plan.planned_facts.region.is_none());
+            assert!(plan.regions.iter().all(|region| !region.created_by_plan));
+        }
+        let materialized = materialize_function(&plan).unwrap_or_else(|error| {
+            panic!("{repr:?}: plan materialises: {error}");
+        });
+        verify_materialized_function(&materialized).unwrap_or_else(|errors| {
+            panic!("{repr:?}: materialised verifies: {errors:?}");
+        });
+        let args = [EvalValue::Int(5)];
+        let source = eval_with_limit(&function, &args, 10_000);
+        let planned = interpret_plan(&plan, &args).expect("plan interprets");
+        let low = eval_with_limit(&materialized.function, &args, 10_000);
+        assert_eq!(planned.result.result.outcome, source.outcome, "{repr:?}");
+        assert_eq!(low.outcome, source.outcome, "{repr:?}");
+        assert_eq!(source.outcome, Outcome::Returned(EvalValue::Int(20)));
+    }
+}
+
+#[test]
+fn source_preserving_deopt_fallback_keeps_input_facts_and_materializes() {
+    let mut b = B::new("source_repr_preserved", Type::Int);
+    let x = b.param("x", base_facts(Type::Int, Repr::Region));
+    let entry = b.f.entry;
+    b.ret(entry, x);
+    verify(&b.f).expect("source function verifies");
+    let plan = plan_function(&b.f, &FunctionMetadata::new(), &CostModel::default())
+        .expect("plan succeeds");
+    verify_plan_function(&plan).unwrap_or_else(|errors| {
+        panic!(
+            "source-preserving plan verifies: {:#?}",
+            errors.iter().map(ToString::to_string).collect::<Vec<_>>()
+        )
+    });
+    let x_plan = plan.value(x).expect("parameter plan");
+    assert!(
+        matches!(
+            &x_plan.strategy,
+            StrategyPlan::Deopt { reason } if reason.code == FallbackCode::PreserveOriginal
+        ),
+        "unexpected strategy: {:?}",
+        x_plan.strategy
+    );
+    assert_eq!(x_plan.input_facts, x_plan.planned_facts);
+    assert_eq!(x_plan.planned_facts.repr, Repr::Region);
+    assert!(x_plan.planned_facts.region.is_none());
+    let materialized = materialize_function(&plan).expect("source-preserving plan materialises");
+    verify_materialized_function(&materialized)
+        .expect("materialised source-preserving plan verifies");
+    assert!(materialized.conversions.is_empty());
+    let args = [EvalValue::Int(7)];
+    let source = eval_with_limit(&b.f, &args, 1000);
+    let planned = interpret_plan(&plan, &args).expect("plan interprets");
+    let low = eval_with_limit(&materialized.function, &args, 1000);
+    assert_eq!(planned.result.result.outcome, source.outcome);
+    assert_eq!(low.outcome, source.outcome);
+    assert_eq!(source.outcome, Outcome::Returned(EvalValue::Int(7)));
 }
 
 fn build_unique_store(name: &str) -> (Function, ValueId) {
@@ -1313,7 +1833,7 @@ fn unique_aggregate_mutation_plans_in_place_unique_and_reuses_aggregate() {
         EvalValue::Int(3),
     ])];
     let source = eval_with_limit(&function, &args, 1000);
-    let planned = interpret_plan(&plan, &args);
+    let planned = interpret_plan(&plan, &args).expect("plan interprets");
     assert_eq!(source.outcome, planned.result.result.outcome);
     assert_eq!(
         planned.result.result.outcome,
@@ -1377,7 +1897,7 @@ fn unique_aggregate_mutation_plans_in_place_unique_and_reuses_aggregate() {
     ));
     assert_eq!(reuse_plan.stats.aggregate_reuses, 1);
     let source = eval_with_limit(&b.f, &[], 1000);
-    let planned = interpret_plan(&reuse_plan, &[]);
+    let planned = interpret_plan(&reuse_plan, &[]).expect("plan interprets");
     assert_eq!(source.outcome, planned.result.result.outcome);
     assert_eq!(
         planned.result.result.outcome,
@@ -4515,7 +5035,6 @@ fn loop_alias_instruction_fixture(
         LoopAliasKind::ReprConvert => {
             let mut facts = b.f.values[arr].facts.clone();
             facts.repr = Repr::Region;
-            facts.ownership = Some(Ownership::Shared);
             facts.provenance = Provenance::Derived {
                 rule: SmolStr::from("loop convert alias"),
                 sources: vec![arr],
@@ -5055,4 +5574,2793 @@ fn planner_verifier_self_consistency_matrix() {
             result.unwrap_or_else(|error| panic!("{label}: unexpected planner error: {error}"));
         }
     }
+}
+
+fn emit_cow_set_pattern(
+    b: &mut B,
+    body: BlockId,
+    array: ValueId,
+    index: ValueId,
+    new_value: ValueId,
+    layout: ArrayElementLayout,
+) -> (BlockId, ValueId) {
+    let elem_ty = Type::Int;
+    let array_ty = Type::Array(Box::new(elem_ty.clone()));
+    let zero = b.c_int(body, 0);
+    let len = b.array_len(body, array);
+    let ge_zero = b.bin(body, BinaryOp::Ge, index, zero);
+    let lt_len = b.bin(body, BinaryOp::Lt, index, len);
+    let bounds = b.bin(body, BinaryOp::And, ge_zero, lt_len);
+    let set_bounds = b.block("set_bounds");
+    let bounds_defect = b.defect_block("bounds_defect", DefectKind::IndexOutOfBounds);
+    b.guard_br(
+        body,
+        bounds,
+        Branch::new(set_bounds, Vec::new()),
+        Branch::new(bounds_defect, Vec::new()),
+    );
+    let unique_op = InstOp::OwnershipUnique { value: array };
+    let probe_facts = result_facts(
+        &unique_op,
+        Type::Bool,
+        Repr::Scalar(Scalar::I32),
+        None,
+        None,
+        Vec::new(),
+    );
+    let probe = b.alloc("probe", probe_facts);
+    b.emit(set_bounds, Some(probe), unique_op);
+    let unique_arm = b.block("unique_arm");
+    let copy_arm = b.block("copy_arm");
+    b.guard_br(
+        set_bounds,
+        probe,
+        Branch::new(unique_arm, Vec::new()),
+        Branch::new(copy_arm, Vec::new()),
+    );
+    let join = b.block("join");
+    let mut join_facts = array_facts(
+        Type::Int,
+        Some(Ownership::Owned),
+        Some(layout.clone()),
+        Vec::new(),
+    );
+    join_facts.effects = None;
+    join_facts.defects = None;
+    let join_param = b.block_param(join, "set_result", join_facts);
+    let unique_set_op = InstOp::ArraySetUnique {
+        array,
+        index,
+        value: new_value,
+        bounds_guard: bounds,
+        unique_guard: Some(probe),
+    };
+    let mut unique_facts = result_facts(
+        &unique_set_op,
+        array_ty.clone(),
+        Repr::Ref,
+        Some(Ownership::Unique),
+        Some(layout.clone()),
+        Vec::new(),
+    );
+    unique_facts.effects = Some(Row::effects([
+        EffectAtom::ReadMemory,
+        EffectAtom::WriteMemory,
+    ]));
+    unique_facts.defects = Some(Row::pure());
+    let unique_result = b.alloc("unique_result", unique_facts);
+    b.emit(unique_arm, Some(unique_result), unique_set_op);
+    b.br(unique_arm, join, vec![unique_result]);
+    let copy_set_op = InstOp::ArraySetCopy {
+        array,
+        index,
+        value: new_value,
+        bounds_guard: bounds,
+    };
+    let mut copy_facts = result_facts(
+        &copy_set_op,
+        array_ty,
+        Repr::Ref,
+        Some(Ownership::Unique),
+        Some(layout),
+        Vec::new(),
+    );
+    copy_facts.effects = Some(Row::effects([
+        EffectAtom::ReadMemory,
+        EffectAtom::WriteMemory,
+        EffectAtom::Allocate,
+    ]));
+    copy_facts.defects = Some(Row::pure());
+    let copy_result = b.alloc("copy_result", copy_facts);
+    b.emit(copy_arm, Some(copy_result), copy_set_op);
+    b.br(copy_arm, join, vec![copy_result]);
+    (join, join_param)
+}
+
+fn build_shared_loop_set(name: &str, return_original: bool) -> (Function, ValueId) {
+    let layout = ArrayElementLayout::Word;
+    let array_ty = Type::Array(Box::new(Type::Int));
+    let ret_ty = if return_original {
+        Type::Record(vec![array_ty.clone(), array_ty.clone()])
+    } else {
+        array_ty.clone()
+    };
+    let mut b = B::new(name, ret_ty);
+    let a = b.param(
+        "a",
+        array_facts(
+            Type::Int,
+            Some(Ownership::Shared),
+            Some(layout.clone()),
+            Vec::new(),
+        ),
+    );
+    let n = b.param("n", int_facts());
+    let entry = b.f.entry;
+    let zero = b.c_int(entry, 0);
+    let header = b.block("header");
+    let body = b.block("body");
+    let exit = b.block("exit");
+    b.br(entry, header, vec![zero, a]);
+    let mut int_param = int_facts();
+    int_param.effects = None;
+    int_param.defects = None;
+    let mut array_param = array_facts(
+        Type::Int,
+        Some(Ownership::Owned),
+        Some(layout.clone()),
+        Vec::new(),
+    );
+    array_param.effects = None;
+    array_param.defects = None;
+    let i = b.block_param(header, "i", int_param.clone());
+    let cur = b.block_param(header, "cur", array_param.clone());
+    let cond = b.bin(header, BinaryOp::Lt, i, n);
+    b.cond_br(
+        header,
+        cond,
+        Branch::new(body, Vec::new()),
+        Branch::new(exit, vec![cur]),
+    );
+    let seven = b.c_int(body, 7);
+    let (join, res) = emit_cow_set_pattern(&mut b, body, cur, i, seven, layout.clone());
+    let one = b.c_int(join, 1);
+    let i2 = b.bin(join, BinaryOp::Add, i, one);
+    b.br(join, header, vec![i2, res]);
+    let mut cur_exit_facts = array_param.clone();
+    cur_exit_facts.provenance = Provenance::Parameter;
+    let cur_exit = b.block_param(exit, "cur_exit", cur_exit_facts);
+    if return_original {
+        let rec = b.record_new(
+            exit,
+            vec![a, cur_exit],
+            vec![array_ty.clone(), array_ty.clone()],
+            Repr::InlineAggregate,
+        );
+        b.ret(exit, rec);
+    } else {
+        b.ret(exit, cur_exit);
+    }
+    (b.f, a)
+}
+
+fn build_intermediate_record_loop_set(name: &str) -> Function {
+    let layout = ArrayElementLayout::Word;
+    let array_ty = Type::Array(Box::new(Type::Int));
+    let rec_ty = Type::Record(vec![array_ty.clone()]);
+    let ret_ty = Type::Record(vec![array_ty.clone(), array_ty.clone()]);
+    let mut b = B::new(name, ret_ty);
+    let mut rec_facts = base_facts(rec_ty.clone(), Repr::InlineAggregate);
+    rec_facts.ownership = Some(Ownership::Shared);
+    let rec = b.param("rec", rec_facts);
+    let n = b.param("n", int_facts());
+    let entry = b.f.entry;
+    let zero = b.c_int(entry, 0);
+    let mid = b.block("mid");
+    let mut rec_param_facts = base_facts(rec_ty.clone(), Repr::InlineAggregate);
+    rec_param_facts.ownership = Some(Ownership::Owned);
+    rec_param_facts.effects = None;
+    rec_param_facts.defects = None;
+    let r = b.block_param(mid, "r", rec_param_facts.clone());
+    b.br(entry, mid, vec![rec]);
+    let header = b.block("header");
+    let body = b.block("body");
+    let exit = b.block("exit");
+    b.br(mid, header, vec![zero, r]);
+    let mut int_param = int_facts();
+    int_param.effects = None;
+    int_param.defects = None;
+    let i = b.block_param(header, "i", int_param.clone());
+    let q = b.block_param(header, "q", rec_param_facts.clone());
+    let cond = b.bin(header, BinaryOp::Lt, i, n);
+    b.cond_br(
+        header,
+        cond,
+        Branch::new(body, Vec::new()),
+        Branch::new(exit, vec![q]),
+    );
+    let get_op = InstOp::RecordGet { base: q, index: 0 };
+    let mut get_facts = result_facts(
+        &get_op,
+        array_ty.clone(),
+        Repr::Ref,
+        Some(Ownership::Shared),
+        Some(layout.clone()),
+        Vec::new(),
+    );
+    get_facts.effects = Some(Row::effects([EffectAtom::ReadMemory]));
+    get_facts.defects = Some(Row::pure());
+    let arr = b.alloc("arr", get_facts);
+    b.emit(body, Some(arr), get_op);
+    let seven = b.c_int(body, 7);
+    let (set_join, res) = emit_cow_set_pattern(&mut b, body, arr, i, seven, layout.clone());
+    let new_rec = b.record_new(
+        set_join,
+        vec![res],
+        vec![array_ty.clone()],
+        Repr::InlineAggregate,
+    );
+    b.f.values[new_rec].facts.ownership = Some(Ownership::Unique);
+    let one = b.c_int(set_join, 1);
+    let i2 = b.bin(set_join, BinaryOp::Add, i, one);
+    b.br(set_join, header, vec![i2, new_rec]);
+    let q_exit = b.block_param(exit, "q_exit", rec_param_facts);
+    let orig_op = InstOp::RecordGet {
+        base: rec,
+        index: 0,
+    };
+    let mut orig_facts = result_facts(
+        &orig_op,
+        array_ty.clone(),
+        Repr::Ref,
+        Some(Ownership::Shared),
+        Some(layout.clone()),
+        Vec::new(),
+    );
+    orig_facts.effects = Some(Row::effects([EffectAtom::ReadMemory]));
+    orig_facts.defects = Some(Row::pure());
+    let orig = b.alloc("orig", orig_facts);
+    b.emit(exit, Some(orig), orig_op);
+    let final_op = InstOp::RecordGet {
+        base: q_exit,
+        index: 0,
+    };
+    let mut final_facts = result_facts(
+        &final_op,
+        array_ty.clone(),
+        Repr::Ref,
+        Some(Ownership::Shared),
+        Some(layout),
+        Vec::new(),
+    );
+    final_facts.effects = Some(Row::effects([EffectAtom::ReadMemory]));
+    final_facts.defects = Some(Row::pure());
+    let final_arr = b.alloc("final", final_facts);
+    b.emit(exit, Some(final_arr), final_op);
+    let rec_out = b.record_new(
+        exit,
+        vec![orig, final_arr],
+        vec![array_ty.clone(), array_ty],
+        Repr::InlineAggregate,
+    );
+    b.ret(exit, rec_out);
+    b.f
+}
+
+fn build_intermediate_array_loop_set(name: &str) -> Function {
+    let layout = ArrayElementLayout::Word;
+    let array_ty = Type::Array(Box::new(Type::Int));
+    let ret_ty = Type::Record(vec![array_ty.clone(), array_ty.clone()]);
+    let mut b = B::new(name, ret_ty);
+    let a = b.param(
+        "a",
+        array_facts(
+            Type::Int,
+            Some(Ownership::Shared),
+            Some(layout.clone()),
+            Vec::new(),
+        ),
+    );
+    let n = b.param("n", int_facts());
+    let entry = b.f.entry;
+    let zero = b.c_int(entry, 0);
+    let mid = b.block("mid");
+    let mut array_param = array_facts(
+        Type::Int,
+        Some(Ownership::Owned),
+        Some(layout.clone()),
+        Vec::new(),
+    );
+    array_param.effects = None;
+    array_param.defects = None;
+    let r = b.block_param(mid, "r", array_param.clone());
+    b.br(entry, mid, vec![a]);
+    let header = b.block("header");
+    let body = b.block("body");
+    let exit = b.block("exit");
+    b.br(mid, header, vec![zero, r]);
+    let mut int_param = int_facts();
+    int_param.effects = None;
+    int_param.defects = None;
+    let i = b.block_param(header, "i", int_param);
+    let q = b.block_param(header, "q", array_param.clone());
+    let cond = b.bin(header, BinaryOp::Lt, i, n);
+    b.cond_br(
+        header,
+        cond,
+        Branch::new(body, Vec::new()),
+        Branch::new(exit, vec![q]),
+    );
+    let seven = b.c_int(body, 7);
+    let (join, res) = emit_cow_set_pattern(&mut b, body, q, i, seven, layout);
+    let one = b.c_int(join, 1);
+    let i2 = b.bin(join, BinaryOp::Add, i, one);
+    b.br(join, header, vec![i2, res]);
+    let q_exit = b.block_param(exit, "q_exit", array_param);
+    let rec_out = b.record_new(
+        exit,
+        vec![a, q_exit],
+        vec![array_ty.clone(), array_ty],
+        Repr::InlineAggregate,
+    );
+    b.ret(exit, rec_out);
+    b.f
+}
+
+fn build_long_ownership_chain(name: &str, depth: usize) -> Function {
+    let layout = ArrayElementLayout::Word;
+    let array_ty = Type::Array(Box::new(Type::Int));
+    let ret_ty = Type::Record(vec![array_ty.clone(), array_ty.clone()]);
+    let mut b = B::new(name, ret_ty);
+    let p = b.param(
+        "p",
+        array_facts(
+            Type::Int,
+            Some(Ownership::Shared),
+            Some(layout.clone()),
+            Vec::new(),
+        ),
+    );
+    let n = b.param("n", int_facts());
+    let entry = b.f.entry;
+    let zero = b.c_int(entry, 0);
+    let three = b.c_int(entry, 3);
+    let mut entry_args = vec![zero];
+    for _ in 0..depth {
+        let fresh = b.array_repeat(entry, zero, three, Type::Int, layout.clone());
+        entry_args.push(fresh);
+    }
+    entry_args.push(p);
+    let header = b.block("header");
+    let body = b.block("body");
+    let exit = b.block("exit");
+    b.br(entry, header, entry_args);
+    let mut int_param = int_facts();
+    int_param.effects = None;
+    int_param.defects = None;
+    let mut array_param = array_facts(
+        Type::Int,
+        Some(Ownership::Owned),
+        Some(layout.clone()),
+        Vec::new(),
+    );
+    array_param.effects = None;
+    array_param.defects = None;
+    let i = b.block_param(header, "i", int_param);
+    let mut params = Vec::with_capacity(depth + 1);
+    for _ in 0..=depth {
+        params.push(b.block_param(header, "q", array_param.clone()));
+    }
+    let cond = b.bin(header, BinaryOp::Lt, i, n);
+    b.cond_br(
+        header,
+        cond,
+        Branch::new(body, Vec::new()),
+        Branch::new(exit, vec![params[0]]),
+    );
+    let seven = b.c_int(body, 7);
+    let (join, res) = emit_cow_set_pattern(&mut b, body, params[0], i, seven, layout);
+    let one = b.c_int(join, 1);
+    let i2 = b.bin(join, BinaryOp::Add, i, one);
+    let mut backedge_args = vec![i2];
+    backedge_args.extend(params.iter().skip(1).copied());
+    backedge_args.push(res);
+    b.br(join, header, backedge_args);
+    let q_exit = b.block_param(exit, "q_exit", array_param);
+    let rec_out = b.record_new(
+        exit,
+        vec![p, q_exit],
+        vec![array_ty.clone(), array_ty],
+        Repr::InlineAggregate,
+    );
+    b.ret(exit, rec_out);
+    b.f
+}
+
+#[test]
+fn static_pure_data_fixed_point_converges_over_long_ownership_chain() {
+    let depth = 300;
+    let function = build_long_ownership_chain("static_long_chain", depth);
+    let plan = plans_for(&function, &FunctionMetadata::new());
+    let static_plan = plan
+        .static_ownership
+        .as_ref()
+        .expect("a long unowned chain still selects static ownership with copies");
+    assert!(
+        static_plan.entry_copies.is_empty(),
+        "the observed shared input is not entry-copied"
+    );
+    assert_eq!(static_plan.probe_decisions.len(), 1);
+    assert_eq!(
+        static_plan.probe_decisions[0].resolution,
+        StaticProbeResolution::AlwaysFail,
+        "the unowned parameter propagates through all {depth} parameters without optimistic acceptance"
+    );
+    let materialized = materialize_function(&plan).expect("long chain plan materialises");
+    verify_materialized_function(&materialized).expect("materialised long chain verifies");
+    let args = [
+        EvalValue::Array(vec![
+            EvalValue::Int(0),
+            EvalValue::Int(0),
+            EvalValue::Int(0),
+        ]),
+        EvalValue::Int(2),
+    ];
+    let source = eval_with_limit(&function, &args, 200_000);
+    let planned = interpret_plan(&plan, &args).expect("plan interprets");
+    let low = eval_with_limit(&materialized.function, &args, 200_000);
+    assert_eq!(planned.result.result.outcome, source.outcome);
+    assert_eq!(low.outcome, source.outcome);
+    assert_eq!(low.counts.shares, 0);
+    assert_eq!(low.counts.drops, 0);
+}
+
+#[test]
+fn static_pure_data_cyclic_parameter_without_owned_entry_stays_unowned() {
+    let function = build_intermediate_array_loop_set("static_unowned_cycle");
+    let plan = plans_for(&function, &FunctionMetadata::new());
+    let static_plan = plan
+        .static_ownership
+        .as_ref()
+        .expect("the cycle still selects static ownership with a copying arm");
+    assert_eq!(
+        static_plan.probe_decisions[0].resolution,
+        StaticProbeResolution::AlwaysFail
+    );
+    assert!(
+        static_plan
+            .statically_owned
+            .iter()
+            .all(
+                |value| !plan.source.values[*value].facts.ty.holds_heap_reference()
+                    || plan.value(*value).is_some()
+            ),
+        "at least the copy arm must remain in the plan"
+    );
+}
+
+fn build_loop_with_extra_param(name: &str, extra_ty: Type) -> Function {
+    let layout = ArrayElementLayout::Word;
+    let array_ty = Type::Array(Box::new(Type::Int));
+    let ret_ty = Type::Record(vec![array_ty.clone(), extra_ty.clone()]);
+    let mut b = B::new(name, ret_ty);
+    let a = b.param(
+        "a",
+        array_facts(
+            Type::Int,
+            Some(Ownership::Shared),
+            Some(layout.clone()),
+            Vec::new(),
+        ),
+    );
+    let n = b.param("n", int_facts());
+    let extra_repr = if matches!(extra_ty, Type::Record(_)) {
+        Repr::InlineAggregate
+    } else {
+        Repr::Ref
+    };
+    let mut extra_facts = base_facts(extra_ty.clone(), extra_repr);
+    extra_facts.ownership = Some(Ownership::Shared);
+    if matches!(extra_ty, Type::Array(_)) {
+        extra_facts.element_layout = Some(layout.clone());
+    }
+    let extra = b.param("extra", extra_facts);
+    let entry = b.f.entry;
+    let zero = b.c_int(entry, 0);
+    let header = b.block("header");
+    let body = b.block("body");
+    let exit = b.block("exit");
+    b.br(entry, header, vec![zero, a]);
+    let mut int_param = int_facts();
+    int_param.effects = None;
+    int_param.defects = None;
+    let mut array_param = array_facts(
+        Type::Int,
+        Some(Ownership::Owned),
+        Some(layout.clone()),
+        Vec::new(),
+    );
+    array_param.effects = None;
+    array_param.defects = None;
+    let i = b.block_param(header, "i", int_param);
+    let cur = b.block_param(header, "cur", array_param.clone());
+    let cond = b.bin(header, BinaryOp::Lt, i, n);
+    b.cond_br(
+        header,
+        cond,
+        Branch::new(body, Vec::new()),
+        Branch::new(exit, vec![cur]),
+    );
+    let seven = b.c_int(body, 7);
+    let (join, res) = emit_cow_set_pattern(&mut b, body, cur, i, seven, layout);
+    let one = b.c_int(join, 1);
+    let i2 = b.bin(join, BinaryOp::Add, i, one);
+    b.br(join, header, vec![i2, res]);
+    let cur_exit = b.block_param(exit, "cur_exit", array_param);
+    let rec = b.record_new(
+        exit,
+        vec![cur_exit, extra],
+        vec![array_ty.clone(), extra_ty],
+        Repr::InlineAggregate,
+    );
+    b.ret(exit, rec);
+    b.f
+}
+
+#[test]
+fn static_pure_data_plan_rejects_types_containing_string_or_error() {
+    let array_ty = Type::Array(Box::new(Type::Int));
+    let extra_types = [
+        Type::Record(vec![Type::String]),
+        Type::Record(vec![Type::Error]),
+        Type::Sum(vec![vec![Type::String]]),
+        Type::Sum(vec![vec![Type::Int], vec![Type::Error]]),
+        Type::Array(Box::new(Type::String)),
+    ];
+    for (index, extra_ty) in extra_types.into_iter().enumerate() {
+        let function =
+            build_loop_with_extra_param(&format!("static_string_extra_{index}"), extra_ty.clone());
+        let plan = plans_for(&function, &FunctionMetadata::new());
+        assert!(
+            plan.static_ownership.is_none(),
+            "a value of type {extra_ty} must keep the non-static path"
+        );
+        assert!(
+            plan.values.iter().all(|value| !matches!(
+                value.strategy,
+                StrategyPlan::Selected {
+                    strategy: MemoryStrategy::StaticOwned,
+                    ..
+                }
+            )),
+            "no value may select static-owned for {extra_ty}"
+        );
+        assert!(
+            plan.values
+                .iter()
+                .any(|value| value.ty == array_ty && value.constraints.mutations > 0),
+            "fixture still contains the array mutation loop"
+        );
+    }
+}
+
+#[test]
+fn static_pure_data_intermediate_record_parameter_preserves_shared_input() {
+    let function = build_intermediate_record_loop_set("static_intermediate_record");
+    let plan = plans_for(&function, &FunctionMetadata::new());
+    let static_plan = plan
+        .static_ownership
+        .as_ref()
+        .expect("intermediate record loop selects static ownership");
+    assert!(
+        static_plan.entry_copies.is_empty(),
+        "the observed shared record is not entry-copied"
+    );
+    assert!(
+        !static_plan.extraction_copies.is_empty(),
+        "the shared record field extraction receives an explicit copy"
+    );
+    assert!(!static_plan.probe_decisions.is_empty());
+    let materialized = materialize_function(&plan).expect("intermediate record plan materialises");
+    verify_materialized_function(&materialized).expect("materialised intermediate record verifies");
+    assert!(materialized.function.static_pure_data);
+    let args = [
+        EvalValue::Record(vec![EvalValue::Array(vec![
+            EvalValue::Int(0),
+            EvalValue::Int(0),
+            EvalValue::Int(0),
+        ])]),
+        EvalValue::Int(3),
+    ];
+    let source = eval_with_limit(&function, &args, 100_000);
+    let planned = interpret_plan(&plan, &args).expect("plan interprets");
+    let low = eval_with_limit(&materialized.function, &args, 100_000);
+    let expected = Outcome::Returned(EvalValue::Record(vec![
+        EvalValue::Array(vec![
+            EvalValue::Int(0),
+            EvalValue::Int(0),
+            EvalValue::Int(0),
+        ]),
+        EvalValue::Array(vec![
+            EvalValue::Int(7),
+            EvalValue::Int(7),
+            EvalValue::Int(7),
+        ]),
+    ]));
+    assert_eq!(source.outcome, expected);
+    assert_eq!(planned.result.result.outcome, expected);
+    assert_eq!(low.outcome, expected);
+    assert_eq!(low.counts.shares, 0);
+    assert_eq!(low.counts.drops, 0);
+}
+
+#[test]
+fn static_pure_data_intermediate_array_parameter_materializes_and_preserves_input() {
+    let function = build_intermediate_array_loop_set("static_intermediate_array");
+    let plan = plans_for(&function, &FunctionMetadata::new());
+    let static_plan = plan
+        .static_ownership
+        .as_ref()
+        .expect("intermediate array loop selects static ownership");
+    assert!(
+        static_plan.entry_copies.is_empty(),
+        "the observed shared array input is not entry-copied"
+    );
+    assert_eq!(static_plan.probe_decisions.len(), 1);
+    assert_eq!(
+        static_plan.probe_decisions[0].resolution,
+        StaticProbeResolution::AlwaysFail,
+        "the shared parameter cannot be proved owned through the intermediate block parameter"
+    );
+    let materialized = materialize_function(&plan).expect("intermediate array plan materialises");
+    verify_materialized_function(&materialized).expect("materialised intermediate array verifies");
+    let args = [
+        EvalValue::Array(vec![
+            EvalValue::Int(0),
+            EvalValue::Int(0),
+            EvalValue::Int(0),
+        ]),
+        EvalValue::Int(3),
+    ];
+    let source = eval_with_limit(&function, &args, 100_000);
+    let planned = interpret_plan(&plan, &args).expect("plan interprets");
+    let low = eval_with_limit(&materialized.function, &args, 100_000);
+    let expected = Outcome::Returned(EvalValue::Record(vec![
+        EvalValue::Array(vec![
+            EvalValue::Int(0),
+            EvalValue::Int(0),
+            EvalValue::Int(0),
+        ]),
+        EvalValue::Array(vec![
+            EvalValue::Int(7),
+            EvalValue::Int(7),
+            EvalValue::Int(7),
+        ]),
+    ]));
+    assert_eq!(source.outcome, expected);
+    assert_eq!(planned.result.result.outcome, expected);
+    assert_eq!(low.outcome, expected);
+    assert_eq!(low.counts.shares, 0);
+    assert_eq!(low.counts.drops, 0);
+}
+
+#[test]
+fn static_pure_data_shared_parameter_loop_copies_entry_and_resolves_cow_probes() {
+    let (function, param) = build_shared_loop_set("static_shared_loop_pass", false);
+    let plan = plans_for(&function, &FunctionMetadata::new());
+    let static_plan = plan
+        .static_ownership
+        .as_ref()
+        .expect("pure-data shared mutation loop selects the static ownership plan");
+    assert_eq!(static_plan.entry_copies, vec![param]);
+    assert_eq!(static_plan.probe_decisions.len(), 1);
+    assert_eq!(
+        static_plan.probe_decisions[0].resolution,
+        StaticProbeResolution::AlwaysPass
+    );
+    assert_eq!(static_plan.share_decisions.len(), 0);
+    assert!(static_plan.statically_owned.len() >= 2);
+    assert_eq!(plan.stats.rc_fallbacks, 0);
+    assert_eq!(plan.stats.deopts, 0);
+    assert_eq!(
+        plan.stats.static_owned_values,
+        static_plan.statically_owned.len() as u32
+    );
+    let counts = plan_op_counts(&plan);
+    assert_eq!(counts.static_entry_copies, 1);
+    assert_eq!(counts.elided_ownership_probes, 1);
+    assert_eq!(counts.static_sets, 1);
+    assert_eq!(counts.rc_dups, 0);
+    assert_eq!(counts.release_ops, 0);
+    assert!(
+        plan.blocks
+            .iter()
+            .all(|block| block.ops.iter().all(|op| !op.is_rc_or_drop()))
+    );
+    let mut loop_blocks = std::collections::BTreeSet::new();
+    for (bid, _) in plan.source.blocks.iter() {
+        if let Some(blocks) = loop_body_blocks(&plan.source, bid) {
+            loop_blocks.extend(blocks);
+        }
+    }
+    let loop_blocks: Vec<_> = loop_blocks.into_iter().collect();
+    assert_eq!(
+        plan_op_counts_in_blocks(&plan, &loop_blocks).rc_or_drop_ops(),
+        0
+    );
+    let materialized = materialize_function(&plan).expect("static plan materialises");
+    verify_materialized_function(&materialized).expect("materialised static loop verifies");
+    assert!(materialized.function.static_pure_data);
+    let copy_values = materialized
+        .function
+        .blocks
+        .iter()
+        .flat_map(|(_, block)| &block.insts)
+        .filter(|inst| matches!(inst.op, InstOp::CopyValue { .. }))
+        .count();
+    assert_eq!(copy_values, 1, "only the entry copy is materialised");
+    assert!(
+        materialized
+            .function
+            .blocks
+            .iter()
+            .flat_map(|(_, block)| &block.insts)
+            .all(|inst| !matches!(
+                inst.op,
+                InstOp::Share { .. } | InstOp::Drop { .. } | InstOp::OwnershipUnique { .. }
+            ))
+    );
+    let args = [
+        EvalValue::Array(vec![
+            EvalValue::Int(0),
+            EvalValue::Int(0),
+            EvalValue::Int(0),
+        ]),
+        EvalValue::Int(3),
+    ];
+    let source = eval_with_limit(&function, &args, 10_000);
+    let planned = interpret_plan(&plan, &args).expect("plan interprets");
+    let low = eval_with_limit(&materialized.function, &args, 10_000);
+    let expected = Outcome::Returned(EvalValue::Array(vec![
+        EvalValue::Int(7),
+        EvalValue::Int(7),
+        EvalValue::Int(7),
+    ]));
+    assert_eq!(source.outcome, expected);
+    assert_eq!(planned.result.result.outcome, expected);
+    assert_eq!(low.outcome, expected);
+    assert_eq!(low.counts.value_copies, 1);
+    assert_eq!(low.counts.shares, 0);
+    assert_eq!(low.counts.drops, 0);
+}
+
+#[test]
+fn static_pure_data_shared_parameter_observation_preserves_input_with_explicit_copies() {
+    let (function, param) = build_shared_loop_set("static_shared_loop_observed", true);
+    let plan = plans_for(&function, &FunctionMetadata::new());
+    let static_plan = plan
+        .static_ownership
+        .as_ref()
+        .expect("shared mutation loop with input observation still uses the static plan");
+    assert!(
+        static_plan.entry_copies.is_empty(),
+        "entry copy would change the observed input value"
+    );
+    assert_eq!(static_plan.probe_decisions.len(), 1);
+    assert_eq!(
+        static_plan.probe_decisions[0].resolution,
+        StaticProbeResolution::AlwaysFail
+    );
+    assert_eq!(plan.stats.rc_fallbacks, 0);
+    assert_eq!(plan_op_counts(&plan).rc_or_drop_ops(), 0);
+    let materialized = materialize_function(&plan).expect("static fail-arm plan materialises");
+    verify_materialized_function(&materialized).expect("materialised static loop verifies");
+    assert!(materialized.function.static_pure_data);
+    assert!(
+        materialized
+            .function
+            .blocks
+            .iter()
+            .flat_map(|(_, block)| &block.insts)
+            .any(|inst| matches!(inst.op, InstOp::ArraySetCopy { .. }))
+    );
+    assert!(
+        materialized
+            .function
+            .blocks
+            .iter()
+            .flat_map(|(_, block)| &block.insts)
+            .any(|inst| matches!(inst.op, InstOp::CopyValue { .. }))
+    );
+    let args = [
+        EvalValue::Array(vec![
+            EvalValue::Int(0),
+            EvalValue::Int(0),
+            EvalValue::Int(0),
+        ]),
+        EvalValue::Int(3),
+    ];
+    let source = eval_with_limit(&function, &args, 10_000);
+    let planned = interpret_plan(&plan, &args).expect("plan interprets");
+    let low = eval_with_limit(&materialized.function, &args, 10_000);
+    let expected = Outcome::Returned(EvalValue::Record(vec![
+        EvalValue::Array(vec![
+            EvalValue::Int(0),
+            EvalValue::Int(0),
+            EvalValue::Int(0),
+        ]),
+        EvalValue::Array(vec![
+            EvalValue::Int(7),
+            EvalValue::Int(7),
+            EvalValue::Int(7),
+        ]),
+    ]));
+    assert_eq!(source.outcome, expected);
+    assert_eq!(planned.result.result.outcome, expected);
+    assert_eq!(low.outcome, expected);
+    assert_eq!(low.counts.shares, 0);
+    assert_eq!(low.counts.drops, 0);
+    let _ = param;
+}
+
+#[test]
+fn static_pure_data_share_alias_copies_when_source_remains_live_and_resolves_probes() {
+    // Shared parameter a is copied at entry; a loop snapshots the current array through Share
+    // while mutating a separate updated array. Share must become an explicit copy, and the
+    // following ownership probes resolve to the in-place unique arm.
+    let layout = ArrayElementLayout::Word;
+    let array_ty = Type::Array(Box::new(Type::Int));
+    let rec_ty = Type::Record(vec![array_ty.clone(), array_ty.clone()]);
+    let mut b = B::new("static_share_loop", rec_ty);
+    let entry = b.f.entry;
+    let zero = b.c_int(entry, 0);
+    let three = b.c_int(entry, 3);
+    let cur0 = b.array_repeat(entry, zero, three, Type::Int, layout.clone());
+    let snap0 = b.array_repeat(entry, zero, three, Type::Int, layout.clone());
+    let header = b.block("header");
+    let body = b.block("body");
+    let exit = b.block("exit");
+    b.br(entry, header, vec![zero, cur0, snap0]);
+    let mut int_param = int_facts();
+    int_param.effects = None;
+    int_param.defects = None;
+    let mut array_param = array_facts(
+        Type::Int,
+        Some(Ownership::Owned),
+        Some(layout.clone()),
+        Vec::new(),
+    );
+    array_param.effects = None;
+    array_param.defects = None;
+    let i = b.block_param(header, "i", int_param.clone());
+    let cur = b.block_param(header, "cur", array_param.clone());
+    let snap = b.block_param(header, "snap", array_param.clone());
+    let cond = b.bin(header, BinaryOp::Lt, i, three);
+    b.cond_br(
+        header,
+        cond,
+        Branch::new(body, Vec::new()),
+        Branch::new(exit, vec![snap, cur]),
+    );
+    // Share creates a snapshot value while cur stays live for the update.
+    let cur_facts = b.f.values[cur].facts.clone();
+    let snap_new = b.share(body, cur, &cur_facts);
+    let seven = b.c_int(body, 7);
+    let (join, res) = emit_cow_set_pattern(&mut b, body, cur, i, seven, layout.clone());
+    let one = b.c_int(join, 1);
+    let i2 = b.bin(join, BinaryOp::Add, i, one);
+    b.br(join, header, vec![i2, res, snap_new]);
+    let snap_exit = b.block_param(exit, "snap_exit", array_param.clone());
+    let cur_exit = b.block_param(exit, "cur_exit", array_param);
+    let rec = b.record_new(
+        exit,
+        vec![snap_exit, cur_exit],
+        vec![array_ty.clone(), array_ty],
+        Repr::InlineAggregate,
+    );
+    b.ret(exit, rec);
+    let function = b.f;
+    let plan = plans_for(&function, &FunctionMetadata::new());
+    let static_plan = plan
+        .static_ownership
+        .as_ref()
+        .expect("share loop selects static ownership");
+    assert_eq!(static_plan.share_decisions.len(), 1);
+    assert_eq!(static_plan.share_decisions[0].mode, StaticShareMode::Copy);
+    assert_eq!(static_plan.probe_decisions.len(), 1);
+    assert_eq!(
+        static_plan.probe_decisions[0].resolution,
+        StaticProbeResolution::AlwaysPass
+    );
+    assert_eq!(plan_op_counts(&plan).rc_or_drop_ops(), 0);
+    let materialized = materialize_function(&plan).expect("share loop materialises");
+    verify_materialized_function(&materialized).expect("materialised share loop verifies");
+    let copy_values = materialized
+        .function
+        .blocks
+        .iter()
+        .flat_map(|(_, block)| &block.insts)
+        .filter(|inst| matches!(inst.op, InstOp::CopyValue { .. }))
+        .count();
+    assert_eq!(
+        copy_values, 1,
+        "Share becomes one explicit CopyValue in the loop"
+    );
+    let source = eval_with_limit(&function, &[], 100_000);
+    let planned = interpret_plan(&plan, &[]).expect("plan interprets");
+    let low = eval_with_limit(&materialized.function, &[], 100_000);
+    assert_eq!(planned.result.result.outcome, source.outcome);
+    assert_eq!(low.outcome, source.outcome);
+    let Outcome::Returned(EvalValue::Record(fields)) = source.outcome else {
+        panic!("expected record");
+    };
+    assert_eq!(
+        fields,
+        vec![
+            EvalValue::Array(vec![
+                EvalValue::Int(7),
+                EvalValue::Int(7),
+                EvalValue::Int(0),
+            ]),
+            EvalValue::Array(vec![
+                EvalValue::Int(7),
+                EvalValue::Int(7),
+                EvalValue::Int(7),
+            ]),
+        ]
+    );
+    assert_eq!(low.counts.shares, 0);
+    assert_eq!(low.counts.drops, 0);
+}
+
+fn build_nested_array_loop() -> Function {
+    let layout = ArrayElementLayout::Word;
+    let inner_ty = Type::Array(Box::new(Type::Int));
+    let outer_ty = Type::Array(Box::new(inner_ty.clone()));
+    let ret_ty = Type::Record(vec![outer_ty.clone(), Type::Int]);
+    let mut b = B::new("static_nested_array_loop", ret_ty);
+    let outer = b.param(
+        "outer",
+        array_facts(
+            inner_ty.clone(),
+            Some(Ownership::Shared),
+            Some(layout.clone()),
+            Vec::new(),
+        ),
+    );
+    let n = b.param("n", int_facts());
+    let entry = b.f.entry;
+    let zero = b.c_int(entry, 0);
+    let header = b.block("header");
+    let body = b.block("body");
+    let load = b.block("load");
+    let exit = b.block("exit");
+    b.br(entry, header, vec![zero, zero]);
+    let mut int_param = int_facts();
+    int_param.effects = None;
+    int_param.defects = None;
+    let i = b.block_param(header, "i", int_param.clone());
+    let total = b.block_param(header, "total", int_param.clone());
+    let cond = b.bin(header, BinaryOp::Lt, i, n);
+    b.cond_br(
+        header,
+        cond,
+        Branch::new(body, Vec::new()),
+        Branch::new(exit, vec![total]),
+    );
+    let zero_b = b.c_int(body, 0);
+    let len_outer = b.array_len(body, outer);
+    let ge = b.bin(body, BinaryOp::Ge, i, zero_b);
+    let lt = b.bin(body, BinaryOp::Lt, i, len_outer);
+    let bounds = b.bin(body, BinaryOp::And, ge, lt);
+    let outer_defect = b.defect_block("outer_defect", DefectKind::IndexOutOfBounds);
+    b.guard_br(
+        body,
+        bounds,
+        Branch::new(load, Vec::new()),
+        Branch::new(outer_defect, Vec::new()),
+    );
+    let inner_op = InstOp::ArrayGet {
+        array: outer,
+        index: i,
+        guard: bounds,
+    };
+    let mut inner_facts = result_facts(
+        &inner_op,
+        inner_ty.clone(),
+        Repr::Ref,
+        Some(Ownership::Shared),
+        Some(layout.clone()),
+        Vec::new(),
+    );
+    inner_facts.effects = Some(Row::effects([EffectAtom::ReadMemory]));
+    inner_facts.defects = Some(Row::pure());
+    let inner = b.alloc("inner", inner_facts);
+    b.emit(load, Some(inner), inner_op);
+    let zero_inner = b.c_int(load, 0);
+    let (join, res) = emit_cow_set_pattern(&mut b, load, inner, zero_inner, i, layout);
+    let len_res = b.array_len(join, res);
+    let total2 = b.bin(join, BinaryOp::Add, total, len_res);
+    let one = b.c_int(join, 1);
+    let i2 = b.bin(join, BinaryOp::Add, i, one);
+    b.br(join, header, vec![i2, total2]);
+    let out = b.block_param(exit, "out", int_param);
+    let rec = b.record_new(
+        exit,
+        vec![outer, out],
+        vec![outer_ty, Type::Int],
+        Repr::InlineAggregate,
+    );
+    b.ret(exit, rec);
+    b.f
+}
+
+#[test]
+fn static_pure_data_nested_array_loop_copies_extracted_elements_without_rc() {
+    let function = build_nested_array_loop();
+    let plan = plans_for(&function, &FunctionMetadata::new());
+    let static_plan = plan
+        .static_ownership
+        .as_ref()
+        .expect("nested array loop selects static ownership");
+    assert_eq!(static_plan.share_decisions.len(), 0);
+    assert_eq!(static_plan.probe_decisions.len(), 1);
+    assert_eq!(
+        static_plan.probe_decisions[0].resolution,
+        StaticProbeResolution::AlwaysPass
+    );
+    assert_eq!(
+        static_plan.extraction_copies.len(),
+        1,
+        "the heap-bearing ArrayGet result is copied explicitly"
+    );
+    assert_eq!(plan_op_counts(&plan).rc_or_drop_ops(), 0);
+    let materialized = materialize_function(&plan).expect("nested array loop materialises");
+    verify_materialized_function(&materialized).expect("materialised nested loop verifies");
+    assert!(materialized.function.static_pure_data);
+    assert!(
+        materialized
+            .function
+            .blocks
+            .iter()
+            .flat_map(|(_, block)| &block.insts)
+            .all(|inst| !matches!(
+                inst.op,
+                InstOp::Share { .. } | InstOp::Drop { .. } | InstOp::OwnershipUnique { .. }
+            ))
+    );
+    let outer = EvalValue::Array(vec![
+        EvalValue::Array(vec![EvalValue::Int(0), EvalValue::Int(0)]),
+        EvalValue::Array(vec![EvalValue::Int(0), EvalValue::Int(0)]),
+    ]);
+    let args = [outer.clone(), EvalValue::Int(2)];
+    let source = eval_with_limit(&function, &args, 100_000);
+    let planned = interpret_plan(&plan, &args).expect("plan interprets");
+    let low = eval_with_limit(&materialized.function, &args, 100_000);
+    let expected = Outcome::Returned(EvalValue::Record(vec![outer, EvalValue::Int(4)]));
+    assert_eq!(source.outcome, expected);
+    assert_eq!(planned.result.result.outcome, expected);
+    assert_eq!(low.outcome, expected);
+    assert_eq!(low.counts.shares, 0);
+    assert_eq!(low.counts.drops, 0);
+    assert!(low.counts.value_copies > 0);
+}
+
+#[test]
+fn static_pure_data_plan_falls_back_for_finalizer_with_and_unknown_escape() {
+    let (function, param) = build_shared_loop_set("static_obligation_fallback", false);
+    let array_ty = Type::Array(Box::new(Type::Int));
+    for obligations in [
+        Obligations::pure_data().with_finalizer(),
+        Obligations::pure_data().with_with_release(),
+    ] {
+        let metadata = FunctionMetadata::new().with_type_obligations(array_ty.clone(), obligations);
+        let plan = plans_for(&function, &metadata);
+        assert!(
+            plan.static_ownership.is_none(),
+            "release obligations must keep the reference-counted fallback"
+        );
+        assert!(plan.stats.rc_fallbacks > 0);
+        let has_release_fallback = plan.values.iter().any(|value| {
+            matches!(
+                &value.strategy,
+                StrategyPlan::RcFallback { reason, .. }
+                    if reason.code == FallbackCode::FinalizerObligation
+                        || reason.code == FallbackCode::WithReleaseObligation
+            )
+        });
+        assert!(has_release_fallback);
+        assert!(
+            plan.blocks
+                .iter()
+                .flat_map(|block| &block.ops)
+                .any(|op| matches!(
+                    op,
+                    PlanOp::Source {
+                        op: InstOp::OwnershipUnique { .. },
+                        ..
+                    }
+                ))
+        );
+    }
+    let metadata = FunctionMetadata::new().with_escape(param, EscapeState::Unknown);
+    let plan = plans_for(&function, &metadata);
+    assert!(
+        plan.static_ownership.is_none(),
+        "unknown escape keeps the conservative fallback"
+    );
+    assert!(plan.stats.deopts > 0 || plan.stats.rc_fallbacks > 0);
+}
+
+fn build_record_extraction_share_copy(name: &str) -> (Function, ValueId, ValueId) {
+    let layout = ArrayElementLayout::Word;
+    let array_ty = Type::Array(Box::new(Type::Int));
+    let rec_ty = Type::Record(vec![array_ty.clone()]);
+    let ret_ty = Type::Record(vec![array_ty.clone(), array_ty.clone()]);
+    let mut b = B::new(name, ret_ty);
+    let mut rec_facts = base_facts(rec_ty.clone(), Repr::InlineAggregate);
+    rec_facts.ownership = Some(Ownership::Shared);
+    let rec = b.param("rec", rec_facts);
+    let n = b.param("n", int_facts());
+    let entry = b.f.entry;
+    let zero = b.c_int(entry, 0);
+    let mid = b.block("mid");
+    let mut rec_param_facts = base_facts(rec_ty.clone(), Repr::InlineAggregate);
+    rec_param_facts.ownership = Some(Ownership::Owned);
+    rec_param_facts.effects = None;
+    rec_param_facts.defects = None;
+    let r = b.block_param(mid, "r", rec_param_facts.clone());
+    b.br(entry, mid, vec![rec]);
+    let header = b.block("header");
+    let body = b.block("body");
+    let exit = b.block("exit");
+    b.br(mid, header, vec![zero, r]);
+    let mut int_param = int_facts();
+    int_param.effects = None;
+    int_param.defects = None;
+    let i = b.block_param(header, "i", int_param.clone());
+    let q = b.block_param(header, "q", rec_param_facts.clone());
+    let cond = b.bin(header, BinaryOp::Lt, i, n);
+    b.cond_br(
+        header,
+        cond,
+        Branch::new(body, Vec::new()),
+        Branch::new(exit, vec![q]),
+    );
+    let get_op = InstOp::RecordGet { base: q, index: 0 };
+    let mut get_facts = result_facts(
+        &get_op,
+        array_ty.clone(),
+        Repr::Ref,
+        Some(Ownership::Shared),
+        Some(layout.clone()),
+        Vec::new(),
+    );
+    get_facts.effects = Some(Row::effects([EffectAtom::ReadMemory]));
+    get_facts.defects = Some(Row::pure());
+    let loaded = b.alloc("loaded", get_facts);
+    b.emit(body, Some(loaded), get_op);
+    let share_op = InstOp::Share { value: loaded };
+    let mut share_facts = result_facts(
+        &share_op,
+        array_ty.clone(),
+        Repr::Ref,
+        Some(Ownership::Shared),
+        Some(layout.clone()),
+        Vec::new(),
+    );
+    share_facts.provenance = Provenance::Derived {
+        rule: SmolStr::from("share snapshot"),
+        sources: vec![loaded],
+    };
+    let shared = b.alloc("shared", share_facts);
+    b.emit(body, Some(shared), share_op);
+    let _shared_len = b.array_len(body, shared);
+    let seven = b.c_int(body, 7);
+    let (set_join, res) = emit_cow_set_pattern(&mut b, body, loaded, i, seven, layout.clone());
+    let new_rec = b.record_new(
+        set_join,
+        vec![res],
+        vec![array_ty.clone()],
+        Repr::InlineAggregate,
+    );
+    b.f.values[new_rec].facts.ownership = Some(Ownership::Unique);
+    let one = b.c_int(set_join, 1);
+    let i2 = b.bin(set_join, BinaryOp::Add, i, one);
+    b.br(set_join, header, vec![i2, new_rec]);
+    let q_exit = b.block_param(exit, "q_exit", rec_param_facts);
+    let orig_op = InstOp::RecordGet {
+        base: rec,
+        index: 0,
+    };
+    let mut orig_facts = result_facts(
+        &orig_op,
+        array_ty.clone(),
+        Repr::Ref,
+        Some(Ownership::Shared),
+        Some(layout.clone()),
+        Vec::new(),
+    );
+    orig_facts.effects = Some(Row::effects([EffectAtom::ReadMemory]));
+    orig_facts.defects = Some(Row::pure());
+    let orig = b.alloc("orig", orig_facts);
+    b.emit(exit, Some(orig), orig_op);
+    let final_op = InstOp::RecordGet {
+        base: q_exit,
+        index: 0,
+    };
+    let mut final_facts = result_facts(
+        &final_op,
+        array_ty.clone(),
+        Repr::Ref,
+        Some(Ownership::Shared),
+        Some(layout),
+        Vec::new(),
+    );
+    final_facts.effects = Some(Row::effects([EffectAtom::ReadMemory]));
+    final_facts.defects = Some(Row::pure());
+    let final_arr = b.alloc("final", final_facts);
+    b.emit(exit, Some(final_arr), final_op);
+    let rec_out = b.record_new(
+        exit,
+        vec![orig, final_arr],
+        vec![array_ty.clone(), array_ty],
+        Repr::InlineAggregate,
+    );
+    b.ret(exit, rec_out);
+    (b.f, loaded, shared)
+}
+
+#[test]
+fn static_record_extraction_share_copy_rewrites_derived_provenance() {
+    let (function, loaded, shared) =
+        build_record_extraction_share_copy("static_record_extraction_share_copy");
+    verify(&function).expect("record extraction Share fixture verifies");
+    let plan = plans_for(&function, &FunctionMetadata::new());
+    let static_plan = plan
+        .static_ownership
+        .as_ref()
+        .expect("record extraction Share loop selects static ownership");
+    assert!(
+        static_plan
+            .extraction_copies
+            .iter()
+            .any(|site| site.result == loaded),
+        "the RecordGet result receives an extraction copy"
+    );
+    let decision = static_plan
+        .share_decisions
+        .iter()
+        .find(|decision| decision.value == loaded)
+        .expect("Share decision for the extracted value");
+    assert_eq!(decision.mode, StaticShareMode::Copy);
+    let materialized = materialize_function(&plan).expect("static record Share copy materialises");
+    verify_materialized_function(&materialized).expect("materialised record Share copy verifies");
+    assert!(materialized.function.static_pure_data);
+    let copy_source = materialized
+        .function
+        .blocks
+        .iter()
+        .flat_map(|(_, block)| &block.insts)
+        .find_map(|inst| match (&inst.op, inst.result) {
+            (InstOp::CopyValue { value }, Some(result)) if result == shared => Some(*value),
+            _ => None,
+        })
+        .expect("the Share copy materialises as CopyValue");
+    assert_ne!(copy_source, loaded, "CopyValue names the substituted copy");
+    assert!(
+        matches!(
+            &materialized.function.values[shared].facts.provenance,
+            Provenance::Derived { sources, .. } if sources == &vec![copy_source]
+        ),
+        "the result provenance names the substituted source"
+    );
+}
+
+fn build_nested_array_loop_share_move(name: &str) -> (Function, ValueId, ValueId, ValueId) {
+    let layout = ArrayElementLayout::Word;
+    let inner_ty = Type::Array(Box::new(Type::Int));
+    let outer_ty = Type::Array(Box::new(inner_ty.clone()));
+    let ret_ty = Type::Record(vec![outer_ty.clone(), Type::Int]);
+    let mut b = B::new(name, ret_ty);
+    let outer = b.param(
+        "outer",
+        array_facts(
+            inner_ty.clone(),
+            Some(Ownership::Shared),
+            Some(layout.clone()),
+            Vec::new(),
+        ),
+    );
+    let n = b.param("n", int_facts());
+    let entry = b.f.entry;
+    let zero = b.c_int(entry, 0);
+    let header = b.block("header");
+    let body = b.block("body");
+    let load = b.block("load");
+    let exit = b.block("exit");
+    b.br(entry, header, vec![zero, zero]);
+    let mut int_param = int_facts();
+    int_param.effects = None;
+    int_param.defects = None;
+    let i = b.block_param(header, "i", int_param.clone());
+    let total = b.block_param(header, "total", int_param.clone());
+    let cond = b.bin(header, BinaryOp::Lt, i, n);
+    b.cond_br(
+        header,
+        cond,
+        Branch::new(body, Vec::new()),
+        Branch::new(exit, vec![total]),
+    );
+    let zero_b = b.c_int(body, 0);
+    let len_outer = b.array_len(body, outer);
+    let ge = b.bin(body, BinaryOp::Ge, i, zero_b);
+    let lt = b.bin(body, BinaryOp::Lt, i, len_outer);
+    let bounds = b.bin(body, BinaryOp::And, ge, lt);
+    let outer_defect = b.defect_block("outer_defect", DefectKind::IndexOutOfBounds);
+    b.guard_br(
+        body,
+        bounds,
+        Branch::new(load, Vec::new()),
+        Branch::new(outer_defect, Vec::new()),
+    );
+    let inner_op = InstOp::ArrayGet {
+        array: outer,
+        index: i,
+        guard: bounds,
+    };
+    let mut inner_facts = result_facts(
+        &inner_op,
+        inner_ty.clone(),
+        Repr::Ref,
+        Some(Ownership::Shared),
+        Some(layout.clone()),
+        Vec::new(),
+    );
+    inner_facts.effects = Some(Row::effects([EffectAtom::ReadMemory]));
+    inner_facts.defects = Some(Row::pure());
+    let inner = b.alloc("inner", inner_facts);
+    b.emit(load, Some(inner), inner_op);
+    let zero_load = b.c_int(load, 0);
+    let four = b.c_int(load, 4);
+    let fresh = b.array_repeat(load, zero_load, four, Type::Int, layout.clone());
+    let seven = b.c_int(load, 7);
+    let fresh_sizes = b.f.values[fresh].facts.sizes.clone();
+    let set_op = InstOp::ArraySetUnique {
+        array: fresh,
+        index: zero_load,
+        value: seven,
+        bounds_guard: bounds,
+        unique_guard: None,
+    };
+    let set_facts = result_facts(
+        &set_op,
+        Type::Array(Box::new(Type::Int)),
+        Repr::Ref,
+        Some(Ownership::Unique),
+        Some(layout.clone()),
+        fresh_sizes,
+    );
+    let set_result = b.alloc("set_result", set_facts);
+    b.emit(load, Some(set_result), set_op);
+    let len_res = b.array_len(load, inner);
+    let total2 = b.bin(load, BinaryOp::Add, total, len_res);
+    let one = b.c_int(load, 1);
+    let i2 = b.bin(load, BinaryOp::Add, i, one);
+    let share_op = InstOp::Share { value: inner };
+    let mut share_facts = result_facts(
+        &share_op,
+        inner_ty.clone(),
+        Repr::Ref,
+        Some(Ownership::Shared),
+        Some(layout),
+        Vec::new(),
+    );
+    share_facts.provenance = Provenance::Derived {
+        rule: SmolStr::from("inner share"),
+        sources: vec![inner],
+    };
+    let shared = b.alloc("shared", share_facts);
+    b.emit(load, Some(shared), share_op);
+    let _shared_len = b.array_len(load, shared);
+    b.br(load, header, vec![i2, total2]);
+    let out = b.block_param(exit, "out", int_param);
+    let rec = b.record_new(
+        exit,
+        vec![outer, out],
+        vec![outer_ty, Type::Int],
+        Repr::InlineAggregate,
+    );
+    b.ret(exit, rec);
+    (b.f, inner, shared, i)
+}
+
+#[test]
+fn static_nested_array_extraction_share_move_rewrites_derived_provenance() {
+    let (function, inner, shared, _i) =
+        build_nested_array_loop_share_move("static_nested_array_extraction_share_move");
+    verify(&function).expect("nested ArrayGet Share fixture verifies");
+    let plan = plans_for(&function, &FunctionMetadata::new());
+    let static_plan = plan
+        .static_ownership
+        .as_ref()
+        .expect("nested ArrayGet Share loop selects static ownership");
+    assert!(
+        static_plan
+            .extraction_copies
+            .iter()
+            .any(|site| site.result == inner),
+        "the ArrayGet result receives an extraction copy"
+    );
+    let decision = static_plan
+        .share_decisions
+        .iter()
+        .find(|decision| decision.value == inner)
+        .expect("Share decision for the extracted value");
+    assert_eq!(decision.mode, StaticShareMode::Move);
+    let materialized = materialize_function(&plan).expect("static nested Share move materialises");
+    verify_materialized_function(&materialized).expect("materialised nested Share move verifies");
+    assert!(materialized.function.static_pure_data);
+    let move_source = materialized
+        .function
+        .blocks
+        .iter()
+        .flat_map(|(_, block)| &block.insts)
+        .find_map(|inst| match (&inst.op, inst.result) {
+            (InstOp::Move { value }, Some(result)) if result == shared => Some(*value),
+            _ => None,
+        })
+        .expect("the Share move materialises as Move");
+    assert_ne!(
+        move_source, inner,
+        "Move names the substituted extraction copy"
+    );
+    assert!(
+        matches!(
+            &materialized.function.values[shared].facts.provenance,
+            Provenance::Derived { sources, .. } if sources == &vec![move_source]
+        ),
+        "the result provenance names the substituted source"
+    );
+}
+
+fn build_static_share_copy_unrelated_provenance(name: &str) -> (Function, ValueId, ValueId) {
+    let layout = ArrayElementLayout::Word;
+    let array_ty = Type::Array(Box::new(Type::Int));
+    let rec_ty = Type::Record(vec![array_ty.clone(), array_ty.clone()]);
+    let mut b = B::new(name, rec_ty);
+    let entry = b.f.entry;
+    let zero = b.c_int(entry, 0);
+    let three = b.c_int(entry, 3);
+    let cur0 = b.array_repeat(entry, zero, three, Type::Int, layout.clone());
+    let snap0 = b.array_repeat(entry, zero, three, Type::Int, layout.clone());
+    let header = b.block("header");
+    let body = b.block("body");
+    let exit = b.block("exit");
+    b.br(entry, header, vec![zero, cur0, snap0]);
+    let mut int_param = int_facts();
+    int_param.effects = None;
+    int_param.defects = None;
+    let mut array_param = array_facts(
+        Type::Int,
+        Some(Ownership::Owned),
+        Some(layout.clone()),
+        Vec::new(),
+    );
+    array_param.effects = None;
+    array_param.defects = None;
+    let i = b.block_param(header, "i", int_param.clone());
+    let cur = b.block_param(header, "cur", array_param.clone());
+    let snap = b.block_param(header, "snap", array_param.clone());
+    let cond = b.bin(header, BinaryOp::Lt, i, three);
+    b.cond_br(
+        header,
+        cond,
+        Branch::new(body, Vec::new()),
+        Branch::new(exit, vec![snap, cur]),
+    );
+    let cur_facts = b.f.values[cur].facts.clone();
+    let shared = b.share(body, cur, &cur_facts);
+    b.f.values[shared].facts.provenance = Provenance::Derived {
+        rule: SmolStr::from("unrelated provenance"),
+        sources: vec![i],
+    };
+    let seven = b.c_int(body, 7);
+    let (join, res) = emit_cow_set_pattern(&mut b, body, cur, i, seven, layout.clone());
+    let one = b.c_int(join, 1);
+    let i2 = b.bin(join, BinaryOp::Add, i, one);
+    b.br(join, header, vec![i2, res, shared]);
+    let snap_exit = b.block_param(exit, "snap_exit", array_param.clone());
+    let cur_exit = b.block_param(exit, "cur_exit", array_param);
+    let rec = b.record_new(
+        exit,
+        vec![snap_exit, cur_exit],
+        vec![array_ty.clone(), array_ty],
+        Repr::InlineAggregate,
+    );
+    b.ret(exit, rec);
+    (b.f, shared, i)
+}
+
+#[test]
+fn static_share_copy_adds_resolved_source_to_unrelated_derived_provenance() {
+    let (function, shared, i) =
+        build_static_share_copy_unrelated_provenance("static_share_copy_unrelated_provenance");
+    let plan = plans_for(&function, &FunctionMetadata::new());
+    let static_plan = plan
+        .static_ownership
+        .as_ref()
+        .expect("share loop selects static ownership");
+    let decision = static_plan
+        .share_decisions
+        .iter()
+        .find(|decision| decision.result == Some(shared))
+        .expect("Share decision for the snapshot");
+    assert_eq!(decision.mode, StaticShareMode::Copy);
+    let materialized = materialize_function(&plan)
+        .expect("static Share copy with unrelated provenance materialises");
+    verify_materialized_function(&materialized)
+        .expect("materialised static Share copy with unrelated provenance verifies");
+    let copy_source = materialized
+        .function
+        .blocks
+        .iter()
+        .flat_map(|(_, block)| &block.insts)
+        .find_map(|inst| match (&inst.op, inst.result) {
+            (InstOp::CopyValue { value }, Some(result)) if result == shared => Some(*value),
+            _ => None,
+        })
+        .expect("the Share copy materialises as CopyValue");
+    let Provenance::Derived { sources, .. } =
+        &materialized.function.values[shared].facts.provenance
+    else {
+        panic!("materialised Share copy keeps derived provenance");
+    };
+    assert!(sources.contains(&copy_source));
+    assert!(sources.contains(&i));
+    let source = eval_with_limit(&function, &[], 100_000);
+    let planned = interpret_plan(&plan, &[]).expect("plan interprets");
+    let low = eval_with_limit(&materialized.function, &[], 100_000);
+    assert_eq!(planned.result.result.outcome, source.outcome);
+    assert_eq!(low.outcome, source.outcome);
+}
+
+#[test]
+fn static_share_move_adds_resolved_source_to_unrelated_derived_provenance() {
+    let (mut function, _inner, shared, i) =
+        build_nested_array_loop_share_move("static_share_move_unrelated_provenance");
+    function.values[shared].facts.provenance = Provenance::Derived {
+        rule: SmolStr::from("unrelated provenance"),
+        sources: vec![i],
+    };
+    let plan = plans_for(&function, &FunctionMetadata::new());
+    let static_plan = plan
+        .static_ownership
+        .as_ref()
+        .expect("nested share loop selects static ownership");
+    let decision = static_plan
+        .share_decisions
+        .iter()
+        .find(|decision| decision.result == Some(shared))
+        .expect("Share decision for the nested extraction");
+    assert_eq!(decision.mode, StaticShareMode::Move);
+    let materialized = materialize_function(&plan)
+        .expect("static Share move with unrelated provenance materialises");
+    verify_materialized_function(&materialized)
+        .expect("materialised static Share move with unrelated provenance verifies");
+    let move_source = materialized
+        .function
+        .blocks
+        .iter()
+        .flat_map(|(_, block)| &block.insts)
+        .find_map(|inst| match (&inst.op, inst.result) {
+            (InstOp::Move { value }, Some(result)) if result == shared => Some(*value),
+            _ => None,
+        })
+        .expect("the Share move materialises as Move");
+    let Provenance::Derived { sources, .. } =
+        &materialized.function.values[shared].facts.provenance
+    else {
+        panic!("materialised Share move keeps derived provenance");
+    };
+    assert!(sources.contains(&move_source));
+    assert!(sources.contains(&i));
+    let source = eval_with_limit(&function, &[], 100_000);
+    let planned = interpret_plan(&plan, &[]).expect("plan interprets");
+    let low = eval_with_limit(&materialized.function, &[], 100_000);
+    assert_eq!(planned.result.result.outcome, source.outcome);
+    assert_eq!(low.outcome, source.outcome);
+}
+
+fn add_unused_static_param(function: &mut Function, name: &str, ty: Type, repr: Repr) -> ValueId {
+    let mut facts = base_facts(ty, repr);
+    facts.provenance = Provenance::Parameter;
+    let value = function.alloc_value(SmolStr::from(name), facts);
+    function.params.push(value);
+    value
+}
+
+#[test]
+fn static_plan_rejects_non_natural_input_representations_requiring_conversions() {
+    for (label, ty, repr) in [
+        ("boxed_scalar", Type::Int, Repr::Box),
+        ("ref_scalar", Type::Int, Repr::Ref),
+        ("boxed_record", Type::Record(vec![Type::Int]), Repr::Box),
+        ("ref_record", Type::Record(vec![Type::Int]), Repr::Ref),
+    ] {
+        let name = format!("static_repr_mismatch_{label}");
+        let (mut function, _) = build_shared_loop_set(&name, false);
+        add_unused_static_param(&mut function, "mismatched", ty, repr);
+        verify(&function).unwrap_or_else(|errors| {
+            panic!("{label}: source fixture must verify: {errors:?}");
+        });
+        let plan = plans_for(&function, &FunctionMetadata::new());
+        assert!(
+            plan.static_ownership.is_none(),
+            "{label}: non-natural input representation must keep the non-static path"
+        );
+        verify_plan_function(&plan).unwrap_or_else(|errors| {
+            panic!("{label}: non-static plan verifies: {errors:#?}");
+        });
+        let materialized = materialize_function(&plan).unwrap_or_else(|error| {
+            panic!("{label}: non-static fallback materialises: {error}");
+        });
+        verify_materialized_function(&materialized).unwrap_or_else(|errors| {
+            panic!("{label}: non-static materialisation verifies: {errors:?}");
+        });
+        assert!(!materialized.function.static_pure_data);
+    }
+}
+
+#[test]
+fn static_plan_rejects_layoutless_array_values_and_keeps_non_static_plan_verified() {
+    let (mut function, _) = build_shared_loop_set("static_layoutless_array_loop", false);
+    for (_, data) in function.values.iter_mut() {
+        if matches!(data.facts.ty, Type::Array(_)) {
+            data.facts.element_layout = None;
+        }
+    }
+    verify(&function).expect("layout-less array loop source verifies");
+    let plan = plan_function(&function, &FunctionMetadata::new(), &CostModel::default())
+        .expect("layout-less array loop plans");
+    assert!(
+        plan.static_ownership.is_none(),
+        "array values without an element layout fact stay outside the static plan"
+    );
+    for value in plan
+        .values
+        .iter()
+        .filter(|value| matches!(value.ty, Type::Array(_)))
+    {
+        assert_eq!(
+            value.planned_facts.element_layout, None,
+            "planning must not synthesize an array element layout fact"
+        );
+        assert!(
+            matches!(value.strategy, StrategyPlan::Deopt { .. }),
+            "layout-less array value keeps a source-preserving deopt: {:?}",
+            value.strategy
+        );
+    }
+    verify_plan_function(&plan).unwrap_or_else(|errors| {
+        panic!(
+            "layout-less non-static plan verifies: {:#?}",
+            errors.iter().map(ToString::to_string).collect::<Vec<_>>()
+        )
+    });
+    let materialized =
+        materialize_function(&plan).expect("layout-less non-static plan materialises");
+    verify_materialized_function(&materialized)
+        .expect("materialised layout-less non-static plan verifies");
+    assert!(!materialized.function.static_pure_data);
+    for value in plan
+        .values
+        .iter()
+        .filter(|value| matches!(value.ty, Type::Array(_)))
+    {
+        let mapped = materialized.value_map[&value.value];
+        assert_eq!(
+            materialized.function.values[mapped].facts.element_layout, None,
+            "materialised value keeps the absent source layout"
+        );
+    }
+    let args = [
+        EvalValue::Array(vec![
+            EvalValue::Int(0),
+            EvalValue::Int(0),
+            EvalValue::Int(0),
+        ]),
+        EvalValue::Int(3),
+    ];
+    let source = eval_with_limit(&function, &args, 10_000);
+    let planned = interpret_plan(&plan, &args).expect("plan interprets");
+    let low = eval_with_limit(&materialized.function, &args, 10_000);
+    let expected = Outcome::Returned(EvalValue::Array(vec![
+        EvalValue::Int(7),
+        EvalValue::Int(7),
+        EvalValue::Int(7),
+    ]));
+    assert_eq!(source.outcome, expected);
+    assert_eq!(planned.result.result.outcome, source.outcome);
+    assert_eq!(low.outcome, source.outcome);
+}
+
+fn build_conversion_with_result_facts(
+    name: &str,
+    source_facts: Facts,
+    edit: impl FnOnce(&mut Facts),
+) -> Function {
+    let ty = source_facts.ty.clone();
+    let mut function = Function::new(SmolStr::from(name), ty.clone());
+    let source = function.alloc_value("source", source_facts);
+    function.params.push(source);
+    let entry = function.entry;
+    let mut result_facts = function.values[source].facts.clone();
+    result_facts.repr = Repr::Box;
+    result_facts.provenance = Provenance::Derived {
+        rule: SmolStr::from("box conversion"),
+        sources: vec![source],
+    };
+    edit(&mut result_facts);
+    let result = function.alloc_value("converted", result_facts);
+    function.blocks[entry].insts.push(Instruction::new(
+        Some(result),
+        InstOp::ReprConvert {
+            value: source,
+            to: Repr::Box,
+            kind: ConversionKind::Box,
+        },
+    ));
+    function.blocks[entry].term = Some(Terminator::Return { value: result });
+    function
+}
+
+#[test]
+fn repr_convert_verifier_preserves_ownership_and_fact_rows() {
+    let layout = ArrayElementLayout::Word;
+    let array_ty = Type::Array(Box::new(Type::Int));
+
+    // Shared array -> Box Unique -> Move Unique: the conversion may not strengthen ownership
+    // before the exact Move check sees it.
+    let mut f = Function::new("conversion_strengthens_before_move", array_ty.clone());
+    let mut source_facts = array_facts(
+        Type::Int,
+        Some(Ownership::Shared),
+        Some(layout.clone()),
+        vec![SizeFact {
+            relation: SizeRelation::Equal,
+            other: SizeTerm::Const(4),
+        }],
+    );
+    source_facts.provenance = Provenance::Parameter;
+    let source = f.alloc_value("source", source_facts);
+    f.params.push(source);
+    let entry = f.entry;
+    let mut boxed_facts = f.values[source].facts.clone();
+    boxed_facts.repr = Repr::Box;
+    boxed_facts.ownership = Some(Ownership::Unique);
+    boxed_facts.provenance = Provenance::Derived {
+        rule: SmolStr::from("box"),
+        sources: vec![source],
+    };
+    let boxed = f.alloc_value("boxed", boxed_facts);
+    f.blocks[entry].insts.push(Instruction::new(
+        Some(boxed),
+        InstOp::ReprConvert {
+            value: source,
+            to: Repr::Box,
+            kind: ConversionKind::Box,
+        },
+    ));
+    let mut moved_facts = f.values[boxed].facts.clone();
+    moved_facts.provenance = Provenance::Derived {
+        rule: SmolStr::from("move"),
+        sources: vec![boxed],
+    };
+    let moved = f.alloc_value("moved", moved_facts);
+    f.blocks[entry]
+        .insts
+        .push(Instruction::new(Some(moved), InstOp::Move { value: boxed }));
+    f.blocks[entry].term = Some(Terminator::Return { value: moved });
+    let errors = verify(&f).unwrap_err();
+    assert!(
+        errors.iter().any(|error| {
+            error.kind == ErrorKind::InvalidAlias
+                && error.message.contains("conversion result")
+                && error.message.contains("ownership")
+                && error.message.contains("Shared")
+                && error.message.contains("Unique")
+        }),
+        "{errors:?}"
+    );
+
+    // The same conversion and Move chain with unchanged Shared ownership verifies.
+    let mut valid = f.clone();
+    valid.name = SmolStr::from("conversion_preserves_shared");
+    valid.values[boxed].facts.ownership = Some(Ownership::Shared);
+    valid.values[moved].facts.ownership = Some(Ownership::Shared);
+    verify(&valid).expect("unchanged ownership across conversion and Move verifies");
+
+    let mut array_source = array_facts(
+        Type::Int,
+        Some(Ownership::Shared),
+        Some(layout.clone()),
+        vec![SizeFact {
+            relation: SizeRelation::Equal,
+            other: SizeTerm::Const(4),
+        }],
+    );
+    array_source.effects = Some(Row::effects([EffectAtom::ReadMemory]));
+    array_source.defects = Some(Row::pure());
+    array_source.provenance = Provenance::Parameter;
+
+    for (label, edit, expected) in [
+        (
+            "ownership",
+            Box::new(|dst: &mut Facts| dst.ownership = Some(Ownership::Unique))
+                as Box<dyn FnOnce(&mut Facts)>,
+            "ownership",
+        ),
+        (
+            "sizes",
+            Box::new(|dst: &mut Facts| dst.sizes.clear()),
+            "size facts",
+        ),
+        (
+            "layout",
+            Box::new(|dst: &mut Facts| dst.element_layout = None),
+            "element layout",
+        ),
+        (
+            "effects",
+            Box::new(|dst: &mut Facts| dst.effects = Some(Row::pure())),
+            "effects row",
+        ),
+        (
+            "defects",
+            Box::new(|dst: &mut Facts| {
+                dst.defects = Some(Row::defects([DefectKind::IndexOutOfBounds]));
+            }),
+            "defects row",
+        ),
+    ] {
+        let name = format!("conversion_changes_{label}");
+        let function = build_conversion_with_result_facts(&name, array_source.clone(), edit);
+        let errors = verify(&function).unwrap_err();
+        assert!(
+            errors.iter().any(|error| {
+                error.kind == ErrorKind::InvalidAlias
+                    && error.message.contains("conversion result")
+                    && error.message.contains(expected)
+            }),
+            "{label}: {errors:?}"
+        );
+    }
+
+    let mut int_source = int_facts();
+    int_source.provenance = Provenance::Parameter;
+    int_source.range = Some(IntRange::new(0, 10).unwrap());
+    let range_changed =
+        build_conversion_with_result_facts("conversion_changes_range", int_source, |dst| {
+            dst.range = Some(IntRange::new(0, 5).unwrap())
+        });
+    let errors = verify(&range_changed).unwrap_err();
+    assert!(
+        errors.iter().any(|error| {
+            error.kind == ErrorKind::InvalidAlias
+                && error.message.contains("conversion result")
+                && error.message.contains("integer range")
+        }),
+        "{errors:?}"
+    );
+}
+
+#[test]
+fn move_verifier_requires_exact_ownership_preservation() {
+    let layout = ArrayElementLayout::Word;
+    let array_ty = Type::Array(Box::new(Type::Int));
+    let build = |name: &str, src_ownership: Ownership, dst_ownership: Ownership| {
+        let mut function = Function::new(SmolStr::from(name), array_ty.clone());
+        let mut source_facts = array_facts(
+            Type::Int,
+            Some(src_ownership),
+            Some(layout.clone()),
+            Vec::new(),
+        );
+        source_facts.provenance = Provenance::Parameter;
+        let array = function.alloc_value("a", source_facts);
+        function.params.push(array);
+        let entry = function.entry;
+        let mut result_facts = array_facts(
+            Type::Int,
+            Some(dst_ownership),
+            Some(layout.clone()),
+            Vec::new(),
+        );
+        result_facts.provenance = Provenance::Derived {
+            rule: SmolStr::from("move test"),
+            sources: vec![array],
+        };
+        let moved = function.alloc_value("m", result_facts);
+        function.blocks[entry]
+            .insts
+            .push(Instruction::new(Some(moved), InstOp::Move { value: array }));
+        function.blocks[entry].term = Some(Terminator::Return { value: moved });
+        function
+    };
+    for (src, dst) in [
+        (Ownership::Shared, Ownership::Unique),
+        (Ownership::Unique, Ownership::Shared),
+        (Ownership::Owned, Ownership::Unique),
+    ] {
+        let function = build("move_strengthens_ownership", src, dst);
+        let errors = verify(&function).unwrap_err();
+        assert!(
+            errors.iter().any(|error| {
+                error.kind == ErrorKind::InvalidAlias
+                    && error.message.contains("move result")
+                    && error.message.contains("ownership")
+            }),
+            "{src:?} -> {dst:?}: {errors:?}"
+        );
+    }
+    for ownership in [Ownership::Owned, Ownership::Unique, Ownership::Shared] {
+        let function = build("move_preserves_ownership", ownership, ownership);
+        verify(&function).unwrap_or_else(|errors| {
+            panic!(
+                "exact ownership-preserving move must verify: {}",
+                errors
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            )
+        });
+    }
+    let mut changed_effects = build(
+        "move_strengthens_effects",
+        Ownership::Unique,
+        Ownership::Unique,
+    );
+    let entry = changed_effects.entry;
+    let moved = changed_effects.blocks[entry]
+        .insts
+        .iter()
+        .find_map(|inst| {
+            matches!(inst.op, InstOp::Move { .. })
+                .then_some(inst.result)
+                .flatten()
+        })
+        .expect("move result");
+    changed_effects.values[moved].facts.effects = Some(Row::effects([EffectAtom::ReadMemory]));
+    let errors = verify(&changed_effects).unwrap_err();
+    assert!(
+        errors.iter().any(|error| {
+            error.kind == ErrorKind::InvalidAlias
+                && error.message.contains("move result")
+                && error.message.contains("effects and defects")
+        }),
+        "{errors:?}"
+    );
+}
+
+#[test]
+fn static_plan_rejects_source_move_and_copy_value() {
+    let layout = ArrayElementLayout::Word;
+    let args = [
+        EvalValue::Array(vec![
+            EvalValue::Int(0),
+            EvalValue::Int(0),
+            EvalValue::Int(0),
+        ]),
+        EvalValue::Int(3),
+    ];
+
+    let (mut copy_function, source_array) =
+        build_shared_loop_set("static_plan_rejects_copy_value", false);
+    let entry = copy_function.entry;
+    let mut copied_facts = array_facts(
+        Type::Int,
+        Some(Ownership::Unique),
+        Some(layout.clone()),
+        Vec::new(),
+    );
+    copied_facts.provenance = Provenance::Derived {
+        rule: SmolStr::from("source copy"),
+        sources: vec![source_array],
+    };
+    let copied = copy_function.alloc_value("copied", copied_facts);
+    copy_function.blocks[entry].insts.push(Instruction::new(
+        Some(copied),
+        InstOp::CopyValue {
+            value: source_array,
+        },
+    ));
+    verify(&copy_function).expect("source CopyValue fixture verifies");
+    let copy_plan = plans_for(&copy_function, &FunctionMetadata::new());
+    assert!(
+        copy_plan.static_ownership.is_none(),
+        "source-level CopyValue must not be statically ownership-planned"
+    );
+    let copy_materialized =
+        materialize_function(&copy_plan).expect("non-static CopyValue plan materialises");
+    verify_materialized_function(&copy_materialized)
+        .expect("non-static CopyValue materialisation verifies");
+    assert!(!copy_materialized.function.static_pure_data);
+    let source_outcome = eval_with_limit(&copy_function, &args, 10_000);
+    let materialized_outcome = eval_with_limit(&copy_materialized.function, &args, 10_000);
+    assert_eq!(source_outcome.outcome, materialized_outcome.outcome);
+
+    let (mut move_function, source_array) =
+        build_shared_loop_set("static_plan_rejects_move", false);
+    let entry = move_function.entry;
+    let mut moved_facts = array_facts(Type::Int, Some(Ownership::Shared), Some(layout), Vec::new());
+    moved_facts.provenance = Provenance::Derived {
+        rule: SmolStr::from("source move"),
+        sources: vec![source_array],
+    };
+    let moved = move_function.alloc_value("moved", moved_facts);
+    move_function.blocks[entry].insts.push(Instruction::new(
+        Some(moved),
+        InstOp::Move {
+            value: source_array,
+        },
+    ));
+    if let Some(Terminator::Br(branch)) = &mut move_function.blocks[entry].term {
+        for arg in &mut branch.args {
+            if *arg == source_array {
+                *arg = moved;
+            }
+        }
+    }
+    verify(&move_function).expect("source Move fixture verifies");
+    let move_plan = plans_for(&move_function, &FunctionMetadata::new());
+    assert!(
+        move_plan.static_ownership.is_none(),
+        "source-level Move must not be statically ownership-planned"
+    );
+    let move_materialized =
+        materialize_function(&move_plan).expect("non-static Move plan materialises");
+    verify_materialized_function(&move_materialized)
+        .expect("non-static Move materialisation verifies");
+    assert!(!move_materialized.function.static_pure_data);
+    let source_outcome = eval_with_limit(&move_function, &args, 10_000);
+    let materialized_outcome = eval_with_limit(&move_materialized.function, &args, 10_000);
+    assert_eq!(source_outcome.outcome, materialized_outcome.outcome);
+}
+
+#[test]
+fn verifier_rejects_static_set_unique_without_static_plan_and_pass_probe() {
+    let (mut function, _) = build_shared_loop_set("forge_nonstatic_set_unique", false);
+    let mut string_facts = base_facts(Type::String, Repr::Ref);
+    string_facts.provenance = Provenance::Parameter;
+    let string_param = function.alloc_value("s", string_facts);
+    function.params.push(string_param);
+    let plan = plans_for(&function, &FunctionMetadata::new());
+    assert!(
+        plan.static_ownership.is_none(),
+        "String parameter keeps the non-static plan"
+    );
+    let mut forged = plan.clone();
+    let mut replaced = false;
+    for block in &mut forged.blocks {
+        for op in &mut block.ops {
+            if let PlanOp::Source {
+                source_index,
+                result,
+                op:
+                    InstOp::ArraySetUnique {
+                        array,
+                        index,
+                        value,
+                        bounds_guard,
+                        unique_guard: Some(_),
+                    },
+            } = op
+            {
+                *op = PlanOp::StaticSetUnique {
+                    source_index: *source_index,
+                    result: *result,
+                    array: *array,
+                    index: *index,
+                    value: *value,
+                    bounds_guard: *bounds_guard,
+                };
+                replaced = true;
+            }
+        }
+    }
+    assert!(
+        replaced,
+        "non-static plan contains the guarded source store"
+    );
+    let errors = verify_plan_function(&forged).unwrap_err();
+    assert!(
+        errors.iter().any(|error| {
+            error.kind == PlanErrorKind::InvalidOperation
+                && error.message.contains("static unique store")
+                && error.message.contains("static ownership plan")
+        }),
+        "{errors:?}"
+    );
+
+    // A recorded static ownership plan whose probe resolves to the copying arm cannot justify
+    // an in-place static unique store either.
+    let (function, _) = build_shared_loop_set("forge_failed_probe_set_unique", true);
+    let mut plan = plans_for(&function, &FunctionMetadata::new());
+    assert!(plan.static_ownership.is_some());
+    plan.static_ownership
+        .as_mut()
+        .expect("static plan")
+        .probe_decisions[0]
+        .resolution = StaticProbeResolution::AlwaysFail;
+    let mut forged_probe = plan.clone();
+    for block in &mut forged_probe.blocks {
+        for op in &mut block.ops {
+            if let PlanOp::Source {
+                source_index,
+                result,
+                op:
+                    InstOp::ArraySetUnique {
+                        array,
+                        index,
+                        value,
+                        bounds_guard,
+                        unique_guard: Some(_),
+                    },
+            } = op
+            {
+                *op = PlanOp::StaticSetUnique {
+                    source_index: *source_index,
+                    result: *result,
+                    array: *array,
+                    index: *index,
+                    value: *value,
+                    bounds_guard: *bounds_guard,
+                };
+            }
+        }
+    }
+    let errors = verify_plan_function(&forged_probe).unwrap_err();
+    assert!(
+        errors.iter().any(|error| {
+            error.message.contains("static unique store")
+                || error.message.contains("pass-resolved ownership probe")
+                || error.message.contains("static ownership")
+        }),
+        "{errors:?}"
+    );
+}
+
+#[test]
+fn static_array_set_copy_skips_overwritten_element_deep_copy() {
+    let layout = ArrayElementLayout::Word;
+    let inner_ty = Type::Array(Box::new(Type::Int));
+    let outer_ty = Type::Array(Box::new(inner_ty.clone()));
+    let mut b = B::new("static_array_set_copy_skip", outer_ty.clone());
+    b.f.static_pure_data = true;
+    let outer = b.param(
+        "outer",
+        array_facts(
+            inner_ty.clone(),
+            Some(Ownership::Shared),
+            Some(layout.clone()),
+            Vec::new(),
+        ),
+    );
+    let entry = b.f.entry;
+    let seven = b.c_int(entry, 7);
+    let list_op = InstOp::ArrayFromList { elems: vec![seven] };
+    let list_facts = result_facts(
+        &list_op,
+        inner_ty.clone(),
+        Repr::Ref,
+        Some(Ownership::Unique),
+        Some(layout.clone()),
+        vec![SizeFact {
+            relation: SizeRelation::Equal,
+            other: SizeTerm::Const(1),
+        }],
+    );
+    let replacement = b.alloc("replacement", list_facts);
+    b.emit(entry, Some(replacement), list_op);
+    let zero = b.c_int(entry, 0);
+    let mut cond_facts = base_facts(Type::Bool, Repr::Scalar(Scalar::I32));
+    cond_facts.provenance = Provenance::Instruction;
+    let cond = b.alloc("cond", cond_facts);
+    b.emit(entry, Some(cond), InstOp::Const(Const::Bool(true)));
+    let set_block = b.block("set_block");
+    let defect = b.defect_block("bounds_defect", DefectKind::IndexOutOfBounds);
+    b.guard_br(
+        entry,
+        cond,
+        Branch::new(set_block, Vec::new()),
+        Branch::new(defect, Vec::new()),
+    );
+    let set_op = InstOp::ArraySetCopy {
+        array: outer,
+        index: zero,
+        value: replacement,
+        bounds_guard: cond,
+    };
+    let set_facts = result_facts(
+        &set_op,
+        outer_ty,
+        Repr::Ref,
+        Some(Ownership::Unique),
+        Some(layout),
+        Vec::new(),
+    );
+    let copied = b.alloc("copied", set_facts);
+    b.emit(set_block, Some(copied), set_op);
+    b.ret(set_block, copied);
+    verify(&b.f).expect("static ArraySetCopy fixture verifies");
+    let args = [EvalValue::Array(vec![
+        EvalValue::Array(vec![EvalValue::Int(1), EvalValue::Int(2)]),
+        EvalValue::Array(vec![EvalValue::Int(3), EvalValue::Int(4)]),
+    ])];
+    let low = eval_with_limit(&b.f, &args, 10_000);
+    assert_eq!(
+        low.outcome,
+        Outcome::Returned(EvalValue::Array(vec![
+            EvalValue::Array(vec![EvalValue::Int(7)]),
+            EvalValue::Array(vec![EvalValue::Int(3), EvalValue::Int(4)]),
+        ]))
+    );
+    assert_eq!(low.counts.array_set_copy, 1);
+    assert_eq!(low.counts.array_alloc, 1);
+    assert_eq!(
+        low.counts.array_heap_allocations, 6,
+        "two imported source elements, the source array, the replacement list, the copied surviving element and the result array"
+    );
+}
+
+#[test]
+fn interpret_plan_propagates_static_materialization_failure() {
+    let (function, _) = build_shared_loop_set("static_eval_failure", false);
+    let plan = plans_for(&function, &FunctionMetadata::new());
+    let valid = materialize_for_eval(&plan).expect("valid static plan translates");
+    assert!(valid.static_pure_data);
+    let mut broken = plan.clone();
+    if let Some(entry) = broken.blocks.iter_mut().find(|block| {
+        block
+            .ops
+            .iter()
+            .any(|op| matches!(op, PlanOp::StaticEntryCopy { .. }))
+    }) {
+        entry
+            .ops
+            .retain(|op| !matches!(op, PlanOp::StaticEntryCopy { .. }));
+    }
+    let error = materialize_for_eval(&broken).expect_err("invalid static plan must not translate");
+    assert!(
+        matches!(
+            error.kind,
+            MaterializeErrorKind::PlanInvalid | MaterializeErrorKind::UnsoundProof
+        ),
+        "{error}"
+    );
+    let args = [
+        EvalValue::Array(vec![
+            EvalValue::Int(0),
+            EvalValue::Int(0),
+            EvalValue::Int(0),
+        ]),
+        EvalValue::Int(3),
+    ];
+    let interpret_error = interpret_plan(&broken, &args)
+        .expect_err("interpret_plan must propagate static materialisation failure");
+    assert_eq!(interpret_error.kind, error.kind);
+}
+
+#[test]
+fn verifier_rejects_forged_static_ownership_plans_and_strategies() {
+    let (function, param) = build_shared_loop_set("static_forge", false);
+    let plan = plans_for(&function, &FunctionMetadata::new());
+    assert!(plan.static_ownership.is_some());
+
+    let mut no_entry = plan.clone();
+    no_entry
+        .static_ownership
+        .as_mut()
+        .expect("static plan")
+        .entry_copies
+        .clear();
+    let errors = verify_plan_function(&no_entry).unwrap_err();
+    assert!(
+        errors.iter().any(|error| {
+            error.kind == PlanErrorKind::UnjustifiedDecision
+                && (error.message.contains("static ownership")
+                    || error.message.contains("entry copy"))
+        }),
+        "{errors:?}"
+    );
+
+    let mut wrong_probe = plan.clone();
+    wrong_probe
+        .static_ownership
+        .as_mut()
+        .expect("static plan")
+        .probe_decisions[0]
+        .resolution = StaticProbeResolution::AlwaysFail;
+    let errors = verify_plan_function(&wrong_probe).unwrap_err();
+    assert!(
+        errors
+            .iter()
+            .any(|error| error.message.contains("static ownership")),
+        "{errors:?}"
+    );
+
+    let mut wrong_guard = plan.clone();
+    if let Some(guard) = wrong_guard.guards.first_mut() {
+        guard.resolution = GuardResolution::AlwaysFail;
+    }
+    let errors = verify_plan_function(&wrong_guard).unwrap_err();
+    assert!(
+        errors
+            .iter()
+            .any(|error| error.message.contains("guard resolution")),
+        "{errors:?}"
+    );
+
+    let mut forged_strategy = plan.clone();
+    let target = forged_strategy
+        .values
+        .iter_mut()
+        .find(|value| matches!(value.strategy, StrategyPlan::Selected { .. }))
+        .expect("selected value");
+    target.strategy = StrategyPlan::RcFallback {
+        reason: FallbackReason::simple(FallbackCode::ProofUnavailable),
+        cost: 0,
+    };
+    let errors = verify_plan_function(&forged_strategy).unwrap_err();
+    assert!(
+        errors.iter().any(|error| {
+            error.message.contains("RC/deopt")
+                || error.message.contains("static ownership")
+                || error.kind == PlanErrorKind::UnsoundDropDecision
+        }),
+        "{errors:?}"
+    );
+
+    let mut forged_entry_op = plan.clone();
+    if let Some(entry) = forged_entry_op.blocks.first_mut() {
+        entry
+            .ops
+            .retain(|op| !matches!(op, PlanOp::StaticEntryCopy { .. }));
+    }
+    let errors = verify_plan_function(&forged_entry_op).unwrap_err();
+    assert!(
+        errors.iter().any(|error| {
+            error.message.contains("entry copy")
+                || error.message.contains("static ownership")
+                || error.kind == PlanErrorKind::InvalidOperation
+        }),
+        "{errors:?}"
+    );
+
+    let mut forged_facts = plan.clone();
+    let forged_value = forged_facts
+        .values
+        .iter_mut()
+        .find(|value| {
+            value.value == param || value.planned_facts.ownership == Some(Ownership::Unique)
+        })
+        .expect("array value");
+    forged_value.planned_facts.ownership = Some(Ownership::Borrowed);
+    let errors = verify_plan_function(&forged_facts).unwrap_err();
+    assert!(!errors.is_empty());
+
+    let share_fn = {
+        let layout = ArrayElementLayout::Word;
+        let array_ty = Type::Array(Box::new(Type::Int));
+        let rec_ty = Type::Record(vec![array_ty.clone(), array_ty.clone()]);
+        let mut b = B::new("static_share_forge", rec_ty);
+        let entry = b.f.entry;
+        let zero = b.c_int(entry, 0);
+        let three = b.c_int(entry, 3);
+        let cur0 = b.array_repeat(entry, zero, three, Type::Int, layout.clone());
+        let snap0 = b.array_repeat(entry, zero, three, Type::Int, layout.clone());
+        let header = b.block("header");
+        let body = b.block("body");
+        let exit = b.block("exit");
+        b.br(entry, header, vec![zero, cur0, snap0]);
+        let mut int_param = int_facts();
+        int_param.effects = None;
+        int_param.defects = None;
+        let mut array_param = array_facts(
+            Type::Int,
+            Some(Ownership::Owned),
+            Some(layout.clone()),
+            Vec::new(),
+        );
+        array_param.effects = None;
+        array_param.defects = None;
+        let i = b.block_param(header, "i", int_param);
+        let cur = b.block_param(header, "cur", array_param.clone());
+        let snap = b.block_param(header, "snap", array_param.clone());
+        let cond = b.bin(header, BinaryOp::Lt, i, three);
+        b.cond_br(
+            header,
+            cond,
+            Branch::new(body, Vec::new()),
+            Branch::new(exit, vec![snap, cur]),
+        );
+        let cur_facts = b.f.values[cur].facts.clone();
+        let snap_new = b.share(body, cur, &cur_facts);
+        let seven = b.c_int(body, 7);
+        let (join, res) = emit_cow_set_pattern(&mut b, body, cur, i, seven, layout);
+        let one = b.c_int(join, 1);
+        let i2 = b.bin(join, BinaryOp::Add, i, one);
+        b.br(join, header, vec![i2, res, snap_new]);
+        let snap_exit = b.block_param(exit, "snap_exit", array_param.clone());
+        let cur_exit = b.block_param(exit, "cur_exit", array_param);
+        let rec = b.record_new(
+            exit,
+            vec![snap_exit, cur_exit],
+            vec![array_ty.clone(), array_ty],
+            Repr::InlineAggregate,
+        );
+        b.ret(exit, rec);
+        b.f
+    };
+    let share_plan = plans_for(&share_fn, &FunctionMetadata::new());
+    let mut forged_share = share_plan.clone();
+    forged_share
+        .static_ownership
+        .as_mut()
+        .expect("static share plan")
+        .share_decisions[0]
+        .mode = StaticShareMode::Move;
+    let errors = verify_plan_function(&forged_share).unwrap_err();
+    assert!(
+        errors.iter().any(|error| {
+            error.kind == PlanErrorKind::UnjustifiedDecision
+                && error.message.contains("static ownership")
+        }),
+        "{errors:?}"
+    );
+}
+
+fn build_static_int_callee(name: &str) -> Function {
+    let layout = ArrayElementLayout::Word;
+    let mut b = B::new(name, Type::Int);
+    let a = b.param(
+        "a",
+        array_facts(
+            Type::Int,
+            Some(Ownership::Shared),
+            Some(layout.clone()),
+            Vec::new(),
+        ),
+    );
+    let n = b.param("n", int_facts());
+    let entry = b.f.entry;
+    let zero = b.c_int(entry, 0);
+    let header = b.block("header");
+    let body = b.block("body");
+    let exit = b.block("exit");
+    b.br(entry, header, vec![zero, a]);
+    let mut int_param = int_facts();
+    int_param.effects = None;
+    int_param.defects = None;
+    let mut array_param = array_facts(
+        Type::Int,
+        Some(Ownership::Owned),
+        Some(layout.clone()),
+        Vec::new(),
+    );
+    array_param.effects = None;
+    array_param.defects = None;
+    let i = b.block_param(header, "i", int_param);
+    let cur = b.block_param(header, "cur", array_param.clone());
+    let cond = b.bin(header, BinaryOp::Lt, i, n);
+    b.cond_br(
+        header,
+        cond,
+        Branch::new(body, Vec::new()),
+        Branch::new(exit, vec![cur]),
+    );
+    let seven = b.c_int(body, 7);
+    let (join, res) = emit_cow_set_pattern(&mut b, body, cur, i, seven, layout);
+    let one = b.c_int(join, 1);
+    let i2 = b.bin(join, BinaryOp::Add, i, one);
+    b.br(join, header, vec![i2, res]);
+    let cur_exit = b.block_param(exit, "cur_exit", array_param);
+    let len = b.array_len(exit, cur_exit);
+    b.ret(exit, len);
+    b.f
+}
+
+#[test]
+fn verifier_rejects_static_ownership_on_module_call_edges_and_call_constraints() {
+    let callee = build_static_int_callee("static_module_callee");
+    let standalone = plans_for(&callee, &FunctionMetadata::new());
+    assert!(
+        standalone.static_ownership.is_some(),
+        "the callee qualifies for static ownership without a module call edge"
+    );
+    let mut forged_call_constraints = standalone.clone();
+    forged_call_constraints.function_constraints.call_may_fail = ConstraintState::Known(true);
+    let errors = verify_plan_function(&forged_call_constraints).unwrap_err();
+    assert!(
+        errors
+            .iter()
+            .any(|error| error.message.contains("direct call constraints")),
+        "{errors:?}"
+    );
+
+    let layout = ArrayElementLayout::Word;
+    let mut caller = B::new("static_module_caller", Type::Int);
+    let x = caller.param(
+        "x",
+        array_facts(Type::Int, Some(Ownership::Shared), Some(layout), Vec::new()),
+    );
+    let y = caller.param("n", int_facts());
+    let caller_entry = caller.f.entry;
+    let zero = caller.c_int(caller_entry, 0);
+    caller.ret(caller_entry, zero);
+    let mut input = PlanInput::new();
+    input.add_function(caller.f);
+    input.add_function(callee);
+    input.add_call(CallSiteInput::direct(0, 1, vec![x, y]).with_block(caller_entry));
+    let module = plan_module_checked(input, &CostModel::default());
+    assert!(
+        module.functions[1].static_ownership.is_none(),
+        "a function with a module call edge keeps the non-static path"
+    );
+    assert!(verify_plan_function(&standalone).is_ok());
+    let mut forged = module.clone();
+    forged.functions[1] = standalone;
+    let errors = verify_plan(&forged).unwrap_err();
+    assert!(
+        errors
+            .iter()
+            .any(|error| error.message.contains("module call edges")),
+        "{errors:?}"
+    );
+}
+
+#[test]
+fn verifier_rejects_static_plan_region_reset_and_low_static_forbidden_ops() {
+    let (function, _) = build_shared_loop_set("static_forbidden_plan", false);
+    let plan = plans_for(&function, &FunctionMetadata::new());
+    let mut with_reset = plan.clone();
+    let region = RegionId::from_raw(la_arena::RawIdx::from_u32(0));
+    if let Some(entry) = with_reset.blocks.first_mut() {
+        entry.ops.push(PlanOp::RegionReset {
+            source_index: None,
+            region,
+        });
+    }
+    let errors = verify_plan_function(&with_reset).unwrap_err();
+    assert!(
+        errors.iter().any(|error| error
+            .message
+            .contains("static ownership plan may not keep a region reset")),
+        "{errors:?}"
+    );
+
+    let layout = ArrayElementLayout::Word;
+    let array_ty = Type::Array(Box::new(Type::Int));
+
+    let mut region_reset = Function::new("static_region_reset", Type::Int);
+    region_reset.static_pure_data = true;
+    let region = region_reset.add_region("fn_region", RegionKind::Function);
+    let entry = region_reset.entry;
+    let zero = region_reset.alloc_value("zero", int_facts());
+    region_reset.blocks[entry]
+        .insts
+        .push(Instruction::new(Some(zero), InstOp::Const(Const::Int(0))));
+    region_reset.blocks[entry]
+        .insts
+        .push(Instruction::new(None, InstOp::RegionReset { region }));
+    region_reset.blocks[entry].term = Some(Terminator::Return { value: zero });
+    let errors = verify(&region_reset).unwrap_err();
+    assert!(
+        errors
+            .iter()
+            .any(|error| error.message.contains("reaches a region reset")),
+        "{errors:?}"
+    );
+
+    let mut repr_convert = Function::new("static_repr_convert", Type::Int);
+    repr_convert.static_pure_data = true;
+    let mut scalar_int = int_facts();
+    scalar_int.provenance = Provenance::Parameter;
+    let x = repr_convert.alloc_value("x", scalar_int);
+    repr_convert.params.push(x);
+    let entry = repr_convert.entry;
+    let mut boxed_facts = int_facts();
+    boxed_facts.repr = Repr::Box;
+    boxed_facts.provenance = Provenance::Derived {
+        rule: SmolStr::from("test conversion"),
+        sources: vec![x],
+    };
+    let converted = repr_convert.alloc_value("converted", boxed_facts);
+    repr_convert.blocks[entry].insts.push(Instruction::new(
+        Some(converted),
+        InstOp::ReprConvert {
+            value: x,
+            to: Repr::Box,
+            kind: ConversionKind::Box,
+        },
+    ));
+    repr_convert.blocks[entry].term = Some(Terminator::Return { value: converted });
+    let errors = verify(&repr_convert).unwrap_err();
+    assert!(
+        errors
+            .iter()
+            .any(|error| error.message.contains("representation conversion")),
+        "{errors:?}"
+    );
+
+    let mut alias = Function::new("static_alias", array_ty.clone());
+    alias.static_pure_data = true;
+    let mut array_param = array_facts(
+        Type::Int,
+        Some(Ownership::Shared),
+        Some(layout.clone()),
+        Vec::new(),
+    );
+    array_param.provenance = Provenance::Parameter;
+    let a = alias.alloc_value("a", array_param);
+    alias.params.push(a);
+    let entry = alias.entry;
+    let mut alias_facts = array_facts(
+        Type::Int,
+        Some(Ownership::Borrowed),
+        Some(layout.clone()),
+        Vec::new(),
+    );
+    alias_facts.provenance = Provenance::Derived {
+        rule: SmolStr::from("test alias"),
+        sources: vec![a],
+    };
+    let alias_value = alias.alloc_value("alias", alias_facts);
+    alias.blocks[entry].insts.push(Instruction::new(
+        Some(alias_value),
+        InstOp::Alias { value: a },
+    ));
+    alias.blocks[entry].term = Some(Terminator::Return { value: alias_value });
+    let errors = verify(&alias).unwrap_err();
+    assert!(
+        errors
+            .iter()
+            .any(|error| error.message.contains("reaches an alias")),
+        "{errors:?}"
+    );
+
+    let mut string_append = Function::new("static_string_append", Type::String);
+    string_append.static_pure_data = true;
+    let mut string_facts = base_facts(Type::String, Repr::Ref);
+    string_facts.ownership = Some(Ownership::Borrowed);
+    string_facts.provenance = Provenance::Parameter;
+    let lhs = string_append.alloc_value("lhs", string_facts.clone());
+    let rhs = string_append.alloc_value("rhs", string_facts);
+    string_append.params.push(lhs);
+    string_append.params.push(rhs);
+    let entry = string_append.entry;
+    let append_op = InstOp::StringAppend { lhs, rhs };
+    let append_facts = result_facts(
+        &append_op,
+        Type::String,
+        Repr::Ref,
+        Some(Ownership::Unique),
+        None,
+        Vec::new(),
+    );
+    let appended = string_append.alloc_value("appended", append_facts);
+    string_append.blocks[entry]
+        .insts
+        .push(Instruction::new(Some(appended), append_op));
+    string_append.blocks[entry].term = Some(Terminator::Return { value: appended });
+    let errors = verify(&string_append).unwrap_err();
+    assert!(
+        errors
+            .iter()
+            .any(|error| error.message.contains("string append")),
+        "{errors:?}"
+    );
+
+    let mut fail_function = Function::new("static_fail", Type::Int);
+    fail_function.static_pure_data = true;
+    let mut error_facts = base_facts(Type::Error, Repr::Ref);
+    error_facts.ownership = Some(Ownership::Borrowed);
+    error_facts.provenance = Provenance::Parameter;
+    let err = fail_function.alloc_value("err", error_facts);
+    fail_function.params.push(err);
+    let entry = fail_function.entry;
+    fail_function.blocks[entry].term = Some(Terminator::Fail {
+        error: err,
+        order: OrderToken(0),
+    });
+    let errors = verify(&fail_function).unwrap_err();
+    assert!(
+        errors
+            .iter()
+            .any(|error| error.message.contains("fail terminator")),
+        "{errors:?}"
+    );
+}
+
+#[test]
+fn low_ssa_verifier_rejects_static_pure_data_invariants_violations() {
+    let (source, _) = build_shared_loop_set("static_low_forge", false);
+    let mut marked_source = source.clone();
+    marked_source.static_pure_data = true;
+    let errors = verify(&marked_source).unwrap_err();
+    assert!(
+        errors.iter().any(|error| {
+            error.message.contains("static pure-data function")
+                || error.message.contains("OwnershipUnique")
+                || error.message.contains("Share")
+        }),
+        "{errors:?}"
+    );
+
+    let layout = ArrayElementLayout::Word;
+    let array_ty = Type::Array(Box::new(Type::Int));
+    let mut bad_copy = Function::new("static_bad_copy", array_ty.clone());
+    bad_copy.static_pure_data = true;
+    let arr = bad_copy.alloc_value(
+        "arr",
+        array_facts(
+            Type::Int,
+            Some(Ownership::Shared),
+            Some(layout.clone()),
+            Vec::new(),
+        ),
+    );
+    bad_copy.params.push(arr);
+    let entry = bad_copy.entry;
+    let mut copied_facts = array_facts(
+        Type::Int,
+        Some(Ownership::Shared),
+        Some(layout.clone()),
+        Vec::new(),
+    );
+    copied_facts.provenance = Provenance::Derived {
+        rule: SmolStr::from("forged copy"),
+        sources: vec![arr],
+    };
+    let copied = bad_copy.alloc_value("copied", copied_facts);
+    bad_copy.blocks[entry].insts.push(Instruction::new(
+        Some(copied),
+        InstOp::CopyValue { value: arr },
+    ));
+    bad_copy.blocks[entry].term = Some(Terminator::Return { value: copied });
+    let errors = verify(&bad_copy).unwrap_err();
+    assert!(
+        errors.iter().any(|error| error
+            .message
+            .contains("copy of an array must produce Unique")),
+        "{errors:?}"
+    );
+
+    let mut bad_move = Function::new("static_bad_move", array_ty.clone());
+    bad_move.static_pure_data = true;
+    let arr = bad_move.alloc_value(
+        "arr",
+        array_facts(Type::Int, Some(Ownership::Unique), Some(layout), Vec::new()),
+    );
+    bad_move.params.push(arr);
+    let entry = bad_move.entry;
+    let mut moved_facts = array_facts(Type::Int, Some(Ownership::Borrowed), None, Vec::new());
+    moved_facts.provenance = Provenance::Derived {
+        rule: SmolStr::from("forged move"),
+        sources: vec![arr],
+    };
+    let moved = bad_move.alloc_value("moved", moved_facts);
+    bad_move.blocks[entry]
+        .insts
+        .push(Instruction::new(Some(moved), InstOp::Move { value: arr }));
+    bad_move.blocks[entry].term = Some(Terminator::Return { value: moved });
+    let errors = verify(&bad_move).unwrap_err();
+    assert!(
+        errors
+            .iter()
+            .any(|error| error.message.contains("move result")),
+        "{errors:?}"
+    );
 }

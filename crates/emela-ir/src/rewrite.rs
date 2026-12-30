@@ -94,9 +94,11 @@ fn replace_uses(f: &mut Function, from: ValueId, to: ValueId) {
                     rw(rhs, from, to);
                 }
                 InstOp::Unary { operand, .. } => rw(operand, from, to),
-                InstOp::FloatNeg { value } | InstOp::Share { value } | InstOp::Alias { value } => {
-                    rw(value, from, to)
-                }
+                InstOp::FloatNeg { value }
+                | InstOp::Share { value }
+                | InstOp::Alias { value }
+                | InstOp::Move { value }
+                | InstOp::CopyValue { value } => rw(value, from, to),
                 InstOp::Sqrt { value } => rw(value, from, to),
                 InstOp::ArrayLen { array } => rw(array, from, to),
                 InstOp::ArrayGet {

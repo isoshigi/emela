@@ -132,6 +132,21 @@ fn plan_and_verify(
     });
     let counts = plan_op_counts(&plan);
     let loop_rc_ops = loop_rc_ops(f, &plan);
+    assert_eq!(
+        counts.rc_dups, 0,
+        "{} has no planned RcShare operations",
+        f.name
+    );
+    assert_eq!(
+        counts.release_ops, 0,
+        "{} has no planned Release operations",
+        f.name
+    );
+    assert_eq!(
+        loop_rc_ops, 0,
+        "{} has no planned RC/drop operations in loop blocks",
+        f.name
+    );
     let materialized = materialize_function(&plan)
         .unwrap_or_else(|e| panic!("materialising {} failed: {e}", f.name));
     verify_materialized_function(&materialized)
@@ -227,7 +242,7 @@ fn outcome(
     limit: u64,
 ) -> (Outcome, OpCounts) {
     let source_result = eval_traced_with_limit(source, args, limit);
-    let planned = interpret_plan(plan, args);
+    let planned = interpret_plan(plan, args).expect("plan interprets");
     assert_eq!(
         planned.result.result.outcome, source_result.result.outcome,
         "planned translation must match the reference evaluator"
@@ -318,20 +333,24 @@ fn real_fannkuch_and_nbody_core_functions_plan_and_verify() {
     }
     let run_counts = plan_op_counts(&run.1);
     assert_eq!(
-        run_counts.rc_dups, 6,
-        "fannkuch run retains six fallback RcShare operations"
+        run_counts.rc_dups, 0,
+        "fannkuch run has no fallback RcShare operations"
     );
     assert_eq!(run_counts.release_ops, 0);
     assert_eq!(
         loop_rc_ops(&run.0, &run.1),
-        6,
-        "fannkuch run fallback RC operations in loop blocks (union, not nested-loop sum)"
+        0,
+        "fannkuch run has no RC/drop operations in loop blocks"
     );
     assert_eq!(
-        run_low_counts.shares, 948,
+        run_low_counts.shares, 0,
         "fannkuch run n=5 materialised dynamic Share executions"
     );
     assert_eq!(run_low_counts.drops, 0);
+    assert_eq!(
+        run_low_counts.value_copies, 122,
+        "fannkuch run n=5 executes two entry copies and 120 live-Share snapshot copies"
+    );
 
     let nbody = benchmark_core("benchmark/problems/n-body/emela");
     let planets = lower_named(&nbody, "planets");

@@ -29,8 +29,10 @@ use std::fmt;
 use rustc_hash::{FxHashMap, FxHashSet};
 use smol_str::SmolStr;
 
-use crate::facts::{Facts, Ownership, Provenance, Repr};
-use crate::ir::{BlockId, ConversionKind, Function, InstOp, Instruction, Terminator, ValueId};
+use crate::facts::{Facts, Ownership, Provenance, Repr, Scalar, Type};
+use crate::ir::{
+    BlockId, Const, ConversionKind, Function, InstOp, Instruction, Terminator, ValueId,
+};
 use crate::verify::{VerifyError, verify};
 
 use super::cfg::Cfg;
@@ -283,28 +285,6 @@ fn verify_plan_checked(plan: &PlanFunction) -> Result<(), MaterializeError> {
         }
     }
     Ok(())
-}
-
-fn conversion_kind(from: Repr, to: Repr) -> Option<ConversionKind> {
-    if from == to {
-        return None;
-    }
-    if to == Repr::Box && from != Repr::Box {
-        return Some(ConversionKind::Box);
-    }
-    if from == Repr::Box {
-        return Some(ConversionKind::Unbox);
-    }
-    if to == Repr::InlineAggregate {
-        return Some(ConversionKind::Inline);
-    }
-    if to == Repr::Ref {
-        return Some(ConversionKind::ToRef);
-    }
-    if to == Repr::Region {
-        return Some(ConversionKind::ToRegion);
-    }
-    None
 }
 
 fn conversion_instruction(conversion: &MaterializedConversion) -> Instruction {
@@ -599,6 +579,7 @@ fn rewrite_instruction_op(
         }
         Drop { value } => rw(value, false)?,
         Share { value } => rw(value, false)?,
+        Move { value } | CopyValue { value } => rw(value, false)?,
         DirectCall { args, .. } => {
             for arg in args {
                 rw(arg, true)?;
@@ -673,14 +654,178 @@ fn rewrite_terminator(
     Ok(())
 }
 
+fn substitute_static_value(value: &mut ValueId, subst: &FxHashMap<ValueId, ValueId>) {
+    if let Some(next) = subst.get(value) {
+        *value = *next;
+    }
+}
+
+fn substitute_static_provenance(provenance: &mut Provenance, subst: &FxHashMap<ValueId, ValueId>) {
+    if let Provenance::Derived { sources, .. } = provenance {
+        for source in sources.iter_mut() {
+            substitute_static_value(source, subst);
+        }
+    }
+}
+
+fn ensure_derived_provenance_source(provenance: &mut Provenance, source: ValueId) {
+    match provenance {
+        Provenance::Derived { rule, sources } => {
+            if rule.trim().is_empty() {
+                *rule = SmolStr::from("static-share-resolution");
+            }
+            if !sources.contains(&source) {
+                sources.push(source);
+            }
+        }
+        _ => {
+            *provenance = Provenance::Derived {
+                rule: SmolStr::from("static-share-resolution"),
+                sources: vec![source],
+            };
+        }
+    }
+}
+
+fn substitute_static_branch(branch: &mut crate::ir::Branch, subst: &FxHashMap<ValueId, ValueId>) {
+    for arg in &mut branch.args {
+        substitute_static_value(arg, subst);
+    }
+}
+
+fn substitute_static_term(term: &mut Terminator, subst: &FxHashMap<ValueId, ValueId>) {
+    match term {
+        Terminator::Br(branch) => substitute_static_branch(branch, subst),
+        Terminator::CondBr {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            substitute_static_value(cond, subst);
+            substitute_static_branch(then_branch, subst);
+            substitute_static_branch(else_branch, subst);
+        }
+        Terminator::Guard { cond, pass, fail } => {
+            substitute_static_value(cond, subst);
+            if let Some(branch) = pass {
+                substitute_static_branch(branch, subst);
+            }
+            if let Some(branch) = fail {
+                substitute_static_branch(branch, subst);
+            }
+        }
+        Terminator::Defect(defect) => match &mut defect.message {
+            crate::ir::DefectMessage::None | crate::ir::DefectMessage::Static(_) => {}
+            crate::ir::DefectMessage::Value(value) => substitute_static_value(value, subst),
+            crate::ir::DefectMessage::ArraySetOutOfRange { index, size } => {
+                substitute_static_value(index, subst);
+                substitute_static_value(size, subst);
+            }
+        },
+        Terminator::Fail { error, .. } => substitute_static_value(error, subst),
+        Terminator::Return { value } => substitute_static_value(value, subst),
+        Terminator::Unreachable => {}
+    }
+}
+
+fn substitute_static_op(op: &mut InstOp, subst: &FxHashMap<ValueId, ValueId>) {
+    use InstOp::*;
+    let rw = |v: &mut ValueId| substitute_static_value(v, subst);
+    match op {
+        Const(_) | Observe(_) | RegionReset { .. } => {}
+        Binary { lhs, rhs, .. } | FloatBinary { lhs, rhs, .. } => {
+            rw(lhs);
+            rw(rhs);
+        }
+        Unary { operand, .. } => rw(operand),
+        FloatNeg { value }
+        | Sqrt { value }
+        | Share { value }
+        | Drop { value }
+        | Alias { value }
+        | Move { value }
+        | CopyValue { value }
+        | ReprConvert { value, .. }
+        | OwnershipUnique { value } => rw(value),
+        ArrayLen { array } => rw(array),
+        ArrayGet {
+            array,
+            index,
+            guard,
+        } => {
+            rw(array);
+            rw(index);
+            rw(guard);
+        }
+        ArrayGetProven { array, index } => {
+            rw(array);
+            rw(index);
+        }
+        ArraySetUnique {
+            array,
+            index,
+            value,
+            bounds_guard,
+            unique_guard,
+        } => {
+            rw(array);
+            rw(index);
+            rw(value);
+            rw(bounds_guard);
+            if let Some(guard) = unique_guard {
+                rw(guard);
+            }
+        }
+        ArraySetCopy {
+            array,
+            index,
+            value,
+            bounds_guard,
+        } => {
+            rw(array);
+            rw(index);
+            rw(value);
+            rw(bounds_guard);
+        }
+        ArrayRepeat { value, len } => {
+            rw(value);
+            rw(len);
+        }
+        ArrayFromList { elems } => {
+            for elem in elems {
+                rw(elem);
+            }
+        }
+        RecordNew { fields } | EnumNew { fields, .. } => {
+            for field in fields {
+                rw(field);
+            }
+        }
+        RecordGet { base, .. } | EnumTag { value: base } | EnumField { value: base, .. } => {
+            rw(base);
+        }
+        StringAppend { lhs, rhs } => {
+            rw(lhs);
+            rw(rhs);
+        }
+        DirectCall { args, .. } => {
+            for arg in args {
+                rw(arg);
+            }
+        }
+    }
+}
+
 /// Materialises one verified plan into a verified Low SSA function.
 pub fn materialize_function(plan: &PlanFunction) -> Result<MaterializedFunction, MaterializeError> {
     verify_plan_checked(plan)?;
     check_release_emission(plan)?;
     check_guards(plan)?;
 
+    let static_plan = plan.static_ownership.as_ref();
     let mut out = plan.source.clone();
     out.rewrites.clear();
+    out.static_pure_data = static_plan.is_some();
     let mut conversions_by_value: FxHashMap<ValueId, MaterializedConversion> = FxHashMap::default();
     let mut conversions = Vec::new();
     let mut value_map: FxHashMap<ValueId, ValueId> = FxHashMap::default();
@@ -730,6 +875,92 @@ pub fn materialize_function(plan: &PlanFunction) -> Result<MaterializedFunction,
         }
     }
 
+    let mut static_move_origins: Vec<(ValueId, ValueId)> = Vec::new();
+    let mut static_share_origins: Vec<(ValueId, ValueId)> = Vec::new();
+    let mut entry_copy_insts: Vec<Instruction> = Vec::new();
+    let mut extraction_copy_map: FxHashMap<ValueId, ValueId> = FxHashMap::default();
+    let mut pending_operand_copies: PendingOperandCopies = FxHashMap::default();
+    let mut static_subst: FxHashMap<ValueId, ValueId> = FxHashMap::default();
+    if let Some(static_plan) = static_plan {
+        for &param in &static_plan.entry_copies {
+            let planned = planned_facts_by_value.get(&param).cloned().ok_or_else(|| {
+                MaterializeError::new(
+                    Some(plan.name.clone()),
+                    MaterializeErrorKind::PlanInvalid,
+                    format!("static entry copy parameter {param:?} has no plan value"),
+                )
+            })?;
+            let mut facts = planned;
+            facts.provenance = Provenance::Derived {
+                rule: SmolStr::from("static-entry-copy"),
+                sources: vec![param],
+            };
+            if matches!(facts.ty, crate::facts::Type::Array(_)) {
+                facts.ownership = Some(crate::facts::Ownership::Unique);
+            }
+            let hint = SmolStr::from(format!("{}_static_copy", out.values[param].hint));
+            let copy = out.alloc_value(hint, facts);
+            entry_copy_insts.push(Instruction::new(
+                Some(copy),
+                InstOp::CopyValue { value: param },
+            ));
+            static_subst.insert(param, copy);
+            value_map.insert(param, copy);
+        }
+        for site in &static_plan.extraction_copies {
+            let planned = planned_facts_by_value
+                .get(&site.result)
+                .cloned()
+                .ok_or_else(|| {
+                    MaterializeError::new(
+                        Some(plan.name.clone()),
+                        MaterializeErrorKind::PlanInvalid,
+                        format!("static extraction copy {:?} has no plan value", site.result),
+                    )
+                })?;
+            let mut facts = planned;
+            facts.provenance = Provenance::Derived {
+                rule: SmolStr::from("static-extraction-copy"),
+                sources: vec![site.result],
+            };
+            if matches!(facts.ty, crate::facts::Type::Array(_)) {
+                facts.ownership = Some(crate::facts::Ownership::Unique);
+            }
+            let hint = SmolStr::from(format!("{}_static_copy", out.values[site.result].hint));
+            let copy = out.alloc_value(hint, facts);
+            extraction_copy_map.insert(site.result, copy);
+            static_subst.insert(site.result, copy);
+            value_map.insert(site.result, copy);
+        }
+        for site in &static_plan.operand_copies {
+            let resolved_source = static_subst.get(&site.value).copied().unwrap_or(site.value);
+            let mut facts = planned_facts_by_value
+                .get(&site.value)
+                .cloned()
+                .unwrap_or_else(|| out.values[site.value].facts.clone());
+            facts.provenance = Provenance::Derived {
+                rule: SmolStr::from("static-operand-copy"),
+                sources: vec![resolved_source],
+            };
+            if matches!(facts.ty, crate::facts::Type::Array(_)) {
+                facts.ownership = Some(crate::facts::Ownership::Unique);
+            }
+            let hint = SmolStr::from(format!("{}_static_copy", out.values[site.value].hint));
+            let copy = out.alloc_value(hint, facts);
+            pending_operand_copies
+                .entry((site.block, site.inst_index))
+                .or_default()
+                .push((site.slot, copy, resolved_source));
+        }
+        for entries in pending_operand_copies.values_mut() {
+            entries.sort_by_key(|(slot, _, _)| match slot {
+                StaticCopySlot::ConstructionField(i) => (0u8, *i),
+                StaticCopySlot::ArraySetValue => (1u8, 0),
+                StaticCopySlot::ArraySetCopyValue => (2u8, 0),
+            });
+        }
+    }
+
     let function_param_conversions: Vec<MaterializedConversion> = out
         .params
         .iter()
@@ -752,6 +983,7 @@ pub fn materialize_function(plan: &PlanFunction) -> Result<MaterializedFunction,
     }
 
     let block_ids: Vec<BlockId> = plan.source.blocks.iter().map(|(bid, _)| bid).collect();
+    let mut fail_cond_by_block: FxHashMap<BlockId, ValueId> = FxHashMap::default();
     for &bid in &block_ids {
         let plan_block = plan_blocks[&bid];
         let block_param_conversions: Vec<MaterializedConversion> = out.blocks[bid]
@@ -784,15 +1016,131 @@ pub fn materialize_function(plan: &PlanFunction) -> Result<MaterializedFunction,
                     insts.push(conversion_instruction(conversion));
                 }
             }
+            if let Some(source_index) = op.source_index()
+                && let Some(copies) = pending_operand_copies.get(&(bid, source_index))
+            {
+                for (_, copy, source) in copies {
+                    insts.push(Instruction::new(
+                        Some(*copy),
+                        InstOp::CopyValue { value: *source },
+                    ));
+                }
+            }
             match op {
-                PlanOp::Source { result, op, .. } => {
-                    insts.push(Instruction::new(*result, op.clone()));
+                PlanOp::Source {
+                    source_index,
+                    result,
+                    op,
+                } => {
+                    let mut op = op.clone();
+                    if static_plan.is_some() {
+                        substitute_static_op(&mut op, &static_subst);
+                        if let Some(copies) = pending_operand_copies.get(&(bid, *source_index)) {
+                            apply_static_operand_copies(&mut op, copies);
+                        }
+                    }
+                    insts.push(Instruction::new(*result, op));
                     if let Some(result) = result
                         && let Some(conversion) = conversions_by_value.get(result)
                     {
                         insts.push(conversion_instruction(conversion));
                     }
+                    if let Some(result) = result
+                        && let Some(copy) = extraction_copy_map.get(result)
+                    {
+                        insts.push(Instruction::new(
+                            Some(*copy),
+                            InstOp::CopyValue { value: *result },
+                        ));
+                    }
                 }
+                PlanOp::StaticShareMove { result, value, .. } => {
+                    let mut value = *value;
+                    substitute_static_value(&mut value, &static_subst);
+                    if let Some(result) = *result {
+                        static_move_origins.push((result, value));
+                        static_share_origins.push((result, value));
+                    }
+                    insts.push(Instruction::new(*result, InstOp::Move { value }));
+                }
+                PlanOp::StaticShareCopy { result, value, .. } => {
+                    let mut value = *value;
+                    substitute_static_value(&mut value, &static_subst);
+                    if let Some(result) = *result {
+                        static_share_origins.push((result, value));
+                    }
+                    insts.push(Instruction::new(*result, InstOp::CopyValue { value }));
+                }
+                PlanOp::StaticSetUnique {
+                    source_index,
+                    result,
+                    array,
+                    index,
+                    value,
+                    bounds_guard,
+                } => {
+                    let mut array = *array;
+                    let mut index = *index;
+                    let mut value = *value;
+                    let mut bounds_guard = *bounds_guard;
+                    if static_plan.is_some() {
+                        substitute_static_value(&mut array, &static_subst);
+                        substitute_static_value(&mut index, &static_subst);
+                        substitute_static_value(&mut value, &static_subst);
+                        substitute_static_value(&mut bounds_guard, &static_subst);
+                        if let Some(copies) = pending_operand_copies.get(&(bid, *source_index)) {
+                            for (slot, copy, _) in copies {
+                                if matches!(slot, StaticCopySlot::ArraySetValue) {
+                                    value = *copy;
+                                }
+                            }
+                        }
+                    }
+                    insts.push(Instruction::new(
+                        *result,
+                        InstOp::ArraySetUnique {
+                            array,
+                            index,
+                            value,
+                            bounds_guard,
+                            unique_guard: None,
+                        },
+                    ));
+                }
+                PlanOp::ElideOwnershipProbe {
+                    source_index,
+                    result,
+                } => {
+                    let resolution = static_plan.and_then(|sp| {
+                        sp.probe_decisions
+                            .iter()
+                            .find(|decision| {
+                                decision.block == bid && decision.inst_index == *source_index
+                            })
+                            .map(|decision| decision.resolution)
+                    });
+                    match resolution {
+                        Some(StaticProbeResolution::AlwaysPass) => {
+                            if let Some(result) = result {
+                                insts.push(Instruction::new(
+                                    Some(*result),
+                                    InstOp::Const(Const::Bool(true)),
+                                ));
+                            }
+                        }
+                        Some(StaticProbeResolution::AlwaysFail) => {
+                            let cond_facts = Facts::new(Type::Bool, Repr::Scalar(Scalar::I32));
+                            let cond = out.alloc_value("static_probe_false", cond_facts);
+                            insts.push(Instruction::new(
+                                Some(cond),
+                                InstOp::Const(Const::Bool(false)),
+                            ));
+                            fail_cond_by_block.insert(bid, cond);
+                        }
+                        _ => {}
+                    }
+                }
+                PlanOp::StaticEntryCopy { .. } => {}
                 PlanOp::Alias {
                     result,
                     value,
@@ -817,10 +1165,11 @@ pub fn materialize_function(plan: &PlanFunction) -> Result<MaterializedFunction,
                             out.values[*result].facts = merged;
                         }
                         let _ = source_index;
-                        insts.push(Instruction::new(
-                            Some(*result),
-                            InstOp::Alias { value: *value },
-                        ));
+                        let mut value = *value;
+                        if static_plan.is_some() {
+                            substitute_static_value(&mut value, &static_subst);
+                        }
+                        insts.push(Instruction::new(Some(*result), InstOp::Alias { value }));
                         if let Some(conversion) = conversions_by_value.get(result) {
                             insts.push(conversion_instruction(conversion));
                         }
@@ -859,8 +1208,122 @@ pub fn materialize_function(plan: &PlanFunction) -> Result<MaterializedFunction,
                 insts.push(conversion_instruction(conversion));
             }
         }
+        let mut term = plan_block.terminator.clone();
+        if static_plan.is_some()
+            && let Some(term_ref) = &mut term
+        {
+            let original_cond = match term_ref {
+                Terminator::Guard { cond, .. } => Some(*cond),
+                _ => None,
+            };
+            substitute_static_term(term_ref, &static_subst);
+            if let Some(cond) = original_cond
+                && let Some(guard) = plan
+                    .guards
+                    .iter()
+                    .find(|guard| guard.block == bid && guard.cond == cond)
+                && guard.resolution != GuardResolution::Runtime
+                && let Terminator::Guard {
+                    cond: _,
+                    pass: Some(pass),
+                    fail: Some(fail),
+                } = term_ref
+            {
+                let resolved_cond = match guard.resolution {
+                        GuardResolution::AlwaysPass => cond,
+                        GuardResolution::AlwaysFail => *fail_cond_by_block.get(&bid).ok_or_else(
+                            || {
+                                MaterializeError::new(
+                                    Some(plan.name.clone()),
+                                    MaterializeErrorKind::PlanInvalid,
+                                    format!(
+                                        "resolved failed ownership probe in block {bid:?} has no static false condition"
+                                    ),
+                                )
+                            },
+                        )?,
+                        GuardResolution::Runtime => unreachable!(),
+                    };
+                *term_ref = Terminator::CondBr {
+                    cond: resolved_cond,
+                    then_branch: pass.clone(),
+                    else_branch: fail.clone(),
+                };
+            }
+        }
         out.blocks[bid].insts = insts;
-        out.blocks[bid].term = plan_block.terminator.clone();
+        out.blocks[bid].term = term;
+    }
+
+    if let Some(static_plan) = static_plan {
+        if !entry_copy_insts.is_empty() && out.block_exists(out.entry) {
+            let entry = out.entry;
+            let existing = std::mem::take(&mut out.blocks[entry].insts);
+            let mut merged = entry_copy_insts;
+            merged.extend(existing);
+            out.blocks[entry].insts = merged;
+        }
+        for decision in &static_plan.probe_decisions {
+            if decision.resolution != StaticProbeResolution::AlwaysFail {
+                continue;
+            }
+            let Some(Terminator::Guard {
+                pass: Some(pass), ..
+            }) = (if plan.source.block_exists(decision.block) {
+                plan.source.blocks[decision.block].term.as_ref()
+            } else {
+                None
+            })
+            else {
+                return Err(MaterializeError::new(
+                    Some(plan.name.clone()),
+                    MaterializeErrorKind::PlanInvalid,
+                    "statically failed ownership probe has no pass branch".to_owned(),
+                ));
+            };
+            if !out.block_exists(pass.target) {
+                return Err(MaterializeError::new(
+                    Some(plan.name.clone()),
+                    MaterializeErrorKind::PlanInvalid,
+                    "statically failed ownership probe pass block is missing".to_owned(),
+                ));
+            }
+            let mut value = decision.value;
+            substitute_static_value(&mut value, &static_subst);
+            // Keep the probe definition and its guarded unique store inside a structurally valid
+            // but statically unreachable arm: the resolved guard condition is a constant false
+            // branch, and a local Guard with the new probe condition preserves the Low SSA
+            // contract check on the unreachable store. Code generation and execution never emit
+            // or enter these blocks.
+            let pass_target = pass.target;
+            if !out.blocks[pass_target].params.is_empty() {
+                return Err(MaterializeError::new(
+                    Some(plan.name.clone()),
+                    MaterializeErrorKind::PlanInvalid,
+                    "statically failed ownership probe pass block has parameters".to_owned(),
+                ));
+            }
+            let unique_insts = std::mem::take(&mut out.blocks[pass_target].insts);
+            let unique_term = out.blocks[pass_target].term.take();
+            let unique_block = out
+                .blocks
+                .alloc(crate::ir::Block::new("static_unique_dead"));
+            out.blocks[unique_block].insts = unique_insts;
+            out.blocks[unique_block].term = unique_term;
+            let dead_fail = out
+                .blocks
+                .alloc(crate::ir::Block::new("static_unique_fail"));
+            out.blocks[dead_fail].term = Some(Terminator::Unreachable);
+            out.blocks[pass_target].insts = vec![Instruction::new(
+                Some(decision.probe),
+                InstOp::OwnershipUnique { value },
+            )];
+            out.blocks[pass_target].term = Some(Terminator::Guard {
+                cond: decision.probe,
+                pass: Some(crate::ir::Branch::new(unique_block, Vec::new())),
+                fail: Some(crate::ir::Branch::new(dead_fail, Vec::new())),
+            });
+        }
     }
 
     // Rewrite dominated instruction and terminator uses to the converted representation values.
@@ -928,6 +1391,41 @@ pub fn materialize_function(plan: &PlanFunction) -> Result<MaterializedFunction,
         out.blocks[bid].term = Some(term);
     }
 
+    if static_plan.is_some() {
+        for planned in &plan.values {
+            let value = planned.value;
+            let mapped = value_map.get(&value).copied().unwrap_or(value);
+            if mapped == value && out.value_exists(value) {
+                let mut facts = planned.planned_facts.clone();
+                // Source operands replaced by static entry/extraction/operand copies must also
+                // replace those values in derived provenance so Move/CopyValue provenance checks
+                // name the materialised operand.
+                substitute_static_provenance(&mut facts.provenance, &static_subst);
+                out.values[value].facts = facts;
+            }
+        }
+        // A static Share move preserves the resolved source value's facts exactly, keeping the
+        // result's own provenance, so the Low SSA Move preservation checks hold after the
+        // planned-fact pass above.
+        for &(result, source) in &static_move_origins {
+            if out.value_exists(result) && out.value_exists(source) {
+                let mut provenance = out.values[result].facts.provenance.clone();
+                substitute_static_provenance(&mut provenance, &static_subst);
+                let mut facts = out.values[source].facts.clone();
+                facts.provenance = provenance;
+                out.values[result].facts = facts;
+            }
+        }
+        // A static Share resolution becomes a CopyValue or Move from the resolved source value.
+        // Its result provenance must name that materialised operand while keeping any sources
+        // declared by the source Share result.
+        for &(result, source) in &static_share_origins {
+            if out.value_exists(result) && out.value_exists(source) {
+                ensure_derived_provenance_source(&mut out.values[result].facts.provenance, source);
+            }
+        }
+    }
+
     if let Err(errors) = verify(&out) {
         return Err(MaterializeError::new(
             Some(plan.name.clone()),
@@ -949,6 +1447,28 @@ pub fn materialize_function(plan: &PlanFunction) -> Result<MaterializedFunction,
         value_map,
         plan_counts: super::execute::plan_op_counts(plan),
     })
+}
+
+type PendingOperandCopies = FxHashMap<(BlockId, usize), Vec<(StaticCopySlot, ValueId, ValueId)>>;
+
+fn apply_static_operand_copies(op: &mut InstOp, copies: &[(StaticCopySlot, ValueId, ValueId)]) {
+    for (slot, copy, _) in copies {
+        match (slot, &mut *op) {
+            (StaticCopySlot::ConstructionField(index), InstOp::RecordNew { fields })
+            | (StaticCopySlot::ConstructionField(index), InstOp::EnumNew { fields, .. }) => {
+                if let Some(field) = fields.get_mut(*index) {
+                    *field = *copy;
+                }
+            }
+            (StaticCopySlot::ArraySetValue, InstOp::ArraySetUnique { value, .. }) => {
+                *value = *copy;
+            }
+            (StaticCopySlot::ArraySetCopyValue, InstOp::ArraySetCopy { value, .. }) => {
+                *value = *copy;
+            }
+            _ => {}
+        }
+    }
 }
 
 fn callee_result_facts(

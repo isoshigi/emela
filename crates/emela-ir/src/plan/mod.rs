@@ -13,6 +13,7 @@ mod cfg;
 mod execute;
 mod ir;
 mod materialize;
+mod ownership;
 mod planner;
 mod proofs;
 mod verify;

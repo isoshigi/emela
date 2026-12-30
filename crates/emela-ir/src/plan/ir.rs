@@ -17,8 +17,8 @@ use crate::facts::{
     Type,
 };
 use crate::ir::{
-    BlockId, Event, EventKind, Function, InstOp, OrderToken, RegionId, RegionKind, Terminator,
-    ValueId,
+    BlockId, ConversionKind, Event, EventKind, Function, InstOp, OrderToken, RegionId, RegionKind,
+    Terminator, ValueId,
 };
 
 /// Identifier of a decision record in a function's decision log.
@@ -541,6 +541,9 @@ pub enum MemoryStrategy {
     Unique,
     /// Storage belonging to a named region with an explicit scope.
     Region(RegionId),
+    /// Statically planned pure-data ownership managed with explicit moves and copies instead of
+    /// runtime reference counts, drops or owner-count probes.
+    StaticOwned,
     /// Reference-counted shared ownership.
     ReferenceCounted,
 }
@@ -553,6 +556,7 @@ impl MemoryStrategy {
             MemoryStrategy::Borrowed => "borrowed",
             MemoryStrategy::Unique => "unique",
             MemoryStrategy::Region(_) => "region",
+            MemoryStrategy::StaticOwned => "static-owned",
             MemoryStrategy::ReferenceCounted => "reference-counted",
         }
     }
@@ -565,7 +569,8 @@ impl MemoryStrategy {
             MemoryStrategy::Borrowed => 2,
             MemoryStrategy::Unique => 3,
             MemoryStrategy::Region(_) => 4,
-            MemoryStrategy::ReferenceCounted => 5,
+            MemoryStrategy::StaticOwned => 5,
+            MemoryStrategy::ReferenceCounted => 6,
         }
     }
 }
@@ -950,6 +955,99 @@ pub struct PlanGuard {
     pub purpose: GuardPurpose,
     pub fallback: Option<FallbackPlan>,
     pub reason: SmolStr,
+    /// Whether the guard stays a runtime branch or is statically resolved by an ownership plan.
+    pub resolution: GuardResolution,
+}
+
+/// How a source guard terminator is materialised.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum GuardResolution {
+    /// Keep the explicit runtime guard with its pass and fail branches.
+    Runtime,
+    /// The ownership proof makes the condition always true; materialise an unconditional branch
+    /// to the recorded pass branch.
+    AlwaysPass,
+    /// The ownership proof makes the condition always false; materialise an unconditional branch
+    /// to the recorded fail branch.
+    AlwaysFail,
+}
+
+/// Decisions of the static pure-data ownership plan for one function.
+///
+/// The plan names explicit entry copies of externally shared parameters, how each source
+/// `Share` is resolved (ownership move or explicit deep copy), how each ownership-count probe is
+/// resolved (which copy-on-write arm is statically taken), which container operands and extractions
+/// receive explicit copies, and which array values carry proved static unique ownership.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct StaticOwnershipPlan {
+    /// Array parameters copied once at entry before any body operation, in parameter order.
+    pub entry_copies: Vec<ValueId>,
+    /// Resolution of every source `Share`, in block/instruction order.
+    pub share_decisions: Vec<StaticShareDecision>,
+    /// Resolution of every ownership-count probe, in block/instruction order.
+    pub probe_decisions: Vec<StaticProbeDecision>,
+    /// Explicit copies of heap-bearing container operands, in block/instruction/slot order.
+    pub operand_copies: Vec<StaticOperandCopy>,
+    /// Explicit copies of heap-bearing extraction results, in block/instruction order.
+    pub extraction_copies: Vec<StaticExtractionCopy>,
+    /// Array values with proved static unique ownership, sorted by value index.
+    pub statically_owned: Vec<ValueId>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum StaticShareMode {
+    /// Identity ownership transfer: the source token is dead after the Share.
+    Move,
+    /// Explicit deep copy: the source value remains available and the result is independent.
+    Copy,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StaticShareDecision {
+    pub block: BlockId,
+    pub inst_index: usize,
+    pub result: Option<ValueId>,
+    pub value: ValueId,
+    pub mode: StaticShareMode,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum StaticProbeResolution {
+    /// The array is statically unique at the probe; take the unique-store arm.
+    AlwaysPass,
+    /// The array is not statically unique at the probe; take the copying arm.
+    AlwaysFail,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StaticProbeDecision {
+    pub block: BlockId,
+    pub inst_index: usize,
+    pub probe: ValueId,
+    pub value: ValueId,
+    pub resolution: StaticProbeResolution,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum StaticCopySlot {
+    ConstructionField(usize),
+    ArraySetValue,
+    ArraySetCopyValue,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StaticOperandCopy {
+    pub block: BlockId,
+    pub inst_index: usize,
+    pub slot: StaticCopySlot,
+    pub value: ValueId,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StaticExtractionCopy {
+    pub block: BlockId,
+    pub inst_index: usize,
+    pub result: ValueId,
 }
 
 /// One planned operation in a block.
@@ -987,6 +1085,36 @@ pub enum PlanOp {
         value: ValueId,
         reason: SmolStr,
     },
+    /// Copies an externally shared array parameter once at function entry. The materialised
+    /// copy carries the parameter's planned value and all body uses refer to the copy.
+    StaticEntryCopy { param: ValueId },
+    /// Resolves a source `Share` into an ownership-transferring identity move.
+    StaticShareMove {
+        source_index: usize,
+        result: Option<ValueId>,
+        value: ValueId,
+    },
+    /// Resolves a source `Share` into an explicit deep copy.
+    StaticShareCopy {
+        source_index: usize,
+        result: Option<ValueId>,
+        value: ValueId,
+    },
+    /// Removes a resolved ownership-count probe; no runtime owner-count check is emitted.
+    ElideOwnershipProbe {
+        source_index: usize,
+        result: Option<ValueId>,
+    },
+    /// Materialises a source `ArraySetUnique` whose uniqueness guard was statically discharged,
+    /// emitting the in-place store without a runtime ownership probe.
+    StaticSetUnique {
+        source_index: usize,
+        result: Option<ValueId>,
+        array: ValueId,
+        index: ValueId,
+        value: ValueId,
+        bounds_guard: ValueId,
+    },
     /// A bulk region reset at a loop header scope or a function exit block. Loop resets appear
     /// before the header's source operations; function-region resets appear after the exit
     /// block's source operations, before its terminating exit terminator.
@@ -1004,8 +1132,13 @@ impl PlanOp {
             | PlanOp::RcShare { source_index, .. }
             | PlanOp::Release { source_index, .. }
             | PlanOp::Observe { source_index, .. }
-            | PlanOp::ElideDrop { source_index, .. } => Some(*source_index),
+            | PlanOp::ElideDrop { source_index, .. }
+            | PlanOp::StaticShareMove { source_index, .. }
+            | PlanOp::StaticShareCopy { source_index, .. }
+            | PlanOp::ElideOwnershipProbe { source_index, .. }
+            | PlanOp::StaticSetUnique { source_index, .. } => Some(*source_index),
             PlanOp::RegionReset { source_index, .. } => *source_index,
+            PlanOp::StaticEntryCopy { .. } => None,
         }
     }
 
@@ -1277,6 +1410,7 @@ pub struct PlanStats {
     pub borrowed_values: u32,
     pub unique_values: u32,
     pub region_values: u32,
+    pub static_owned_values: u32,
     pub reference_counted_values: u32,
     pub deopt_values: u32,
     pub aggregate_destructures: u32,
@@ -1307,6 +1441,7 @@ impl PlanStats {
         self.borrowed_values += other.borrowed_values;
         self.unique_values += other.unique_values;
         self.region_values += other.region_values;
+        self.static_owned_values += other.static_owned_values;
         self.reference_counted_values += other.reference_counted_values;
         self.deopt_values += other.deopt_values;
         self.aggregate_destructures += other.aggregate_destructures;
@@ -1321,7 +1456,7 @@ impl PlanStats {
 
     pub fn summary(&self) -> String {
         format!(
-            "functions={} values={} decisions={} guards={} regions_rc={} deopts={} stack={} inline={} borrowed={} unique={} region={} rc={} destructure={} reuse={} agg_deopt={} release_points={} preserved_release_points={} elided_drops={} rc_dups={} rc_drops={} aliases={} region_resets={} calls={} specialized_calls={} call_fallbacks={}",
+            "functions={} values={} decisions={} guards={} regions_rc={} deopts={} stack={} inline={} borrowed={} unique={} region={} static_owned={} rc={} destructure={} reuse={} agg_deopt={} release_points={} preserved_release_points={} elided_drops={} rc_dups={} rc_drops={} aliases={} region_resets={} calls={} specialized_calls={} call_fallbacks={}",
             self.functions,
             self.values,
             self.decisions,
@@ -1333,6 +1468,7 @@ impl PlanStats {
             self.borrowed_values,
             self.unique_values,
             self.region_values,
+            self.static_owned_values,
             self.reference_counted_values,
             self.aggregate_destructures,
             self.aggregate_reuses,
@@ -1370,6 +1506,9 @@ pub struct PlanFunction {
     pub blocks: Vec<PlanBlock>,
     pub decision_log: Vec<DecisionRecord>,
     pub function_constraints: FunctionConstraints,
+    /// Static pure-data ownership plan, when the function is a pure-data array-mutation kernel
+    /// eligible for static ownership and explicit copies.
+    pub static_ownership: Option<StaticOwnershipPlan>,
     pub stats: PlanStats,
 }
 
@@ -1754,6 +1893,30 @@ impl PlanErrorKind {
             PlanErrorKind::InvalidOperation => "invalid-operation",
         }
     }
+}
+
+/// Returns the explicit representation conversion kind from `from` to `to`, or `None` when the
+/// pair has no conversion or already has the same representation.
+pub(super) fn conversion_kind(from: Repr, to: Repr) -> Option<ConversionKind> {
+    if from == to {
+        return None;
+    }
+    if to == Repr::Box {
+        return Some(ConversionKind::Box);
+    }
+    if from == Repr::Box {
+        return Some(ConversionKind::Unbox);
+    }
+    if to == Repr::InlineAggregate {
+        return Some(ConversionKind::Inline);
+    }
+    if to == Repr::Ref {
+        return Some(ConversionKind::ToRef);
+    }
+    if to == Repr::Region {
+        return Some(ConversionKind::ToRegion);
+    }
+    None
 }
 
 /// Checks that a representation can hold a type under the shared fact vocabulary.

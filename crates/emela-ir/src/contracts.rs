@@ -420,6 +420,8 @@ pub fn contract_for_op(op: &InstOp) -> Option<ContractId> {
         | InstOp::RegionReset { .. }
         | InstOp::DirectCall { .. }
         | InstOp::ReprConvert { .. }
+        | InstOp::Move { .. }
+        | InstOp::CopyValue { .. }
         | InstOp::Observe(_) => return None,
     })
 }

@@ -87,8 +87,15 @@ A separate Plan IR and memory-strategy planner foundation exists in
 representation/shape layout, calling convention and memory strategy together under an explicit
 cost model, with guards, explicit per-decision fallbacks, a keep/kill/derive decision log and a
 verifier. It derives proof facts from lowered functions and Core shapes (`analysis.rs`,
-`proofs.rs`) and materialises verified plans into verified Low SSA with explicit conversions,
-aliases, releases, region resets and direct calls (`materialize.rs`). A separate explicit C
+`proofs.rs`), derives a static pure-data ownership plan for pure-data loop kernels
+(`ownership.rs`: explicit entry/operand/extraction copies, `Share` moves/copies and static
+resolution of `OwnershipUnique` COW probes), and materialises verified plans into verified Low
+SSA with explicit conversions, aliases, releases, region resets, direct calls and static
+`Move`/`CopyValue` operations (`materialize.rs`). Static pure-data functions use a
+`static_pure_data` Low SSA/C/evaluator mode with no reachable runtime reference counts, drops,
+nested retains/releases, ownership probes or owner-count-checked stores; for the real pure-data
+benchmark hot loops this
+leaves zero loop RC/drop operations and explicit copies only. A separate explicit C
 emission path for the materialised Low SSA exists in `emela-codegen-c::low`
 (`crates/emela-codegen-c/src/low.rs`) with its own minimal runtime shim; it is recorded in
 [`ir-fact-preserving-low-ssa-c.md`](ir-fact-preserving-low-ssa-c.md) and validated against the
@@ -511,7 +518,7 @@ changing behaviour is not.
 
 | Where | What |
 |---|---|
-| [`crates/emela-ir/src/plan/`](../crates/emela-ir/src/plan/) | The Plan IR and memory-strategy planner foundation: decisions, shape/release plans, guards/fallbacks, direct-call conventions, proof analysis from lowered functions/Core shapes, verified Low SSA materialisation (`Alias`, `RegionReset`, `DirectCall`), verifier and reference translation; not wired into the pipeline. The design record is [`ir-fact-preserving-plan.md`](ir-fact-preserving-plan.md). |
+| [`crates/emela-ir/src/plan/`](../crates/emela-ir/src/plan/) | The Plan IR and memory-strategy planner foundation: decisions, shape/release plans, guards/fallbacks, direct-call conventions, proof analysis from lowered functions/Core shapes, static pure-data ownership planning (`ownership.rs`), verified Low SSA materialisation (`Alias`, `RegionReset`, `DirectCall`, `Move`, `CopyValue`, `static_pure_data`), verifier and reference translation; not wired into the default pipeline. The design record is [`ir-fact-preserving-plan.md`](ir-fact-preserving-plan.md). |
 | [`crates/emela-core/src/opt/mod.rs`](../crates/emela-core/src/opt/mod.rs) | The Core IR pipeline: the order of the passes, the fixed point, `Stats`, the pass contract, and the stage after monomorphisation. |
 | [`crates/emela-core/src/opt/reduce/`](../crates/emela-core/src/opt/reduce/) | The reduction kernel: `subst`, `zeta`, `beta`, `eta`, `iota`, `rebuild`, `delta`, `fold`, `algebra`, `bounds` and `cse`; and the passes of the group `elementwise`: `flatten`, `project`, `copy`, `dead` and `in_range`. |
 | [`crates/emela-core/src/opt/elementwise.rs`](../crates/emela-core/src/opt/elementwise.rs) | The group that makes one loop of a chain of array operations, after monomorphisation. |

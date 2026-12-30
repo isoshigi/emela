@@ -63,7 +63,10 @@ and empty defects rows. Float values are scalars, record fields and array elemen
 
 `Type::Record(Vec<Type>)` with `RecordNew` constructs fields in order and `RecordGet` reads a
 field by index. `Repr::InlineAggregate` is the inline record representation; `Box`, `Ref` and
-`Region` remain available and are changed only by explicit `ReprConvert`. The n-body `Body`
+`Region` remain available and are changed only by explicit `ReprConvert`. A `ReprConvert`
+preserves ownership, range, size facts, element layout, effects and defects of its input
+exactly; only the representation selected by the conversion kind changes, and the region may be
+preserved, dropped or introduced under the scoped-region fresh-allocation rules. The n-body `Body`
 record is `Record[Float; 7]` in field order `x, y, z, vx, vy, vz, mass`, normally
 `InlineAggregate`; a Core single-variant enum lowers to this record. A Core multi-variant enum
 lowers to `Type::Sum` with `EnumNew`, `EnumTag` and `EnumField`, and `Ref` representation.
@@ -220,7 +223,8 @@ compiler lowering, not a backend implementation.
   `ArrayGetProven` on a wrong fact) have `order: None` and are still counted.
 - `EvalResult` carries the outcome, `steps` and `OpCounts`. Counts classify instructions into
   constants, Int/Bool ops, Float ops (arithmetic, comparisons and sqrt), array length, guarded
-  get, proven get, unique set, copy set, allocation, record create/read, ownership checks,
+  get, proven get, unique set, copy set, allocation, array heap objects created (including
+  parameter imports and recursive copies), record create/read, ownership checks,
   string appends, drops, conversions, observations, branches, bounds/ownership/other guards and
   defects raised.
 - Guard roles are counted by a static dependency heuristic, not by analysis: `OwnershipUnique`
@@ -235,7 +239,15 @@ compiler lowering, not a backend implementation.
   `Borrowed` start with two owners (representing an external holder), others with one.
   `ArrayRepeat`/`ArrayFromList`/`ArraySetCopy` create one-owner objects; `ArraySetUnique`
   requires one owner and returns the same object; `OwnershipUnique` reports `owners == 1`;
-  `Drop` decrements the count and marks the object freed at zero. Records and sums are
+  `Drop` decrements the count and marks the object freed at zero. (`Function.static_pure_data`
+  materialised by the Plan layer instead uses the static pure-data mode recorded in
+  [`ir-fact-preserving-plan.md`](ir-fact-preserving-plan.md) and
+  [`ir-fact-preserving-low-ssa-c.md`](ir-fact-preserving-low-ssa-c.md): no nested retains/releases,
+  default `ArraySetUnique` in-place after static proof through a slot helper without an
+  owner-count check, explicit deep-copy `CopyValue`, static `ArraySetCopy` copying every source
+  element except the overwritten slot, and no reachable
+  owner-count probes; source hot-loop models keep the owner-count semantics described here.)
+  Records and sums are
   values; array references nested in records, sums and arrays are retained on every
   construction/store slot (`RecordNew`, `EnumNew`, `ArrayFromList`, `ArrayRepeat`,
   `ArraySetUnique`, `ArraySetCopy`) and on extraction with an owning result (`RecordGet`,
@@ -328,18 +340,20 @@ range and size facts from analyses and proofs rather than asserting them by hand
 Recorded from the tests (run with `-- --nocapture` to print the same lines):
 
 - `fannkuch_run n=5`: `instr=29294 int=19897 float=0 len=1 aget=2497 aproven=0 aset_u=2198
-  aset_c=0 alloc=2 rec_new=1 rec_get=0 own_chk=0 str_app=0 drop=0 conv=0 obs=0 br=5996
-  guards(bounds=4695,own=0,other=0) defects=0`.
+  aset_c=0 alloc=2 rec_new=1 rec_get=0 own_chk=0 str_app=0 drop=0 alias=0 copy=0 reset=0 call=0
+  conv=0 obs=0 br=5996 guards(bounds=4695,own=0,other=0) defects=0`.
 - `fannkuch_run n=7`: `instr=1855641 int=1251258 float=0 len=1 aget=161058 aproven=0
-  aset_u=141130 aset_c=0 alloc=2 rec_new=1 rec_get=0 own_chk=0 str_app=0 drop=0 conv=0 obs=0
-  br=340514 guards(bounds=302188,own=0,other=0) defects=0`.
-- `nbody_energy n=5`: `instr=374 int=86 float=160 len=1 aget=15 rec_get=75 br=42
-  bounds_guards=15`.
+  aset_u=141130 aset_c=0 alloc=2 rec_new=1 rec_get=0 own_chk=0 str_app=0 drop=0 alias=0 copy=0
+  reset=0 call=0 conv=0 obs=0 br=340514 guards(bounds=302188,own=0,other=0) defects=0`.
+- `nbody_energy n=5`: `instr=374 int=86 float=160 len=1 aget=15 aproven=0 aset_u=0 aset_c=0
+  alloc=0 rec_new=0 rec_get=75 own_chk=0 str_app=0 drop=0 alias=0 copy=0 reset=0 call=0 conv=0
+  obs=0 br=42 guards(bounds=15,own=0,other=0) defects=0`.
 - `nbody_attract` (one step, shared input): `instr=628 int=126 float=250 len=1 aget=15
-  aset_u=14 aset_c=1 alloc=0 rec_new=20 rec_get=140 own_chk=15 br=57 bounds_guards=30
-  ownership_guards=15`.
-- `nbody_positions` (one step, shared input): `instr=143 int=41 float=30 len=1 aget=5 aset_u=4
-  aset_c=1 rec_new=5 rec_get=35 own_chk=5 br=17 bounds_guards=10 ownership_guards=5`.
+  aproven=0 aset_u=14 aset_c=1 alloc=0 rec_new=20 rec_get=140 own_chk=15 str_app=0 drop=0
+  alias=0 copy=0 reset=0 call=0 conv=0 obs=0 br=57 guards(bounds=30,own=15,other=0) defects=0`.
+- `nbody_positions` (one step, shared input): `instr=143 int=41 float=30 len=1 aget=5
+  aproven=0 aset_u=4 aset_c=1 alloc=0 rec_new=5 rec_get=35 own_chk=5 str_app=0 drop=0 alias=0
+  copy=0 reset=0 call=0 conv=0 obs=0 br=17 guards(bounds=10,own=5,other=0) defects=0`.
 
 These are reference-model baselines, not compiler measurements. They classify the residual
 work in the hot loops:
@@ -391,8 +405,13 @@ they do not execute the Emela compiler or replace the existing LIR pipeline.
   strings/show), or document where a lower layer handles them, before wiring the new lowering
   into the default compiler pipeline.
 - The Plan IR foundation (`crates/emela-ir/src/plan/`) plans these shapes with explicit element
-  layouts, borrow/unique/region/RC strategies, release points and direct-call conventions,
-  verifies the decisions and materialises them into verified Low SSA. An explicit non-default
+  layouts, borrow/unique/region/RC strategies, static pure-data ownership strategies for loop
+  kernels, release points and direct-call conventions, verifies the decisions and materialises
+  them into verified Low SSA. The static pure-data ownership plan (`plan/ownership.rs`)
+  eliminates runtime `Share`/`OwnershipUnique` COW probes and reference-counted/drop operations
+  from the real pure-data hot loops using explicit `CopyValue`/`Move` operations and a
+  `Function.static_pure_data` execution/C mode; the source-level hot-loop models and
+  reference-evaluator owner-count semantics in this record are unchanged. An explicit non-default
   native C path for those materialised functions exists in `emela-codegen-c::low`
   ([`ir-fact-preserving-low-ssa-c.md`](ir-fact-preserving-low-ssa-c.md)), and an explicit opt-in
   driver boundary in `emela_driver::fact_pipeline` lowers/plans/materialises/emits/executes

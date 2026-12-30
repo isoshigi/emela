@@ -88,6 +88,8 @@ pub struct OpCounts {
     pub array_set_unique: u64,
     pub array_set_copy: u64,
     pub array_alloc: u64,
+    /// Array heap objects created, including parameter imports and recursive copies.
+    pub array_heap_allocations: u64,
     pub record_new: u64,
     pub record_get: u64,
     pub enum_new: u64,
@@ -98,6 +100,7 @@ pub struct OpCounts {
     pub string_append: u64,
     pub drops: u64,
     pub aliases: u64,
+    pub value_copies: u64,
     pub region_resets: u64,
     pub direct_calls: u64,
     pub conversions: u64,
@@ -122,6 +125,7 @@ impl OpCounts {
         self.array_set_unique += other.array_set_unique;
         self.array_set_copy += other.array_set_copy;
         self.array_alloc += other.array_alloc;
+        self.array_heap_allocations += other.array_heap_allocations;
         self.record_new += other.record_new;
         self.record_get += other.record_get;
         self.enum_new += other.enum_new;
@@ -132,6 +136,7 @@ impl OpCounts {
         self.string_append += other.string_append;
         self.drops += other.drops;
         self.aliases += other.aliases;
+        self.value_copies += other.value_copies;
         self.region_resets += other.region_resets;
         self.direct_calls += other.direct_calls;
         self.conversions += other.conversions;
@@ -156,7 +161,7 @@ impl OpCounts {
     /// A compact line suitable for reporting a baseline or a pre/post comparison.
     pub fn summary(&self) -> String {
         format!(
-            "instr={} int={} float={} len={} aget={} aproven={} aset_u={} aset_c={} alloc={} rec_new={} rec_get={} own_chk={} str_app={} drop={} alias={} reset={} call={} conv={} obs={} br={} guards(bounds={},own={},other={}) defects={}",
+            "instr={} int={} float={} len={} aget={} aproven={} aset_u={} aset_c={} alloc={} rec_new={} rec_get={} own_chk={} str_app={} drop={} alias={} copy={} reset={} call={} conv={} obs={} br={} guards(bounds={},own={},other={}) defects={}",
             self.instructions,
             self.int_ops,
             self.float_ops,
@@ -172,6 +177,7 @@ impl OpCounts {
             self.string_append,
             self.drops,
             self.aliases,
+            self.value_copies,
             self.region_resets,
             self.direct_calls,
             self.conversions,
@@ -476,6 +482,7 @@ struct Evaluator<'f, 's> {
     counts: OpCounts,
     arg_count: usize,
     guard_roles: FxHashMap<BlockId, GuardRole>,
+    static_mode: bool,
 }
 
 impl<'f, 's> Evaluator<'f, 's> {
@@ -501,6 +508,7 @@ impl<'f, 's> Evaluator<'f, 's> {
             counts: OpCounts::default(),
             arg_count: args.len(),
             guard_roles,
+            static_mode: f.static_pure_data,
         };
         for (&param, arg) in f.params.iter().zip(args) {
             let facts = &f.values[param].facts;
@@ -541,6 +549,7 @@ impl<'f, 's> Evaluator<'f, 's> {
             counts: OpCounts::default(),
             arg_count,
             guard_roles,
+            static_mode: f.static_pure_data,
         }
     }
 
@@ -560,6 +569,7 @@ impl<'f, 's> Evaluator<'f, 's> {
             },
             EvalValue::Array(elements) => {
                 let elements = elements.iter().map(|e| self.import(e, false)).collect();
+                self.counts.array_heap_allocations += 1;
                 self.shared.heap.push(ArrayObj {
                     elements,
                     owners: if shared { 2 } else { 1 },
@@ -683,6 +693,7 @@ impl<'f, 's> Evaluator<'f, 's> {
                 for element in &elements {
                     copied.push(self.copy_value(element)?);
                 }
+                self.counts.array_heap_allocations += 1;
                 self.shared.heap.push(ArrayObj {
                     elements: copied,
                     owners: 1,
@@ -1172,7 +1183,7 @@ impl<'f, 's> Evaluator<'f, 's> {
                     return Err(self.defect(DefectKind::IndexOutOfBounds, None, None));
                 }
                 let value = self.shared.heap[id].elements[index as usize].clone();
-                if self.extraction_result_owns_reference(inst.result) {
+                if !self.static_mode && self.extraction_result_owns_reference(inst.result) {
                     self.retain_value_refs(&value)?;
                 }
                 Some(value)
@@ -1194,15 +1205,17 @@ impl<'f, 's> Evaluator<'f, 's> {
                 if freed || owners == 0 {
                     return Err(self.defect(DefectKind::OwnershipViolation, None, None));
                 }
-                if owners != 1 {
+                if !self.static_mode && owners != 1 {
                     return Err(self.defect(DefectKind::OwnershipViolation, None, None));
                 }
                 if index < 0 || index as usize >= len {
                     return Err(self.defect(DefectKind::IndexOutOfBounds, None, None));
                 }
                 let old = self.shared.heap[id].elements[index as usize].clone();
-                self.retain_value_refs(&value)?;
-                self.release_value_refs(&old);
+                if !self.static_mode {
+                    self.retain_value_refs(&value)?;
+                    self.release_value_refs(&old);
+                }
                 self.shared.heap[id].elements[index as usize] = value;
                 Some(RVal::Array(id))
             }
@@ -1226,13 +1239,28 @@ impl<'f, 's> Evaluator<'f, 's> {
                 if index < 0 || index as usize >= elements.len() {
                     return Err(self.defect(DefectKind::IndexOutOfBounds, None, None));
                 }
-                let mut copy = elements;
-                for element in &copy {
-                    self.retain_value_refs(element)?;
+                let mut copy = if self.static_mode {
+                    let mut copied = Vec::with_capacity(elements.len());
+                    for (i, element) in elements.iter().enumerate() {
+                        if i == index as usize {
+                            copied.push(value.clone());
+                        } else {
+                            copied.push(self.copy_value(element)?);
+                        }
+                    }
+                    copied
+                } else {
+                    for element in &elements {
+                        self.retain_value_refs(element)?;
+                    }
+                    self.retain_value_refs(&value)?;
+                    elements
+                };
+                if !self.static_mode {
+                    let old = std::mem::replace(&mut copy[index as usize], value);
+                    self.release_value_refs(&old);
                 }
-                self.retain_value_refs(&value)?;
-                let old = std::mem::replace(&mut copy[index as usize], value);
-                self.release_value_refs(&old);
+                self.counts.array_heap_allocations += 1;
                 self.shared.heap.push(ArrayObj {
                     elements: copy,
                     owners: 1,
@@ -1251,11 +1279,16 @@ impl<'f, 's> Evaluator<'f, 's> {
                     let count = len as usize;
                     let mut elements = Vec::with_capacity(count);
                     for _ in 0..count {
-                        self.retain_value_refs(&value)?;
-                        elements.push(value.clone());
+                        if self.static_mode {
+                            elements.push(self.copy_value(&value)?);
+                        } else {
+                            self.retain_value_refs(&value)?;
+                            elements.push(value.clone());
+                        }
                     }
                     elements
                 };
+                self.counts.array_heap_allocations += 1;
                 self.shared.heap.push(ArrayObj {
                     elements,
                     owners: 1,
@@ -1269,9 +1302,14 @@ impl<'f, 's> Evaluator<'f, 's> {
                 let mut elements = Vec::with_capacity(elems.len());
                 for &e in elems {
                     let value = self.value(e)?;
-                    self.retain_value_refs(&value)?;
-                    elements.push(value);
+                    if self.static_mode {
+                        elements.push(self.copy_value(&value)?);
+                    } else {
+                        self.retain_value_refs(&value)?;
+                        elements.push(value);
+                    }
                 }
+                self.counts.array_heap_allocations += 1;
                 self.shared.heap.push(ArrayObj {
                     elements,
                     owners: 1,
@@ -1285,7 +1323,9 @@ impl<'f, 's> Evaluator<'f, 's> {
                 let mut values = Vec::with_capacity(fields.len());
                 for &f in fields {
                     let value = self.value(f)?;
-                    self.retain_value_refs(&value)?;
+                    if !self.static_mode {
+                        self.retain_value_refs(&value)?;
+                    }
                     values.push(value);
                 }
                 Some(RVal::Record(values))
@@ -1298,7 +1338,7 @@ impl<'f, 's> Evaluator<'f, 's> {
                             .get(*index)
                             .cloned()
                             .ok_or_else(|| self.invalid("record field out of range"))?;
-                        if self.extraction_result_owns_reference(inst.result) {
+                        if !self.static_mode && self.extraction_result_owns_reference(inst.result) {
                             self.retain_value_refs(&field)?;
                         }
                         Some(field)
@@ -1324,7 +1364,9 @@ impl<'f, 's> Evaluator<'f, 's> {
                 let mut values = Vec::with_capacity(fields.len());
                 for &field in fields {
                     let value = self.value(field)?;
-                    self.retain_value_refs(&value)?;
+                    if !self.static_mode {
+                        self.retain_value_refs(&value)?;
+                    }
                     values.push(value);
                 }
                 Some(RVal::Sum {
@@ -1357,7 +1399,7 @@ impl<'f, 's> Evaluator<'f, 's> {
                             .get(*index)
                             .cloned()
                             .ok_or_else(|| self.invalid("EnumField index out of range"))?;
-                        if self.extraction_result_owns_reference(inst.result) {
+                        if !self.static_mode && self.extraction_result_owns_reference(inst.result) {
                             self.retain_value_refs(&field)?;
                         }
                         Some(field)
@@ -1420,6 +1462,18 @@ impl<'f, 's> Evaluator<'f, 's> {
                 let v = self.value(*value)?;
                 self.ensure_live_value(&v)?;
                 Some(v)
+            }
+            InstOp::Move { value } => {
+                let v = self.value(*value)?;
+                if !self.static_mode {
+                    self.ensure_live_value(&v)?;
+                }
+                Some(v)
+            }
+            InstOp::CopyValue { value } => {
+                self.counts.value_copies += 1;
+                let v = self.value(*value)?;
+                Some(self.copy_value(&v)?)
             }
             InstOp::RegionReset { region } => {
                 self.counts.region_resets += 1;

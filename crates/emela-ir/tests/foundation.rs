@@ -672,7 +672,11 @@ fn rewrite_fixture() -> RewriteFixture {
     let old_s = f.alloc_value(
         "old_s",
         Facts {
+            ownership: Some(Ownership::Owned),
+            region: Some(region),
             range: Some(IntRange::new(1, 11).unwrap()),
+            effects: Some(Row::effects([EffectAtom::Allocate])),
+            defects: Some(Row::pure()),
             provenance: Provenance::Instruction,
             ..int_facts()
         },
@@ -680,7 +684,10 @@ fn rewrite_fixture() -> RewriteFixture {
     let new_s = f.alloc_value(
         "new_s",
         Facts {
+            ownership: Some(Ownership::Owned),
             range: Some(IntRange::new(1, 10).unwrap()),
+            effects: Some(Row::effects([EffectAtom::Allocate])),
+            defects: Some(Row::pure()),
             provenance: Provenance::Instruction,
             ..int_facts()
         },
@@ -1828,10 +1835,27 @@ fn chained_rewrites_preserve_snapshots_and_replace_fact_references() {
 fn rewrite_replaces_size_term_references() {
     let array_ty = Type::Array(Box::new(Type::Int));
     let mut f = Function::new("size_ref", array_ty.clone());
-    let a = f.alloc_value("a", base_param_facts(array_ty.clone(), Repr::Ref));
-    f.params.push(a);
-    let v1 = f.alloc_value("v1", int_facts());
-    let v2 = f.alloc_value("v2", int_facts());
+    let param_int_facts = || {
+        let mut facts = int_facts();
+        facts.provenance = Provenance::Parameter;
+        facts
+    };
+    let v1 = f.alloc_value("v1", param_int_facts());
+    let v2 = f.alloc_value("v2", param_int_facts());
+    let sizes = vec![SizeFact {
+        relation: SizeRelation::AtMost,
+        other: SizeTerm::Int(v1),
+    }];
+    let a = f.alloc_value(
+        "a",
+        Facts {
+            sizes: sizes.clone(),
+            effects: Some(Row::pure()),
+            defects: Some(Row::pure()),
+            ..base_param_facts(array_ty.clone(), Repr::Ref)
+        },
+    );
+    f.params = vec![a, v1, v2];
     let arr = f.alloc_value(
         "arr",
         Facts {
@@ -1840,10 +1864,7 @@ fn rewrite_replaces_size_term_references() {
             ownership: None,
             region: None,
             range: None,
-            sizes: vec![SizeFact {
-                relation: SizeRelation::AtMost,
-                other: SizeTerm::Int(v1),
-            }],
+            sizes,
             element_layout: None,
             effects: Some(Row::pure()),
             defects: Some(Row::pure()),
@@ -1853,18 +1874,14 @@ fn rewrite_replaces_size_term_references() {
             },
         },
     );
-    f.blocks[f.entry].insts.extend([
-        Instruction::new(Some(v1), InstOp::Const(Const::Int(0))),
-        Instruction::new(Some(v2), InstOp::Const(Const::Int(0))),
-        Instruction::new(
-            Some(arr),
-            InstOp::ReprConvert {
-                value: a,
-                to: Repr::Box,
-                kind: ConversionKind::Box,
-            },
-        ),
-    ]);
+    f.blocks[f.entry].insts.push(Instruction::new(
+        Some(arr),
+        InstOp::ReprConvert {
+            value: a,
+            to: Repr::Box,
+            kind: ConversionKind::Box,
+        },
+    ));
     f.blocks[f.entry].term = Some(Terminator::Return { value: arr });
     verify(&f).unwrap();
 

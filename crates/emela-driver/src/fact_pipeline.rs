@@ -92,6 +92,8 @@ pub struct FunctionPipelineReport {
     pub fallback: Option<FunctionFallback>,
     pub plan_stats: PlanStats,
     pub plan_ops: PlanOpCounts,
+    /// Whether planning selected the static pure-data ownership plan.
+    pub static_ownership: bool,
     /// Planned `RcShare`/`Release` operations in natural-loop blocks.
     pub loop_plan_rc_ops: u32,
     pub materialization_stats: MaterializationStats,
@@ -263,6 +265,7 @@ fn verify_fact_function(
     report.planned = true;
     report.plan_stats = plan.stats;
     report.plan_ops = plan_op_counts(&plan);
+    report.static_ownership = plan.static_ownership.is_some();
     // Count each block at most once across all natural loops so RC/drop operations in a block
     // nested inside multiple loops are not counted once per enclosing loop.
     let mut loop_blocks: std::collections::BTreeSet<emela_ir::BlockId> =

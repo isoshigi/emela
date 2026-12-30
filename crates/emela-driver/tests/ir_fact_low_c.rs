@@ -12,8 +12,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use emela_codegen_c::low::{
-    LOW_RUNTIME_C_FILE, LOW_RUNTIME_FILES, emit_low_function_program, emit_low_module,
-    emit_low_program,
+    LOW_RUNTIME_C_FILE, LOW_RUNTIME_FILES, emit_low_function, emit_low_function_program,
+    emit_low_module, emit_low_program,
 };
 use emela_driver::{
     Input, Lower, OsFs, Output, RunOptions, Target, build_executable, cc_command, check, run,
@@ -1465,7 +1465,7 @@ fn region_alias_share_cow_low_ssa_c_matches_evaluator() {
     let output = assert_low_matches_eval(&materialized, &[], 1000, "region_alias_plan");
     assert_eq!(
         output,
-        expected_output(&interpret_plan(&plan, &[]).result),
+        expected_output(&interpret_plan(&plan, &[]).expect("plan interprets").result),
         "emitted C must also match interpret_plan"
     );
     assert_eq!(parse_returned_value(&output), EvalValue::Int(2));
@@ -2661,7 +2661,11 @@ fn release_observe_low_ssa_c_preserves_order() {
     assert_eq!(output, expected_output(&materialized_expected));
     assert_eq!(
         output,
-        expected_output(&interpret_plan(&plan, &args).result),
+        expected_output(
+            &interpret_plan(&plan, &args)
+                .expect("plan interprets")
+                .result
+        ),
         "C release/observation order matches interpret_plan"
     );
     assert_eq!(materialized_expected.trace, source.trace);
@@ -6480,6 +6484,496 @@ fn direct_call_contract_borrowed_read_only_gaps_low_ssa_c() {
     assert_module_rejected(&module, &["defect message"]);
 }
 
+fn emit_driver_cow_set(
+    b: &mut B,
+    body: BlockId,
+    array: ValueId,
+    index: ValueId,
+    new_value: ValueId,
+    layout: ArrayElementLayout,
+) -> (BlockId, ValueId) {
+    let array_ty = Type::Array(Box::new(Type::Int));
+    let zero = b.c_int(body, 0);
+    let len = b.array_len(body, array);
+    let ge = b.bin(body, BinaryOp::Ge, index, zero);
+    let lt = b.bin(body, BinaryOp::Lt, index, len);
+    let bounds = b.bin(body, BinaryOp::And, ge, lt);
+    let set_bounds = b.block("set_bounds");
+    let defect = b.defect_block("bounds_defect", DefectKind::IndexOutOfBounds);
+    b.guard_br(
+        body,
+        bounds,
+        Branch::new(set_bounds, Vec::new()),
+        Branch::new(defect, Vec::new()),
+    );
+    let probe_op = InstOp::OwnershipUnique { value: array };
+    let probe_facts = result_facts(
+        &probe_op,
+        Type::Bool,
+        Repr::Scalar(Scalar::I32),
+        None,
+        None,
+        Vec::new(),
+    );
+    let probe = b.alloc("probe", probe_facts);
+    b.emit(set_bounds, Some(probe), probe_op);
+    let unique_arm = b.block("unique_arm");
+    let copy_arm = b.block("copy_arm");
+    b.guard_br(
+        set_bounds,
+        probe,
+        Branch::new(unique_arm, Vec::new()),
+        Branch::new(copy_arm, Vec::new()),
+    );
+    let join = b.block("join");
+    let mut join_facts = array_facts(
+        Type::Int,
+        Some(Ownership::Owned),
+        layout.clone(),
+        Vec::new(),
+    );
+    join_facts.effects = None;
+    join_facts.defects = None;
+    let join_param = b.block_param(join, "set_result", join_facts);
+    let unique_op = InstOp::ArraySetUnique {
+        array,
+        index,
+        value: new_value,
+        bounds_guard: bounds,
+        unique_guard: Some(probe),
+    };
+    let mut unique_facts = result_facts(
+        &unique_op,
+        array_ty.clone(),
+        Repr::Ref,
+        Some(Ownership::Unique),
+        Some(layout.clone()),
+        Vec::new(),
+    );
+    unique_facts.effects = Some(Row::effects([
+        EffectAtom::ReadMemory,
+        EffectAtom::WriteMemory,
+    ]));
+    unique_facts.defects = Some(Row::pure());
+    let unique_result = b.alloc("unique_result", unique_facts);
+    b.emit(unique_arm, Some(unique_result), unique_op);
+    b.br(unique_arm, join, vec![unique_result]);
+    let copy_op = InstOp::ArraySetCopy {
+        array,
+        index,
+        value: new_value,
+        bounds_guard: bounds,
+    };
+    let mut copy_facts = result_facts(
+        &copy_op,
+        array_ty,
+        Repr::Ref,
+        Some(Ownership::Unique),
+        Some(layout),
+        Vec::new(),
+    );
+    copy_facts.effects = Some(Row::effects([
+        EffectAtom::ReadMemory,
+        EffectAtom::WriteMemory,
+        EffectAtom::Allocate,
+    ]));
+    copy_facts.defects = Some(Row::pure());
+    let copy_result = b.alloc("copy_result", copy_facts);
+    b.emit(copy_arm, Some(copy_result), copy_op);
+    b.br(copy_arm, join, vec![copy_result]);
+    (join, join_param)
+}
+
+fn static_shared_input_fixture() -> Function {
+    let layout = ArrayElementLayout::Word;
+    let array_ty = Type::Array(Box::new(Type::Int));
+    let ret_ty = Type::Record(vec![array_ty.clone(), array_ty]);
+    let rec_ty = ret_ty.clone();
+    let mut b = B::new("static_shared_input", ret_ty);
+    let a = b.param(
+        "a",
+        array_facts(
+            Type::Int,
+            Some(Ownership::Shared),
+            layout.clone(),
+            Vec::new(),
+        ),
+    );
+    let n = b.param("n", int_facts());
+    let entry = b.f.entry;
+    let zero = b.c_int(entry, 0);
+    let header = b.block("header");
+    let body = b.block("body");
+    let exit = b.block("exit");
+    b.br(entry, header, vec![zero, a]);
+    let mut int_param = int_facts();
+    int_param.effects = None;
+    int_param.defects = None;
+    let mut array_param = array_facts(
+        Type::Int,
+        Some(Ownership::Owned),
+        layout.clone(),
+        Vec::new(),
+    );
+    array_param.effects = None;
+    array_param.defects = None;
+    let i = b.block_param(header, "i", int_param);
+    let cur = b.block_param(header, "cur", array_param.clone());
+    let cond = b.bin(header, BinaryOp::Lt, i, n);
+    b.term(
+        header,
+        Terminator::CondBr {
+            cond,
+            then_branch: Branch::new(body, Vec::new()),
+            else_branch: Branch::new(exit, vec![cur]),
+        },
+    );
+    let seven = b.c_int(body, 7);
+    let (join, res) = emit_driver_cow_set(&mut b, body, cur, i, seven, layout);
+    let one = b.c_int(join, 1);
+    let i2 = b.bin(join, BinaryOp::Add, i, one);
+    b.br(join, header, vec![i2, res]);
+    let cur_exit = b.block_param(exit, "cur_exit", array_param);
+    let op = InstOp::RecordNew {
+        fields: vec![a, cur_exit],
+    };
+    let rec_facts = result_facts(&op, rec_ty, Repr::InlineAggregate, None, None, Vec::new());
+    let rec = b.alloc("rec", rec_facts);
+    b.emit(exit, Some(rec), op);
+    b.ret(exit, rec);
+    b.f
+}
+
+fn static_nested_array_loop_fixture() -> Function {
+    let layout = ArrayElementLayout::Word;
+    let inner_ty = Type::Array(Box::new(Type::Int));
+    let outer_ty = Type::Array(Box::new(inner_ty.clone()));
+    let ret_ty = Type::Record(vec![outer_ty.clone(), Type::Int]);
+    let mut b = B::new("static_nested_loop_c", ret_ty);
+    let outer = b.param(
+        "outer",
+        array_facts(
+            inner_ty.clone(),
+            Some(Ownership::Shared),
+            layout.clone(),
+            Vec::new(),
+        ),
+    );
+    let n = b.param("n", int_facts());
+    let entry = b.f.entry;
+    let zero = b.c_int(entry, 0);
+    let header = b.block("header");
+    let body = b.block("body");
+    let load = b.block("load");
+    let exit = b.block("exit");
+    b.br(entry, header, vec![zero, zero]);
+    let mut int_param = int_facts();
+    int_param.effects = None;
+    int_param.defects = None;
+    let i = b.block_param(header, "i", int_param.clone());
+    let total = b.block_param(header, "total", int_param.clone());
+    let cond = b.bin(header, BinaryOp::Lt, i, n);
+    b.term(
+        header,
+        Terminator::CondBr {
+            cond,
+            then_branch: Branch::new(body, Vec::new()),
+            else_branch: Branch::new(exit, vec![total]),
+        },
+    );
+    let zero_b = b.c_int(body, 0);
+    let len_outer = b.array_len(body, outer);
+    let ge = b.bin(body, BinaryOp::Ge, i, zero_b);
+    let lt = b.bin(body, BinaryOp::Lt, i, len_outer);
+    let bounds = b.bin(body, BinaryOp::And, ge, lt);
+    let defect = b.defect_block("outer_defect", DefectKind::IndexOutOfBounds);
+    b.guard_br(
+        body,
+        bounds,
+        Branch::new(load, Vec::new()),
+        Branch::new(defect, Vec::new()),
+    );
+    let get_op = InstOp::ArrayGet {
+        array: outer,
+        index: i,
+        guard: bounds,
+    };
+    let mut get_facts = result_facts(
+        &get_op,
+        inner_ty,
+        Repr::Ref,
+        Some(Ownership::Shared),
+        Some(layout.clone()),
+        Vec::new(),
+    );
+    get_facts.effects = Some(Row::effects([EffectAtom::ReadMemory]));
+    get_facts.defects = Some(Row::pure());
+    let inner = b.alloc("inner", get_facts);
+    b.emit(load, Some(inner), get_op);
+    let zero_inner = b.c_int(load, 0);
+    let (join, res) = emit_driver_cow_set(&mut b, load, inner, zero_inner, i, layout);
+    let len_res = b.array_len(join, res);
+    let total2 = b.bin(join, BinaryOp::Add, total, len_res);
+    let one = b.c_int(join, 1);
+    let i2 = b.bin(join, BinaryOp::Add, i, one);
+    b.br(join, header, vec![i2, total2]);
+    let out = b.block_param(exit, "out", int_param);
+    let rec_op = InstOp::RecordNew {
+        fields: vec![outer, out],
+    };
+    let rec_facts = result_facts(
+        &rec_op,
+        Type::Record(vec![outer_ty, Type::Int]),
+        Repr::InlineAggregate,
+        None,
+        None,
+        Vec::new(),
+    );
+    let rec = b.alloc("rec", rec_facts);
+    b.emit(exit, Some(rec), rec_op);
+    b.ret(exit, rec);
+    b.f
+}
+
+fn static_array_set_copy_skip_fixture() -> Function {
+    let layout = ArrayElementLayout::Word;
+    let inner_ty = Type::Array(Box::new(Type::Int));
+    let outer_ty = Type::Array(Box::new(inner_ty.clone()));
+    let mut b = B::new("static_array_set_copy_skip", outer_ty.clone());
+    b.f.static_pure_data = true;
+    let outer = b.param(
+        "outer",
+        array_facts(
+            inner_ty.clone(),
+            Some(Ownership::Shared),
+            layout.clone(),
+            Vec::new(),
+        ),
+    );
+    let entry = b.f.entry;
+    let seven = b.c_int(entry, 7);
+    let replacement = b.array_from_list(entry, vec![seven], Type::Int, layout.clone());
+    let zero = b.c_int(entry, 0);
+    let cond = b.c_bool(entry, true);
+    let set_block = b.block("set_block");
+    let defect = b.defect_block("bounds_defect", DefectKind::IndexOutOfBounds);
+    b.guard_br(
+        entry,
+        cond,
+        Branch::new(set_block, Vec::new()),
+        Branch::new(defect, Vec::new()),
+    );
+    let set_op = InstOp::ArraySetCopy {
+        array: outer,
+        index: zero,
+        value: replacement,
+        bounds_guard: cond,
+    };
+    let set_facts = result_facts(
+        &set_op,
+        outer_ty,
+        Repr::Ref,
+        Some(Ownership::Unique),
+        Some(layout),
+        Vec::new(),
+    );
+    let copied = b.alloc("copied", set_facts);
+    b.emit(set_block, Some(copied), set_op);
+    b.ret(set_block, copied);
+    b.f
+}
+
+#[test]
+fn static_array_set_copy_skips_overwritten_nested_array_copy_low_ssa_c() {
+    let materialized = manual_materialized(static_array_set_copy_skip_fixture());
+    let args = [EvalValue::Array(vec![
+        EvalValue::Array(vec![EvalValue::Int(1), EvalValue::Int(2)]),
+        EvalValue::Array(vec![EvalValue::Int(3), EvalValue::Int(4)]),
+    ])];
+    let expected = eval_traced_with_limit(&materialized.function, &args, 10_000);
+    assert_eq!(
+        expected.result.outcome,
+        Outcome::Returned(EvalValue::Array(vec![
+            EvalValue::Array(vec![EvalValue::Int(7)]),
+            EvalValue::Array(vec![EvalValue::Int(3), EvalValue::Int(4)]),
+        ]))
+    );
+    assert_eq!(
+        expected.result.counts.array_heap_allocations, 6,
+        "two imported source elements, the source array, the replacement list, the copied surviving element and the result array"
+    );
+    let emitted = emit_low_function(&materialized).expect("static ArraySetCopy emits C");
+    assert!(
+        emitted.source.contains("emela_low_copy_skip_t"),
+        "static ArraySetCopy emits and calls the skip-copy helper:\n{}",
+        emitted.source
+    );
+    assert!(
+        emitted
+            .source
+            .contains("if (i == skip_index) { continue; }"),
+        "skip-copy helper skips the overwritten slot:\n{}",
+        emitted.source
+    );
+    let body_start = emitted
+        .source
+        .find("void emela_low_fn_0_static_array_set_copy_skip")
+        .expect("emitted static ArraySetCopy body");
+    let body = &emitted.source[body_start..];
+    assert!(
+        body.contains("emela_low_copy_skip_t"),
+        "function body calls the skip-copy helper:\n{body}"
+    );
+    let output = run_low_function(&materialized, &args, "static_array_set_copy_skip");
+    assert_eq!(output, expected_output(&expected));
+    assert!(
+        output.contains("outcome returned a[a[i:7],a[i:3,i:4]]"),
+        "{output}"
+    );
+}
+
+#[test]
+fn static_array_set_copy_oob_checks_bounds_before_copy_low_ssa_c() {
+    let materialized = manual_materialized(static_array_set_copy_skip_fixture());
+    let args = [EvalValue::Array(Vec::new())];
+    let expected = eval_traced_with_limit(&materialized.function, &args, 10_000);
+    assert!(
+        matches!(
+            expected.result.outcome,
+            Outcome::Defect {
+                kind: DefectKind::IndexOutOfBounds,
+                ..
+            }
+        ),
+        "{:?}",
+        expected.result.outcome
+    );
+    assert_eq!(
+        expected.result.counts.array_heap_allocations, 2,
+        "the empty imported outer array and the replacement list are the only array allocations"
+    );
+    let emitted = emit_low_function(&materialized).expect("static ArraySetCopy emits C");
+    let helper_start = emitted
+        .source
+        .match_indices("static inline em_low_array *emela_low_copy_skip_t")
+        .map(|(index, _)| index)
+        .find(|&index| {
+            let rest = &emitted.source[index..];
+            let line_end = rest.find('\n').unwrap_or(rest.len());
+            rest[..line_end].trim_end().ends_with('{')
+        })
+        .expect("static ArraySetCopy emits the skip-copy helper definition");
+    let helper = &emitted.source[helper_start..];
+    let bounds_check = helper
+        .find("EM_LOW_DEFECT_INDEX_OUT_OF_BOUNDS")
+        .expect("skip-copy helper checks the destination index");
+    let allocation = helper
+        .find("emela_low_array_new")
+        .expect("skip-copy helper allocates the result array");
+    assert!(
+        bounds_check < allocation,
+        "bounds defect is checked before allocating or copying surviving elements:\n{helper}"
+    );
+    let output = run_low_function(&materialized, &args, "static_array_set_copy_oob");
+    assert_eq!(output, expected_output(&expected));
+    assert!(
+        output.contains("outcome defect index_out_of_bounds"),
+        "{output}"
+    );
+}
+
+#[test]
+fn static_pure_data_shared_input_and_nested_arrays_low_ssa_c_match_evaluator() {
+    // Shared input observed after mutation: the static plan must take the copying arm without a
+    // runtime ownership probe and preserve the original input value in C and in the evaluator.
+    let shared = static_shared_input_fixture();
+    let shared_plan = plan_with_derived(&shared);
+    let static_plan = shared_plan
+        .static_ownership
+        .as_ref()
+        .expect("shared loop uses static ownership");
+    assert!(static_plan.entry_copies.is_empty());
+    assert_eq!(
+        static_plan.probe_decisions[0].resolution,
+        emela_ir::plan::StaticProbeResolution::AlwaysFail
+    );
+    let shared_mat = materialize_function(&shared_plan).expect("shared fixture materialises");
+    verify_materialized_function(&shared_mat).expect("shared fixture materialised verifies");
+    let shared_c = emit_low_function(&shared_mat).expect("shared fixture emits C");
+    let stats = shared_c.stats.functions[0];
+    assert_eq!(stats.rc_or_drop_ops(), 0);
+    assert_eq!(stats.loop_rc_or_drop_ops(), 0);
+    assert_eq!(stats.ownership_probes, 0);
+    assert_eq!(stats.array_shares, 0);
+    assert!(
+        stats.array_copies > 0,
+        "copying COW arm is emitted and reachable"
+    );
+    let args = [
+        EvalValue::Array(vec![EvalValue::Int(0); 3]),
+        EvalValue::Int(3),
+    ];
+    let source_eval = eval_traced_with_limit(&shared, &args, 100_000);
+    let mat_eval = eval_traced_with_limit(&shared_mat.function, &args, 100_000);
+    assert_eq!(mat_eval.result.outcome, source_eval.result.outcome);
+    assert_eq!(mat_eval.trace, source_eval.trace);
+    let c_output = run_low_function(&shared_mat, &args, "static_shared_input");
+    assert_eq!(c_output, expected_output(&source_eval));
+    assert!(c_output.contains("outcome returned r(a[i:0,i:0,i:0],a[i:7,i:7,i:7])"));
+
+    // Nested arrays extracted and copied inside a loop, then constructed into a record: no
+    // runtime RC or ownership probe, explicit extraction copy, matching C/evaluator outcome.
+    let nested = static_nested_array_loop_fixture();
+    let nested_plan = plan_with_derived(&nested);
+    let nested_static = nested_plan
+        .static_ownership
+        .as_ref()
+        .expect("nested loop uses static ownership");
+    assert_eq!(nested_static.extraction_copies.len(), 1);
+    assert_eq!(nested_static.probe_decisions.len(), 1);
+    assert_eq!(
+        nested_static.probe_decisions[0].resolution,
+        emela_ir::plan::StaticProbeResolution::AlwaysPass
+    );
+    let nested_mat = materialize_function(&nested_plan).expect("nested fixture materialises");
+    verify_materialized_function(&nested_mat).expect("nested fixture materialised verifies");
+    let nested_c = emit_low_function(&nested_mat).expect("nested fixture emits C");
+    let nested_body_start = nested_c
+        .source
+        .find("void emela_low_fn_0_static_nested_loop")
+        .expect("nested function body");
+    let nested_body = &nested_c.source[nested_body_start..];
+    assert!(
+        nested_body.contains("emela_low_array_set_static_slot"),
+        "static in-place stores use the owner-count-free slot helper: {nested_body}"
+    );
+    assert!(
+        !nested_body.contains("emela_low_array_set_unique_slot"),
+        "static in-place stores must not check the runtime owner count: {nested_body}"
+    );
+    let stats = nested_c.stats.functions[0];
+    assert_eq!(stats.rc_or_drop_ops(), 0);
+    assert_eq!(stats.loop_rc_or_drop_ops(), 0);
+    assert_eq!(stats.ownership_probes, 0);
+    assert_eq!(stats.array_shares, 0);
+    assert_eq!(stats.array_drops, 0);
+    assert_eq!(stats.array_retains, 0);
+    assert_eq!(stats.array_releases, 0);
+    assert!(stats.value_copies > 0);
+    let outer = EvalValue::Array(vec![
+        EvalValue::Array(vec![EvalValue::Int(0); 2]),
+        EvalValue::Array(vec![EvalValue::Int(0); 2]),
+    ]);
+    let args = [outer.clone(), EvalValue::Int(2)];
+    let source_eval = eval_traced_with_limit(&nested, &args, 1_000_000);
+    let mat_eval = eval_traced_with_limit(&nested_mat.function, &args, 1_000_000);
+    assert_eq!(mat_eval.result.outcome, source_eval.result.outcome);
+    assert_eq!(mat_eval.trace, source_eval.trace);
+    let c_output = run_low_function(&nested_mat, &args, "static_nested_loop");
+    assert_eq!(c_output, expected_output(&source_eval));
+    assert!(c_output.contains("outcome returned r(a[a[i:0,i:0],a[i:0,i:0]],i:4)"));
+}
+
 #[test]
 fn low_c_residual_stats_report() {
     let fannkuch_core = benchmark_core("benchmark/problems/fannkuch-redux/emela");
@@ -6548,97 +7042,78 @@ fn low_c_residual_stats_report() {
         );
         assert_eq!(stats.loop_array_drops, 0, "{name}: no loop drops");
         assert_eq!(stats.loop_array_releases, 0, "{name}: no loop releases");
+        assert_eq!(
+            stats.rc_or_drop_ops(),
+            0,
+            "{name}: static pure-data C path has no RC/drop call sites"
+        );
+        assert_eq!(
+            stats.loop_rc_or_drop_ops(),
+            0,
+            "{name}: static pure-data C path has no loop RC/drop call sites"
+        );
+        assert_eq!(
+            stats.ownership_probes, 0,
+            "{name}: no runtime ownership probes"
+        );
+        assert_eq!(
+            stats.loop_ownership_probes, 0,
+            "{name}: no runtime loop ownership probes"
+        );
+        assert_eq!(stats.array_copies, 0, "{name}: no ArraySetCopy arm reached");
         match name {
-            "energy$outer" => {
-                assert_eq!(stats.rc_or_drop_ops(), 0);
-                assert_eq!(stats.loop_rc_or_drop_ops(), 0);
-                assert_eq!(stats.array_allocs, 0);
-                assert_eq!(stats.array_copies, 0);
-            }
-            "planets" => {
-                assert_eq!(stats.rc_or_drop_ops(), 0);
-                assert_eq!(stats.loop_rc_or_drop_ops(), 0);
-                assert_eq!(stats.array_allocs, 1);
-                assert_eq!(stats.loop_array_copies, 0);
-            }
-            "offset_momentum" => {
-                assert_eq!(stats.rc_or_drop_ops(), 0);
-                assert_eq!(stats.loop_rc_or_drop_ops(), 0);
-                assert_eq!(stats.array_copies, 1);
-                assert_eq!(stats.loop_array_copies, 0);
-            }
-            "attract" => {
-                assert_eq!(stats.array_shares, 1);
-                assert_eq!(stats.loop_rc_or_drop_ops(), 0);
-                assert_eq!(stats.array_copies, 2);
-                assert_eq!(stats.loop_array_copies, 1);
-                assert_eq!(stats.array_retains, 0);
-            }
-            "positions" => {
-                assert_eq!(stats.array_shares, 1);
-                assert_eq!(stats.loop_rc_or_drop_ops(), 0);
-                assert_eq!(stats.array_copies, 1);
-                assert_eq!(stats.loop_array_copies, 1);
-                assert_eq!(stats.array_retains, 0);
-            }
-            "velocities" => {
-                assert_eq!(stats.array_shares, 2);
-                assert_eq!(stats.loop_array_shares, 1);
-                assert_eq!(stats.loop_array_copies, 2);
-                assert_eq!(stats.array_retains, 0);
-            }
-            "simulate" => {
-                assert_eq!(stats.array_shares, 4);
-                assert_eq!(stats.loop_array_shares, 3);
-                assert_eq!(stats.loop_array_copies, 3);
-                assert_eq!(stats.array_retains, 0);
-            }
             "run" => {
-                assert_eq!(stats.array_shares, 6);
-                assert_eq!(stats.loop_array_shares, 6);
-                assert_eq!(stats.array_retains, 4);
-                assert_eq!(stats.loop_array_retains, 4);
-                assert_eq!(stats.loop_array_copies, 6);
+                assert_eq!(stats.array_allocs, 0);
+                assert_eq!(stats.value_copies, 3);
+                assert_eq!(stats.loop_value_copies, 1);
             }
             "next" => {
-                assert_eq!(stats.array_shares, 3);
-                assert_eq!(stats.loop_array_shares, 1);
-                assert_eq!(stats.array_retains, 2);
-                assert_eq!(stats.loop_array_retains, 0);
+                assert_eq!(stats.array_allocs, 0);
+                assert_eq!(stats.value_copies, 2);
+                assert_eq!(stats.loop_value_copies, 0);
             }
-            "count_flips" => {
-                assert_eq!(stats.array_shares, 1);
-                assert_eq!(stats.loop_array_shares, 1);
-                assert_eq!(stats.loop_array_copies, 2);
+            "count_flips" | "flip" | "shift" | "refill" => {
+                assert_eq!(stats.array_allocs, 0);
+                assert_eq!(stats.value_copies, 1);
+                assert_eq!(stats.loop_value_copies, 0);
             }
-            "flip" => {
-                assert_eq!(stats.array_shares, 1);
-                assert_eq!(stats.loop_array_shares, 0);
-                assert_eq!(stats.loop_array_copies, 2);
+            "planets" => {
+                assert_eq!(stats.array_allocs, 1);
+                assert_eq!(stats.value_copies, 0);
+                assert_eq!(stats.loop_value_copies, 0);
             }
-            "shift" | "refill" => {
-                assert_eq!(stats.array_shares, 1);
-                assert_eq!(stats.loop_array_shares, 0);
-                assert_eq!(stats.loop_array_copies, 1);
+            "energy$outer" => {
+                assert_eq!(stats.array_allocs, 0);
+                assert_eq!(stats.value_copies, 0);
+                assert_eq!(stats.loop_value_copies, 0);
+            }
+            "offset_momentum" | "attract" | "positions" | "velocities" | "simulate" => {
+                assert_eq!(stats.array_allocs, 0);
+                assert_eq!(stats.value_copies, 1);
+                assert_eq!(stats.loop_value_copies, 0);
             }
             other => panic!("unexpected function {other}"),
         }
         eprintln!(
-            "low-c stats {bench} {name}: ir_share={ir_shares} ir_drop={ir_drops} ir_loop_share={ir_loop_shares} ir_loop_drop={ir_loop_drops} | emitted alloc={} copy={} share={} drop={} retain={} release={} reset={} call={} | loop alloc={} copy={} share={} drop={} retain={} release={} reset={} call={}",
+            "low-c stats {bench} {name}: ir_share={ir_shares} ir_drop={ir_drops} ir_loop_share={ir_loop_shares} ir_loop_drop={ir_loop_drops} | emitted alloc={} copy={} value_copy={} share={} drop={} retain={} release={} probe={} reset={} call={} | loop alloc={} copy={} value_copy={} share={} drop={} retain={} release={} probe={} reset={} call={}",
             stats.array_allocs,
             stats.array_copies,
+            stats.value_copies,
             stats.array_shares,
             stats.array_drops,
             stats.array_retains,
             stats.array_releases,
+            stats.ownership_probes,
             stats.region_resets,
             stats.direct_calls,
             stats.loop_array_allocs,
             stats.loop_array_copies,
+            stats.loop_value_copies,
             stats.loop_array_shares,
             stats.loop_array_drops,
             stats.loop_array_retains,
             stats.loop_array_releases,
+            stats.loop_ownership_probes,
             stats.loop_region_resets,
             stats.loop_direct_calls
         );

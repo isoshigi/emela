@@ -21,7 +21,8 @@ use emela_ir::ir::{
     RegionKind, Terminator,
 };
 use emela_ir::plan::{
-    FunctionMetadata, Obligations, interpret_plan, loop_body_blocks, plan_op_counts_in_blocks,
+    FallbackCode, FunctionMetadata, Obligations, StrategyPlan, interpret_plan, loop_body_blocks,
+    plan_op_counts_in_blocks,
 };
 use emela_ir::{EvalValue, Outcome, eval_traced_with_limit, verify};
 use smol_str::SmolStr;
@@ -170,15 +171,25 @@ fn explicit_path_runs_real_benchmark_functions_and_falls_back_for_programs() {
             expected.result.outcome,
             Outcome::Returned(EvalValue::Record(_))
         ));
+        if n == 5 {
+            assert_eq!(
+                expected.result.counts.value_copies, 122,
+                "fannkuch run n=5 materialised execution executes 122 explicit CopyValues"
+            );
+        }
         assert!(report.planned && report.materialized && report.emitted_c);
-        assert!(report.plan_stats.rc_fallbacks > 0);
-        assert!(report.plan_ops.rc_dups > 0);
-        assert!(report.loop_plan_rc_ops > 0);
-        assert!(report.c_stats.loop_array_shares > 0);
-        assert!(report.c_stats.loop_array_copies > 0);
-        assert!(report.c_stats.loop_array_retains > 0);
-        assert_eq!(report.c_stats.loop_array_drops, 0);
-        assert_eq!(report.c_stats.loop_array_releases, 0);
+        assert!(report.static_ownership);
+        assert_eq!(report.plan_stats.rc_fallbacks, 0);
+        assert_eq!(report.plan_ops.rc_dups, 0);
+        assert_eq!(report.plan_ops.static_entry_copies, 2);
+        assert_eq!(report.plan_ops.static_share_copies, 1);
+        assert_eq!(report.plan_ops.elided_ownership_probes, 6);
+        assert_eq!(report.loop_plan_rc_ops, 0);
+        assert_eq!(report.c_stats.loop_rc_or_drop_ops(), 0);
+        assert_eq!(report.c_stats.rc_or_drop_ops(), 0);
+        assert_eq!(report.c_stats.ownership_probes, 0);
+        assert_eq!(report.c_stats.value_copies, 3);
+        assert_eq!(report.c_stats.loop_value_copies, 1);
 
         let program = run_core_program_with_fallback(&fannkuch, &[n.to_string().into()], &options)
             .expect("fannkuch program fallback runs");
@@ -246,10 +257,12 @@ fn explicit_path_runs_real_benchmark_functions_and_falls_back_for_programs() {
     };
     let (energy_report, _, energy_eval) =
         run_function(&nbody, "energy$outer", &energy_args(&bodies), &options);
+    assert!(!energy_report.static_ownership);
     assert_eq!(energy_report.c_stats.rc_or_drop_ops(), 0);
     assert_eq!(energy_report.c_stats.loop_rc_or_drop_ops(), 0);
     assert_eq!(energy_report.c_stats.array_allocs, 0);
     assert_eq!(energy_report.c_stats.array_copies, 0);
+    assert_eq!(energy_report.c_stats.value_copies, 0);
     let Outcome::Returned(EvalValue::Float(initial)) = &energy_eval.result.outcome else {
         panic!("energy did not return Float");
     };
@@ -261,7 +274,11 @@ fn explicit_path_runs_real_benchmark_functions_and_falls_back_for_programs() {
         &[bodies.clone(), EvalValue::Int(0), EvalValue::Float(0.01)],
         &options,
     );
-    assert!(velocities_report.c_stats.loop_array_shares > 0);
+    assert!(velocities_report.static_ownership);
+    assert_eq!(velocities_report.c_stats.loop_rc_or_drop_ops(), 0);
+    assert_eq!(velocities_report.c_stats.ownership_probes, 0);
+    assert_eq!(velocities_report.c_stats.value_copies, 1);
+    assert_eq!(velocities_report.c_stats.loop_value_copies, 0);
     let velocities_bodies = match &velocities_eval.result.outcome {
         Outcome::Returned(value) => value.clone(),
         other => panic!("velocities did not return: {other:?}"),
@@ -272,7 +289,10 @@ fn explicit_path_runs_real_benchmark_functions_and_falls_back_for_programs() {
         &[velocities_bodies, EvalValue::Int(0), EvalValue::Float(0.01)],
         &options,
     );
-    assert!(positions_report.c_stats.loop_array_copies > 0);
+    assert!(positions_report.static_ownership);
+    assert_eq!(positions_report.c_stats.loop_rc_or_drop_ops(), 0);
+    assert_eq!(positions_report.c_stats.value_copies, 1);
+    assert_eq!(positions_report.c_stats.loop_value_copies, 0);
     let positioned = match &positions_eval.result.outcome {
         Outcome::Returned(value) => value.clone(),
         other => panic!("positions did not return: {other:?}"),
@@ -299,7 +319,10 @@ fn explicit_path_runs_real_benchmark_functions_and_falls_back_for_programs() {
         ],
         &options,
     );
-    assert!(attract_report.c_stats.loop_array_copies > 0);
+    assert!(attract_report.static_ownership);
+    assert_eq!(attract_report.c_stats.loop_rc_or_drop_ops(), 0);
+    assert_eq!(attract_report.c_stats.value_copies, 1);
+    assert_eq!(attract_report.c_stats.loop_value_copies, 0);
     assert!(matches!(
         attract_eval.result.outcome,
         Outcome::Returned(EvalValue::Array(_))
@@ -360,11 +383,17 @@ fn explicit_path_runs_real_benchmark_functions_and_falls_back_for_programs() {
         assert!(r.emitted_c, "{name}: {r:?}");
         assert!(r.c_stats.direct_calls == 0);
         eprintln!(
-            "pipeline report fannkuch {name}: plan(rc_fallback={} rc_dup={} release={} loop_rc={} pinned={}) materialized(conv={} share={} drop={} observes={} resets={}) C(bytes={} fn_bytes={} alloc={} copy={} share={} drop={} retain={} release={} copy_boundary={} loop_share={} loop_retain={} loop_copy={})",
+            "pipeline report fannkuch {name}: plan(static={} rc_fallback={} rc_dup={} release={} loop_rc={} entry_copy={} share_move={} share_copy={} probe_elided={} static_set={} pinned={}) materialized(conv={} share={} drop={} observes={} resets={}) C(bytes={} fn_bytes={} alloc={} copy={} value_copy={} share={} drop={} retain={} release={} probe={} copy_boundary={} loop_share={} loop_retain={} loop_copy={} loop_value_copy={} loop_probe={})",
+            r.static_ownership,
             r.plan_stats.rc_fallbacks,
             r.plan_ops.rc_dups,
             r.plan_ops.release_ops,
             r.loop_plan_rc_ops,
+            r.plan_ops.static_entry_copies,
+            r.plan_ops.static_share_moves,
+            r.plan_ops.static_share_copies,
+            r.plan_ops.elided_ownership_probes,
+            r.plan_ops.static_sets,
             r.plan_stats.preserved_release_points,
             r.materialization_stats.conversions,
             r.materialization_stats.rc_shares,
@@ -375,14 +404,18 @@ fn explicit_path_runs_real_benchmark_functions_and_falls_back_for_programs() {
             r.c_function_source_bytes,
             r.c_stats.array_allocs,
             r.c_stats.array_copies,
+            r.c_stats.value_copies,
             r.c_stats.array_shares,
             r.c_stats.array_drops,
             r.c_stats.array_retains,
             r.c_stats.array_releases,
+            r.c_stats.ownership_probes,
             r.c_stats.call_boundary_copies,
             r.c_stats.loop_array_shares,
             r.c_stats.loop_array_retains,
             r.c_stats.loop_array_copies,
+            r.c_stats.loop_value_copies,
+            r.c_stats.loop_ownership_probes,
         );
     }
     for name in [
@@ -400,11 +433,17 @@ fn explicit_path_runs_real_benchmark_functions_and_falls_back_for_programs() {
         assert!(r.c_module_source_bytes > r.c_function_source_bytes);
         assert!(r.c_function_source_bytes > 0);
         eprintln!(
-            "pipeline report nbody {name}: plan(rc_fallback={} rc_dup={} release={} loop_rc={}) materialized(conv={} share={} drop={} observes={} resets={}) C(bytes={} fn_bytes={} alloc={} copy={} share={} drop={} retain={} release={} copy_boundary={} loop_share={} loop_retain={} loop_copy={})",
+            "pipeline report nbody {name}: plan(static={} rc_fallback={} rc_dup={} release={} loop_rc={} entry_copy={} share_move={} share_copy={} probe_elided={} static_set={}) materialized(conv={} share={} drop={} observes={} resets={}) C(bytes={} fn_bytes={} alloc={} copy={} value_copy={} share={} drop={} retain={} release={} probe={} copy_boundary={} loop_share={} loop_retain={} loop_copy={} loop_value_copy={} loop_probe={})",
+            r.static_ownership,
             r.plan_stats.rc_fallbacks,
             r.plan_ops.rc_dups,
             r.plan_ops.release_ops,
             r.loop_plan_rc_ops,
+            r.plan_ops.static_entry_copies,
+            r.plan_ops.static_share_moves,
+            r.plan_ops.static_share_copies,
+            r.plan_ops.elided_ownership_probes,
+            r.plan_ops.static_sets,
             r.materialization_stats.conversions,
             r.materialization_stats.rc_shares,
             r.materialization_stats.releases,
@@ -414,14 +453,18 @@ fn explicit_path_runs_real_benchmark_functions_and_falls_back_for_programs() {
             r.c_function_source_bytes,
             r.c_stats.array_allocs,
             r.c_stats.array_copies,
+            r.c_stats.value_copies,
             r.c_stats.array_shares,
             r.c_stats.array_drops,
             r.c_stats.array_retains,
             r.c_stats.array_releases,
+            r.c_stats.ownership_probes,
             r.c_stats.call_boundary_copies,
             r.c_stats.loop_array_shares,
             r.c_stats.loop_array_retains,
             r.c_stats.loop_array_copies,
+            r.c_stats.loop_value_copies,
+            r.c_stats.loop_ownership_probes,
         );
     }
 }
@@ -535,6 +578,10 @@ fn explicit_path_preserves_finalizer_and_with_release_order() {
     assert_eq!(run.report.plan_stats.preserved_release_points, 4);
     // `array_drops` counts array Drop calls; the string Drop is a trace-only no-op.
     assert_eq!(run.report.c_stats.array_drops, 1);
+    assert!(
+        !run.report.static_ownership,
+        "finalizer/with obligations keep the reference-counted path"
+    );
     let source = eval_traced_with_limit(&function, &args, 1000);
     let materialized = prepare_fact_function_checked(&function, &metadata, &options);
     assert_eq!(
@@ -552,7 +599,7 @@ fn explicit_path_preserves_finalizer_and_with_release_order() {
     // The plan interpretation layer keeps the same release/observation sequence.
     let plan = emela_ir::plan::plan_function(&function, &metadata, &options.cost_model)
         .expect("release plan");
-    let interpreted = interpret_plan(&plan, &args);
+    let interpreted = interpret_plan(&plan, &args).expect("plan interprets");
     assert_eq!(
         interpreted.result.trace, source.trace,
         "interpret_plan keeps release/observation order"
@@ -672,28 +719,63 @@ fn explicit_path_loop_plan_rc_ops_counts_nested_loop_blocks_once() {
     let fannkuch = benchmark_core("benchmark/problems/fannkuch-redux/emela");
     let prepared = prepare_core_function(&fannkuch, "run", &options.cost_model);
     let plan = prepared.plan.as_ref().expect("run plan prepared");
-    let mut per_loop_sum = 0u32;
-    let mut union_blocks = std::collections::BTreeSet::new();
+    assert_eq!(prepared.report.loop_plan_rc_ops, 0);
+    assert_eq!(
+        prepared.report.plan_ops.rc_dups + prepared.report.plan_ops.release_ops,
+        0
+    );
+    // The real benchmark plan has no RC/drop ops. Inject one synthetic RcShare into a block
+    // that belongs to two nested natural loops to keep the union-counting regression
+    // non-vacuous: the per-loop sum would count it twice while the union counts it once.
+    let mut loop_blocks: Vec<std::collections::BTreeSet<emela_ir::BlockId>> = Vec::new();
     for (bid, _) in plan.source.blocks.iter() {
         if let Some(blocks) = loop_body_blocks(&plan.source, bid) {
-            per_loop_sum += plan_op_counts_in_blocks(plan, &blocks).rc_or_drop_ops();
-            union_blocks.extend(blocks);
+            loop_blocks.push(blocks.into_iter().collect());
         }
     }
+    let nested = plan
+        .source
+        .blocks
+        .iter()
+        .map(|(bid, _)| bid)
+        .find(|bid| loop_blocks.iter().filter(|body| body.contains(bid)).count() >= 2)
+        .expect("fannkuch run has a block nested inside at least two natural loops");
+    let mut synthetic = plan.clone();
+    let value = synthetic
+        .values
+        .iter()
+        .find(|value| matches!(value.ty, emela_ir::Type::Array(_)))
+        .expect("array value")
+        .value;
+    if let Some(block) = synthetic
+        .blocks
+        .iter_mut()
+        .find(|block| block.block == nested)
+    {
+        block.ops.push(emela_ir::plan::PlanOp::RcShare {
+            source_index: 0,
+            result: None,
+            value,
+        });
+    }
+    let mut per_loop_sum = 0u32;
+    let mut union_blocks = std::collections::BTreeSet::new();
+    for blocks in &loop_blocks {
+        let list: Vec<_> = blocks.iter().copied().collect();
+        per_loop_sum += plan_op_counts_in_blocks(&synthetic, &list).rc_or_drop_ops();
+        union_blocks.extend(blocks.iter().copied());
+    }
     let union_blocks: Vec<_> = union_blocks.into_iter().collect();
-    let expected = plan_op_counts_in_blocks(plan, &union_blocks).rc_or_drop_ops();
+    let expected = plan_op_counts_in_blocks(&synthetic, &union_blocks).rc_or_drop_ops();
+    assert_eq!(expected, 1);
     assert!(
         per_loop_sum > expected,
-        "fannkuch run must have nested loops for this regression to be non-vacuous: \
+        "nested loop block must make the per-loop sum exceed the union count: \
          per-loop sum {per_loop_sum}, union {expected}"
     );
-    assert_eq!(prepared.report.loop_plan_rc_ops, expected);
-    assert_eq!(expected, 6);
-    let total_rc_or_drop = prepared.report.plan_ops.rc_dups + prepared.report.plan_ops.release_ops;
     assert!(
-        prepared.report.loop_plan_rc_ops <= total_rc_or_drop,
-        "loop plan RC/drop ops {} must not exceed total {total_rc_or_drop}",
         prepared.report.loop_plan_rc_ops
+            <= prepared.report.plan_ops.rc_dups + prepared.report.plan_ops.release_ops
     );
 }
 
@@ -794,34 +876,34 @@ fn explicit_path_reports_fallbacks_after_core_lowering() {
     assert!(!prepared.report.materialized && !prepared.report.emitted_c);
     assert!(prepared.plan.is_none() && prepared.materialized.is_none());
 
-    // Materialization: a verified scalar parameter with a Region representation is planned back
-    // to its natural scalar representation, for which no ReprConvert kind exists.
-    let mut materialization_fixture = Function::new("materialization_fallback", Type::Int);
+    // Source-preserving fallback: a verified scalar parameter with a Region representation has no
+    // ReprConvert to the natural scalar representation, so planning keeps the source
+    // representation with Deopt and materialisation and C emission succeed.
+    let mut region_param_fixture = Function::new("source_repr_preserved", Type::Int);
     let mut region_param_facts = facts(Type::Int, Repr::Region);
     region_param_facts.provenance = Provenance::Parameter;
-    let param = materialization_fixture.alloc_value("x", region_param_facts);
-    materialization_fixture.params.push(param);
-    let entry = materialization_fixture.entry;
-    materialization_fixture.blocks[entry].term = Some(Terminator::Return { value: param });
-    verify(&materialization_fixture).expect("materialization fallback fixture verifies");
+    let param = region_param_fixture.alloc_value("x", region_param_facts);
+    region_param_fixture.params.push(param);
+    let entry = region_param_fixture.entry;
+    region_param_fixture.blocks[entry].term = Some(Terminator::Return { value: param });
+    verify(&region_param_fixture).expect("source-preserving representation fixture verifies");
     let prepared = prepare_fact_function(
-        &materialization_fixture,
+        &region_param_fixture,
         &FunctionMetadata::new(),
         &options.cost_model,
     );
-    let fallback = prepared
-        .report
-        .fallback
-        .as_ref()
-        .expect("materialization fixture falls back");
-    assert_eq!(
-        fallback.stage,
-        FactPipelineStage::Materialization,
-        "{fallback}"
+    assert!(
+        prepared.report.fallback.is_none(),
+        "source-preserving representation fixture prepares: {:?}",
+        prepared.report.fallback
     );
-    assert!(fallback.message.contains("conversion"), "{fallback}");
-    assert!(prepared.report.planned && !prepared.report.materialized && !prepared.report.emitted_c);
-    assert!(prepared.plan.is_some() && prepared.materialized.is_none());
+    assert!(prepared.report.planned && prepared.report.materialized && prepared.report.emitted_c);
+    let plan = prepared.plan.as_ref().expect("plan is retained");
+    assert!(matches!(
+        &plan.value(param).expect("parameter plan").strategy,
+        StrategyPlan::Deopt { reason } if reason.code == FallbackCode::PreserveOriginal
+    ));
+    assert!(prepared.materialized.is_some() && prepared.c_module.is_some());
 
     // C emission: the materialised function contains a DirectCall with no MaterializedCall
     // record, which the module verifier refuses before emitting C.

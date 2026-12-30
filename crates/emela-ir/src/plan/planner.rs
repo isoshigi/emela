@@ -536,8 +536,16 @@ fn scan_function(f: &Function) -> ScanResult {
                     u.drops = capped_add(u.drops, 1);
                     u.touch_block(bid);
                 }
-                InstOp::Alias { value } => {
+                InstOp::Alias { value } | InstOp::CopyValue { value } => {
                     touch_read(&mut uses, bid, *value);
+                    if let Some(result) = inst.result {
+                        escape_imp.entry(result).or_default().push(*value);
+                    }
+                }
+                InstOp::Move { value } => {
+                    let u = uses.entry(*value).or_default();
+                    u.mutations = capped_add(u.mutations, 1);
+                    u.touch_block(bid);
                     if let Some(result) = inst.result {
                         escape_imp.entry(result).or_default().push(*value);
                     }
@@ -1561,11 +1569,37 @@ fn natural_shape_repr(ty: &Type, obligations: Obligations) -> Repr {
     }
 }
 
+type ArrayLayoutFacts = FxHashMap<Type, Option<ArrayElementLayout>>;
+
+/// Collects an array element layout per array type from the source value facts. A type whose
+/// values disagree on the layout fact has no unambiguous layout entry, so nested shapes of that
+/// type keep their type-directed default.
+fn collect_array_layout_facts(source: &Function) -> ArrayLayoutFacts {
+    let mut layouts: ArrayLayoutFacts = FxHashMap::default();
+    for (_, data) in source.values.iter() {
+        let Type::Array(_) = &data.facts.ty else {
+            continue;
+        };
+        match layouts.entry(data.facts.ty.clone()) {
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                entry.insert(data.facts.element_layout.clone());
+            }
+            std::collections::hash_map::Entry::Occupied(mut entry) => {
+                if *entry.get() != data.facts.element_layout {
+                    entry.insert(None);
+                }
+            }
+        }
+    }
+    layouts
+}
+
 fn build_shape(
     ty: &Type,
     rules: &[(Type, Obligations)],
     top_repr: Option<Repr>,
     top_release: Option<ShapeRelease>,
+    array_layouts: &ArrayLayoutFacts,
 ) -> ShapePlan {
     let obligations = type_obligations(ty, rules);
     let repr = top_repr.unwrap_or_else(|| natural_shape_repr(ty, obligations));
@@ -1598,7 +1632,7 @@ fn build_shape(
         Type::Record(fields) => {
             let field_shapes: Vec<ShapePlan> = fields
                 .iter()
-                .map(|field| build_shape(field, rules, None, None))
+                .map(|field| build_shape(field, rules, None, None, array_layouts))
                 .collect();
             let child_release = field_shapes
                 .iter()
@@ -1622,7 +1656,7 @@ fn build_shape(
                 .map(|fields| {
                     fields
                         .iter()
-                        .map(|field| build_shape(field, rules, None, None))
+                        .map(|field| build_shape(field, rules, None, None, array_layouts))
                         .collect()
                 })
                 .collect();
@@ -1646,8 +1680,8 @@ fn build_shape(
         }
         Type::Array(elem) => {
             let elem_obligations = type_obligations(elem, rules);
-            let elem_shape = build_shape(elem, rules, None, None);
-            let layout = match &**elem {
+            let elem_shape = build_shape(elem, rules, None, None, array_layouts);
+            let default_layout = match &**elem {
                 Type::Record(field_tys) if elem_obligations.is_pure_data() => {
                     let fields = match &elem_shape {
                         ShapePlan::Record { fields, .. } => {
@@ -1664,6 +1698,12 @@ fn build_shape(
                 }
                 _ => ArrayElementLayout::Word,
             };
+            let layout = array_layouts
+                .get(ty)
+                .and_then(|layout| layout.as_ref())
+                .filter(|layout| array_layout_valid(elem, layout))
+                .cloned()
+                .unwrap_or(default_layout);
             let release = top_release
                 .or(non_pure_release)
                 .unwrap_or(ShapeRelease::ContainsRelease);
@@ -1866,6 +1906,34 @@ fn loop_scope_for(
     Some(loop_info.header)
 }
 
+/// Replaces the value's top-level shape array element layout with its source layout fact when one
+/// is present. A same-representation strategy emits no conversion, and a representation-changing
+/// conversion must preserve the source layout, so the planned shape can never choose a different
+/// array layout than the value's own input fact carries. Nested array shapes use the common source
+/// layout fact of their array type when unambiguous (see `collect_array_layout_facts`).
+fn preserve_input_array_layout(mut shape: ShapePlan, input_facts: &Facts) -> ShapePlan {
+    if let (ShapePlan::Array { layout, .. }, Some(input_layout)) =
+        (&mut shape, input_facts.element_layout.as_ref())
+    {
+        *layout = input_layout.clone();
+    }
+    shape
+}
+
+fn build_decision_shape(
+    ty: &Type,
+    rules: &[(Type, Obligations)],
+    top_repr: Option<Repr>,
+    top_release: Option<ShapeRelease>,
+    input_facts: &Facts,
+    array_layouts: &ArrayLayoutFacts,
+) -> ShapePlan {
+    preserve_input_array_layout(
+        build_shape(ty, rules, top_repr, top_release, array_layouts),
+        input_facts,
+    )
+}
+
 fn planned_repr_for_strategy(
     ty: &Type,
     strategy: &StrategyPlan,
@@ -1896,9 +1964,77 @@ fn planned_repr_for_strategy(
                 _ => Repr::Ref,
             },
             MemoryStrategy::Region(_) => Repr::Region,
+            MemoryStrategy::StaticOwned => match ty {
+                Type::Int | Type::Bool | Type::Float => {
+                    natural_scalar_repr(ty).unwrap_or(Repr::Ref)
+                }
+                Type::Record(_) => Repr::InlineAggregate,
+                _ => Repr::Ref,
+            },
             MemoryStrategy::ReferenceCounted => Repr::Ref,
         },
     }
+}
+
+/// Checks that a representation change can be materialised as a `ReprConvert` with the planned
+/// facts while preserving every fact a conversion must preserve. `introduces_region` marks a
+/// planned scoped region introduced on the conversion result.
+fn repr_conversion_feasible(
+    input_facts: &Facts,
+    planned_repr: Repr,
+    planned_ownership: Option<Ownership>,
+    planned_layout: Option<&ArrayElementLayout>,
+    introduces_region: bool,
+    fresh_allocation: bool,
+) -> bool {
+    // A same-representation plan emits no conversion, so the materialised value keeps its input
+    // facts. It may not introduce a scoped region fact and may not change the array element
+    // layout fact; ownership proofs such as Borrowed or derived Unique remain plan records.
+    if planned_repr == input_facts.repr {
+        return !introduces_region && planned_layout == input_facts.element_layout.as_ref();
+    }
+    if conversion_kind(input_facts.repr, planned_repr).is_none() {
+        return false;
+    }
+    if planned_ownership != input_facts.ownership
+        || planned_layout != input_facts.element_layout.as_ref()
+    {
+        return false;
+    }
+    if (introduces_region || input_facts.region.is_some())
+        && planned_ownership != Some(Ownership::Unique)
+    {
+        return false;
+    }
+    if introduces_region
+        && (input_facts.region.is_some()
+            || input_facts.ownership != Some(Ownership::Unique)
+            || !fresh_allocation)
+    {
+        return false;
+    }
+    true
+}
+
+fn planned_conversion_feasible(
+    input_facts: &Facts,
+    planned_facts: &Facts,
+    fresh_allocation: bool,
+) -> bool {
+    if let (Some(old), Some(new)) = (input_facts.region, planned_facts.region)
+        && old != new
+    {
+        return false;
+    }
+    let introduces_region = input_facts.region.is_none() && planned_facts.region.is_some();
+    repr_conversion_feasible(
+        input_facts,
+        planned_facts.repr,
+        planned_facts.ownership,
+        planned_facts.element_layout.as_ref(),
+        introduces_region,
+        fresh_allocation,
+    )
 }
 
 fn rc_cost(constraints: &ValueConstraints, model: &CostModel) -> u32 {
@@ -1943,6 +2079,7 @@ fn decide_strategy(
     source: &mut Function,
     regions: &mut Vec<PlanRegion>,
     model: &CostModel,
+    array_layouts: &ArrayLayoutFacts,
 ) -> (StrategyPlan, ShapePlan, SmolStr) {
     let obligations = constraints.obligations;
     if obligations.unknown {
@@ -1953,11 +2090,13 @@ fn decide_strategy(
         let strategy = StrategyPlan::Deopt {
             reason: reason.clone(),
         };
-        let shape = build_shape(
+        let shape = build_decision_shape(
             ty,
             &metadata.type_obligations,
             Some(input_facts.repr),
             Some(ShapeRelease::Deopt),
+            input_facts,
+            array_layouts,
         );
         return (strategy, shape, SmolStr::from("unknown-obligation-deopt"));
     }
@@ -1969,11 +2108,13 @@ fn decide_strategy(
         let strategy = StrategyPlan::Deopt {
             reason: reason.clone(),
         };
-        let shape = build_shape(
+        let shape = build_decision_shape(
             ty,
             &metadata.type_obligations,
             Some(input_facts.repr),
             Some(ShapeRelease::Deopt),
+            input_facts,
+            array_layouts,
         );
         return (strategy, shape, SmolStr::from("host-boundary-deopt"));
     }
@@ -1983,11 +2124,13 @@ fn decide_strategy(
             "value has an untracked representation",
         );
         let strategy = StrategyPlan::Deopt { reason };
-        let shape = build_shape(
+        let shape = build_decision_shape(
             ty,
             &metadata.type_obligations,
             Some(input_facts.repr),
             Some(ShapeRelease::Deopt),
+            input_facts,
+            array_layouts,
         );
         return (strategy, shape, SmolStr::from("untracked-deopt"));
     }
@@ -2011,11 +2154,13 @@ fn decide_strategy(
             },
             Some(input_facts.repr),
         );
-        let shape = build_shape(
+        let shape = build_decision_shape(
             ty,
             &metadata.type_obligations,
             Some(planned_repr),
             Some(ShapeRelease::ReferenceCounted),
+            input_facts,
+            array_layouts,
         );
         let strategy = StrategyPlan::RcFallback {
             reason,
@@ -2039,11 +2184,13 @@ fn decide_strategy(
             let strategy = StrategyPlan::Deopt {
                 reason: reason.clone(),
             };
-            let shape = build_shape(
+            let shape = build_decision_shape(
                 ty,
                 &metadata.type_obligations,
                 Some(input_facts.repr),
                 Some(ShapeRelease::Deopt),
+                input_facts,
+                array_layouts,
             );
             return (
                 strategy,
@@ -2053,11 +2200,13 @@ fn decide_strategy(
         }
         if is_scalar_type(ty) {
             let planned_repr = natural_scalar_repr(ty).unwrap();
-            let shape = build_shape(
+            let shape = build_decision_shape(
                 ty,
                 &metadata.type_obligations,
                 Some(planned_repr),
                 Some(ShapeRelease::NoDrop),
+                input_facts,
+                array_layouts,
             );
             let strategy = StrategyPlan::Selected {
                 strategy: MemoryStrategy::Stack,
@@ -2076,11 +2225,13 @@ fn decide_strategy(
         if matches!(planned_repr, Repr::Ref | Repr::Box) && matches!(ty, Type::Sum(_)) {
             // keep the source reference representation for a sum
         }
-        let shape = build_shape(
+        let shape = build_decision_shape(
             ty,
             &metadata.type_obligations,
             Some(planned_repr),
             Some(ShapeRelease::NoDrop),
+            input_facts,
+            array_layouts,
         );
         let strategy = StrategyPlan::Selected {
             strategy: if matches!(ty, Type::Record(_)) || matches!(ty, Type::Sum(_)) {
@@ -2152,7 +2303,7 @@ fn decide_strategy(
         } else {
             ShapeRelease::ReferenceCounted
         };
-        let shape = build_shape(
+        let shape = build_decision_shape(
             ty,
             &metadata.type_obligations,
             Some(planned_repr_for_strategy(
@@ -2161,6 +2312,8 @@ fn decide_strategy(
                 Some(input_facts.repr),
             )),
             Some(top_release),
+            input_facts,
+            array_layouts,
         );
         return if strategy.is_deopt() {
             (strategy, shape, SmolStr::from("unsafe-constraint-deopt"))
@@ -2176,11 +2329,13 @@ fn decide_strategy(
     // Pure heap-carrying values: evaluate all safe candidates and select by cost.
     let metadata_rules = &metadata.type_obligations;
     let mut candidates: Vec<Candidate> = Vec::new();
-    let heap_shape_base = build_shape(
+    let heap_shape_base = build_decision_shape(
         ty,
         metadata_rules,
         Some(natural_shape_repr(ty, obligations)),
         None,
+        input_facts,
+        array_layouts,
     );
     let leaf_cost = cost_for_shape(&heap_shape_base).max(1);
 
@@ -2194,11 +2349,13 @@ fn decide_strategy(
             && input_facts.repr == Repr::InlineAggregate
         {
             let planned_repr = Repr::InlineAggregate;
-            let shape = build_shape(
+            let shape = build_decision_shape(
                 ty,
                 metadata_rules,
                 Some(planned_repr),
                 Some(ShapeRelease::ContainsRelease),
+                input_facts,
+                array_layouts,
             );
             let strategy = StrategyPlan::Selected {
                 strategy: MemoryStrategy::Inline,
@@ -2230,11 +2387,13 @@ fn decide_strategy(
         let strategy = StrategyPlan::Deopt {
             reason: reason.clone(),
         };
-        let shape = build_shape(
+        let shape = build_decision_shape(
             ty,
             metadata_rules,
             Some(input_facts.repr),
             Some(ShapeRelease::Deopt),
+            input_facts,
+            array_layouts,
         );
         return (strategy, shape, SmolStr::from("record-heap-deopt"));
     }
@@ -2330,10 +2489,53 @@ fn decide_strategy(
         }
     }
 
-    if !candidates.is_empty() {
-        candidates.sort_by_key(|a| (a.cost, a.strategy.key()));
+    candidates.sort_by_key(|a| (a.cost, a.strategy.key()));
+    while !candidates.is_empty() {
         let chosen = candidates.remove(0);
         let chosen_strategy = chosen.strategy;
+        let introduces_region = matches!(
+            chosen_strategy,
+            CandidateStrategy::RegionLoop(_) | CandidateStrategy::RegionFunction
+        );
+        let planned_ownership = match chosen_strategy {
+            CandidateStrategy::Borrowed => Some(Ownership::Borrowed),
+            CandidateStrategy::Unique => Some(Ownership::Unique),
+            CandidateStrategy::RegionLoop(_) | CandidateStrategy::RegionFunction => {
+                input_facts.ownership
+            }
+        };
+        let top_release = match chosen_strategy {
+            CandidateStrategy::Borrowed => ShapeRelease::NoDrop,
+            CandidateStrategy::Unique => unique_shape_release,
+            CandidateStrategy::RegionLoop(_) | CandidateStrategy::RegionFunction => {
+                ShapeRelease::RegionBulk
+            }
+        };
+        if introduces_region
+            && (input_facts.region.is_some()
+                || input_facts.ownership != Some(Ownership::Unique)
+                || !constraints.fresh_allocation)
+        {
+            continue;
+        }
+        let shape = build_decision_shape(
+            ty,
+            metadata_rules,
+            Some(chosen.planned_repr),
+            Some(top_release),
+            input_facts,
+            array_layouts,
+        );
+        if !repr_conversion_feasible(
+            input_facts,
+            chosen.planned_repr,
+            planned_ownership,
+            shape.array_layout().as_ref(),
+            introduces_region,
+            constraints.fresh_allocation,
+        ) {
+            continue;
+        }
         let memory_strategy = match chosen_strategy {
             CandidateStrategy::Borrowed => MemoryStrategy::Borrowed,
             CandidateStrategy::Unique => MemoryStrategy::Unique,
@@ -2344,19 +2546,6 @@ fn decide_strategy(
                 MemoryStrategy::Region(ensure_function_region(source, regions))
             }
         };
-        let top_release = match chosen_strategy {
-            CandidateStrategy::Borrowed => ShapeRelease::NoDrop,
-            CandidateStrategy::Unique => unique_shape_release,
-            CandidateStrategy::RegionLoop(_) | CandidateStrategy::RegionFunction => {
-                ShapeRelease::RegionBulk
-            }
-        };
-        let shape = build_shape(
-            ty,
-            metadata_rules,
-            Some(chosen.planned_repr),
-            Some(top_release),
-        );
         let cost = chosen.cost + shape.leaf_count().saturating_sub(1).min(2);
         let strategy = StrategyPlan::Selected {
             strategy: memory_strategy,
@@ -2410,7 +2599,7 @@ fn decide_strategy(
             reason: reason.clone(),
             cost: rc_cost(constraints, model) + leaf_cost,
         };
-        let shape = build_shape(
+        let shape = build_decision_shape(
             ty,
             metadata_rules,
             Some(planned_repr_for_strategy(
@@ -2419,15 +2608,19 @@ fn decide_strategy(
                 Some(input_facts.repr),
             )),
             Some(ShapeRelease::ReferenceCounted),
+            input_facts,
+            array_layouts,
         );
         (strategy, shape, SmolStr::from("pure-data-rc-fallback"))
     } else {
         let strategy = StrategyPlan::Deopt { reason };
-        let shape = build_shape(
+        let shape = build_decision_shape(
             ty,
             metadata_rules,
             Some(input_facts.repr),
             Some(ShapeRelease::Deopt),
+            input_facts,
+            array_layouts,
         );
         (strategy, shape, SmolStr::from("pure-data-deopt"))
     }
@@ -2616,6 +2809,7 @@ fn planned_facts_for(
                 }
                 MemoryStrategy::Stack
                 | MemoryStrategy::Inline
+                | MemoryStrategy::StaticOwned
                 | MemoryStrategy::ReferenceCounted => {}
             }
             planned
@@ -2648,6 +2842,10 @@ fn strategy_fallback(
                 MemoryStrategy::Stack | MemoryStrategy::Inline => (
                     FallbackCode::ShapeNotInline,
                     "if the inline value shape proof does not hold, keep the original IR",
+                ),
+                MemoryStrategy::StaticOwned => (
+                    FallbackCode::ProofUnavailable,
+                    "if the static ownership proof does not hold, keep the original IR",
                 ),
                 MemoryStrategy::ReferenceCounted => (
                     FallbackCode::ReleaseRequired,
@@ -2700,17 +2898,35 @@ fn detect_guard_purpose(cond: ValueId, defs: &FxHashMap<ValueId, PendingDef>) ->
     }
 }
 
+fn type_has_managed_heap_static(ty: &Type) -> bool {
+    match ty {
+        Type::Array(_) => true,
+        Type::Record(fields) => fields.iter().any(type_has_managed_heap_static),
+        Type::Sum(variants) => variants
+            .iter()
+            .any(|fields| fields.iter().any(type_has_managed_heap_static)),
+        Type::Int | Type::Bool | Type::Float | Type::String | Type::Error => false,
+    }
+}
+
 fn plan_function_core(
     index: usize,
     input: &FunctionInput,
     analysis: &FunctionAnalysis,
     model: &CostModel,
+    allow_static: bool,
 ) -> Result<PlanFunction, PlanError> {
     let source_input = &input.function;
     let cfg = Cfg::new(source_input);
     let mut source = source_input.clone();
     let mut regions = inherited_regions(&source);
+    let static_analysis = if allow_static {
+        super::ownership::plan_static_ownership(source_input, &input.metadata, analysis)
+    } else {
+        None
+    };
     let defs = &analysis.defs;
+    let array_layouts = collect_array_layout_facts(source_input);
     let mut pending_by_value: Vec<Option<PendingValue>> = vec![None; source_input.values.len()];
     for (value, data) in source_input.values.iter() {
         let ty = data.facts.ty.clone();
@@ -2720,21 +2936,85 @@ fn plan_function_core(
         let def = defs.get(&value);
         let def_block = def.map(|d| d.block);
         let is_instruction_result = def.is_some();
-        let (strategy, shape, rule) = decide_strategy(
-            &ty,
-            &input_facts,
-            &constraints,
-            &analysis.constraints,
-            &input.metadata,
-            def_block,
-            is_instruction_result,
-            &uses,
-            &cfg,
-            &mut source,
-            &mut regions,
-            model,
-        );
-        let planned_facts = planned_facts_for(&input_facts, &ty, &strategy, &shape);
+        let static_managed = static_analysis
+            .as_ref()
+            .is_some_and(|_analysis| type_has_managed_heap_static(&ty));
+        let (strategy, shape, rule, mut planned_facts) = if static_managed {
+            let static_analysis = static_analysis.as_ref().expect("static analysis present");
+            let owned = static_analysis.plan.statically_owned.contains(&value);
+            let shape = build_decision_shape(
+                &ty,
+                &input.metadata.type_obligations,
+                Some(input_facts.repr),
+                Some(ShapeRelease::NoDrop),
+                &input_facts,
+                &array_layouts,
+            );
+            let rule = if owned {
+                SmolStr::from("static-pure-data-owned")
+            } else {
+                SmolStr::from("static-pure-data-view")
+            };
+            let strategy = StrategyPlan::Selected {
+                strategy: MemoryStrategy::StaticOwned,
+                cost: if owned {
+                    model.unique_value
+                } else {
+                    model.borrow_value
+                },
+                rule: rule.clone(),
+            };
+            let mut planned_facts = input_facts.clone();
+            if owned {
+                planned_facts.ownership = Some(Ownership::Unique);
+            }
+            (strategy, shape, rule, planned_facts)
+        } else {
+            let (mut strategy, mut shape, mut rule) = decide_strategy(
+                &ty,
+                &input_facts,
+                &constraints,
+                &analysis.constraints,
+                &input.metadata,
+                def_block,
+                is_instruction_result,
+                &uses,
+                &cfg,
+                &mut source,
+                &mut regions,
+                model,
+                &array_layouts,
+            );
+            let mut planned_facts = planned_facts_for(&input_facts, &ty, &strategy, &shape);
+            if !matches!(strategy, StrategyPlan::Deopt { .. })
+                && !planned_conversion_feasible(
+                    &input_facts,
+                    &planned_facts,
+                    constraints.fresh_allocation,
+                )
+            {
+                // A representation conversion cannot change ownership, region introduction
+                // eligibility or the other preserved facts. Keep the source representation and
+                // facts instead of selecting a strategy whose conversion would be rejected.
+                let reason = FallbackReason::new(
+                    FallbackCode::PreserveOriginal,
+                    "source representation has no conversion preserving the planned facts",
+                );
+                strategy = StrategyPlan::Deopt { reason };
+                shape = build_decision_shape(
+                    &ty,
+                    &input.metadata.type_obligations,
+                    Some(input_facts.repr),
+                    Some(ShapeRelease::Deopt),
+                    &input_facts,
+                    &array_layouts,
+                );
+                planned_facts = planned_facts_for(&input_facts, &ty, &strategy, &shape);
+                rule = SmolStr::from("representation-preserve-deopt");
+            }
+            (strategy, shape, rule, planned_facts)
+        };
+        let _ = &mut planned_facts;
         let transitions = build_transitions(&input_facts, &planned_facts, &rule, value);
         let aggregate = decide_aggregate(&ty, &constraints, def, model);
         let release = match &strategy {
@@ -2758,6 +3038,11 @@ fn plan_function_core(
                 MemoryStrategy::Unique => ReleasePlan::NoReleaseNeeded {
                     reason: SmolStr::from(
                         "unique ownership transfers at the boundary or has no local drop",
+                    ),
+                },
+                MemoryStrategy::StaticOwned => ReleasePlan::NoReleaseNeeded {
+                    reason: SmolStr::from(
+                        "static pure-data ownership needs no per-value reference-counted release",
                     ),
                 },
                 MemoryStrategy::ReferenceCounted => ReleasePlan::Explicit {
@@ -2821,6 +3106,13 @@ fn plan_function_core(
                                             ReleaseObligation::UniqueStorage,
                                             true,
                                             SmolStr::from("unique owner release retained"),
+                                        ),
+                                        MemoryStrategy::StaticOwned => (
+                                            ReleaseObligation::PureStorage,
+                                            false,
+                                            SmolStr::from(
+                                                "static pure-data drop elided: storage is managed by the static ownership plan",
+                                            ),
                                         ),
                                         MemoryStrategy::Region(_) => (
                                             ReleaseObligation::RegionBulk,
@@ -2903,6 +3195,20 @@ fn plan_function_core(
                 FallbackCode::GuardNotProven,
                 "source guard fail branch is the explicit fallback path",
             ));
+            let resolution = static_analysis
+                .as_ref()
+                .and_then(|analysis| {
+                    analysis
+                        .plan
+                        .probe_decisions
+                        .iter()
+                        .find(|decision| decision.block == bid && decision.probe == *cond)
+                })
+                .map(|decision| match decision.resolution {
+                    StaticProbeResolution::AlwaysPass => GuardResolution::AlwaysPass,
+                    StaticProbeResolution::AlwaysFail => GuardResolution::AlwaysFail,
+                })
+                .unwrap_or(GuardResolution::Runtime);
             guards.push(PlanGuard {
                 id,
                 block: bid,
@@ -2912,6 +3218,7 @@ fn plan_function_core(
                 purpose,
                 fallback: Some(fallback),
                 reason: SmolStr::from("source guard with explicit pass and fail branches"),
+                resolution,
             });
             guard_by_cond.insert(*cond, id);
         }
@@ -2979,6 +3286,11 @@ fn plan_function_core(
                         reason: SmolStr::from("pure-data value needs no per-value release"),
                     }
                 }
+                MemoryStrategy::StaticOwned => ReleasePlan::NoReleaseNeeded {
+                    reason: SmolStr::from(
+                        "static pure-data ownership elides every per-value release",
+                    ),
+                },
                 MemoryStrategy::Unique => {
                     if drop_sites.is_empty() {
                         ReleasePlan::NoReleaseNeeded {
@@ -3027,6 +3339,13 @@ fn plan_function_core(
     let mut plan_blocks = Vec::new();
     for (bid, block) in source_input.blocks.iter() {
         let mut ops = Vec::new();
+        if bid == source_input.entry
+            && let Some(static_analysis) = static_analysis.as_ref()
+        {
+            for &param in &static_analysis.plan.entry_copies {
+                ops.push(PlanOp::StaticEntryCopy { param });
+            }
+        }
         let mut loop_regions: Vec<RegionId> = regions
             .iter()
             .filter(|region| {
@@ -3073,45 +3392,108 @@ fn plan_function_core(
                         });
                     }
                 }
-                InstOp::Share { value } => {
-                    let result = inst.result;
-                    let source_non_owning = pending_by_value[value_index(*value)]
-                        .as_ref()
-                        .map(|pv| {
-                            matches!(
-                                pv.strategy,
-                                StrategyPlan::Selected {
-                                    strategy: MemoryStrategy::Borrowed | MemoryStrategy::Region(_),
-                                    ..
-                                }
-                            ) && !pv.constraints.ownership_observable
-                        })
-                        .unwrap_or(false);
-                    let result_borrowed = result
-                        .and_then(|v| pending_by_value[value_index(v)].as_ref())
-                        .map(|pv| {
-                            matches!(
-                                pv.strategy,
-                                StrategyPlan::Selected {
-                                    strategy: MemoryStrategy::Borrowed,
-                                    ..
-                                }
-                            ) && !pv.constraints.ownership_observable
-                        })
-                        .unwrap_or(false);
-                    let alias_safe = source_non_owning && result_borrowed;
-                    if !alias_safe {
-                        ops.push(PlanOp::RcShare {
+                InstOp::OwnershipUnique { value } => {
+                    let resolved = static_analysis.as_ref().is_some_and(|analysis| {
+                        analysis
+                            .plan
+                            .probe_decisions
+                            .iter()
+                            .any(|decision| decision.probe == inst.result.unwrap_or(*value))
+                    });
+                    if resolved && inst.result.is_some() {
+                        ops.push(PlanOp::ElideOwnershipProbe {
                             source_index: inst_index,
-                            result,
-                            value: *value,
+                            result: inst.result,
                         });
                     } else {
-                        ops.push(PlanOp::Alias {
+                        ops.push(PlanOp::Source {
                             source_index: inst_index,
-                            result,
-                            value: *value,
+                            result: inst.result,
+                            op: inst.op.clone(),
                         });
+                    }
+                }
+                InstOp::ArraySetUnique {
+                    array,
+                    index,
+                    value,
+                    bounds_guard,
+                    unique_guard: Some(guard),
+                } if static_analysis.as_ref().is_some_and(|analysis| {
+                    analysis.plan.probe_decisions.iter().any(|decision| {
+                        decision.probe == *guard
+                            && decision.resolution == StaticProbeResolution::AlwaysPass
+                    })
+                }) =>
+                {
+                    ops.push(PlanOp::StaticSetUnique {
+                        source_index: inst_index,
+                        result: inst.result,
+                        array: *array,
+                        index: *index,
+                        value: *value,
+                        bounds_guard: *bounds_guard,
+                    });
+                }
+                InstOp::Share { value } => {
+                    if let Some(decision) = static_analysis.as_ref().and_then(|analysis| {
+                        analysis.plan.share_decisions.iter().find(|decision| {
+                            decision.block == bid && decision.inst_index == inst_index
+                        })
+                    }) {
+                        match decision.mode {
+                            StaticShareMode::Move => ops.push(PlanOp::StaticShareMove {
+                                source_index: inst_index,
+                                result: inst.result,
+                                value: *value,
+                            }),
+                            StaticShareMode::Copy => ops.push(PlanOp::StaticShareCopy {
+                                source_index: inst_index,
+                                result: inst.result,
+                                value: *value,
+                            }),
+                        }
+                    } else {
+                        let result = inst.result;
+                        let source_non_owning = pending_by_value[value_index(*value)]
+                            .as_ref()
+                            .map(|pv| {
+                                matches!(
+                                    pv.strategy,
+                                    StrategyPlan::Selected {
+                                        strategy: MemoryStrategy::Borrowed
+                                            | MemoryStrategy::Region(_),
+                                        ..
+                                    }
+                                ) && !pv.constraints.ownership_observable
+                            })
+                            .unwrap_or(false);
+                        let result_borrowed = result
+                            .and_then(|v| pending_by_value[value_index(v)].as_ref())
+                            .map(|pv| {
+                                matches!(
+                                    pv.strategy,
+                                    StrategyPlan::Selected {
+                                        strategy: MemoryStrategy::Borrowed,
+                                        ..
+                                    }
+                                ) && !pv.constraints.ownership_observable
+                            })
+                            .unwrap_or(false);
+                        let alias_safe = source_non_owning && result_borrowed;
+                        if !alias_safe {
+                            ops.push(PlanOp::RcShare {
+                                source_index: inst_index,
+                                result,
+                                value: *value,
+                            });
+                        } else {
+                            ops.push(PlanOp::Alias {
+                                source_index: inst_index,
+                                result,
+                                value: *value,
+                            });
+                        }
                     }
                 }
                 _ => ops.push(PlanOp::Source {
@@ -3245,6 +3627,7 @@ fn plan_function_core(
         blocks: plan_blocks,
         decision_log,
         function_constraints,
+        static_ownership: static_analysis.map(|analysis| analysis.plan),
         stats: PlanStats::default(),
     };
     recompute_function_stats(&mut plan);
@@ -3313,12 +3696,13 @@ fn convention_fallback_for_strategy(
                 FallbackCode::RegionLifetime,
                 "if region lifetime proof does not hold, keep original convention",
             ))),
-            MemoryStrategy::Stack | MemoryStrategy::Inline | MemoryStrategy::ReferenceCounted => {
-                Some(FallbackPlan::deopt(FallbackReason::new(
-                    FallbackCode::ProofUnavailable,
-                    "if value convention proof does not hold, keep original convention",
-                )))
-            }
+            MemoryStrategy::Stack
+            | MemoryStrategy::Inline
+            | MemoryStrategy::StaticOwned
+            | MemoryStrategy::ReferenceCounted => Some(FallbackPlan::deopt(FallbackReason::new(
+                FallbackCode::ProofUnavailable,
+                "if value convention proof does not hold, keep original convention",
+            ))),
         },
     }
 }
@@ -4676,7 +5060,13 @@ fn recompute_function_stats(plan: &mut PlanFunction) {
                 PlanOp::Release { .. } => stats.rc_drop_ops += 1,
                 PlanOp::ElideDrop { .. } => stats.elided_drops += 1,
                 PlanOp::RegionReset { .. } => stats.region_reset_ops += 1,
-                PlanOp::Source { .. } | PlanOp::Observe { .. } => {}
+                PlanOp::StaticEntryCopy { .. }
+                | PlanOp::StaticShareMove { .. }
+                | PlanOp::StaticShareCopy { .. }
+                | PlanOp::ElideOwnershipProbe { .. }
+                | PlanOp::StaticSetUnique { .. }
+                | PlanOp::Source { .. }
+                | PlanOp::Observe { .. } => {}
             }
         }
     }
@@ -4688,6 +5078,7 @@ fn recompute_function_stats(plan: &mut PlanFunction) {
                 MemoryStrategy::Borrowed => stats.borrowed_values += 1,
                 MemoryStrategy::Unique => stats.unique_values += 1,
                 MemoryStrategy::Region(_) => stats.region_values += 1,
+                MemoryStrategy::StaticOwned => stats.static_owned_values += 1,
                 MemoryStrategy::ReferenceCounted => stats.reference_counted_values += 1,
             },
             StrategyPlan::RcFallback { .. } => {
@@ -4735,11 +5126,16 @@ pub fn plan_module(input: &PlanInput, model: &CostModel) -> Result<PlanModule, P
     let derived_calls = analysis.derived_calls;
     let mut plans = Vec::with_capacity(input.functions.len());
     for (index, function_input) in input.functions.iter().enumerate() {
+        let allow_static = input
+            .calls
+            .iter()
+            .all(|call| call.caller != index && call.callee != index);
         plans.push(plan_function_core(
             index,
             function_input,
             &analyses[index],
             model,
+            allow_static,
         )?);
     }
     // Give a callee a function region for region transfer when a direct caller can pass a

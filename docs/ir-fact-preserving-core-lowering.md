@@ -4,7 +4,11 @@ Status: implemented as a separate lowering slice in `crates/emela-ir/src/from_co
 unit-tested in `crates/emela-ir/tests/from_core.rs`, and differentially tested in
 `crates/emela-driver/tests/ir_fact_core_lowering.rs`. It is not wired into the existing
 Core/LIR/codegen pipeline; the reasons and the remaining integration steps are in
-[§7](#7-remaining-gaps-and-pipeline-status).
+[§7](#7-remaining-gaps-and-pipeline-status). The separate Plan IR layer now derives a static
+pure-data ownership plan for the real lowered hot functions with array-mutation loops and
+removes their loop RC/drop/ownership-probe operations through explicit copies/moves in the
+explicit Plan-to-C path; the source lowering and reference-evaluator counts in this record are
+unchanged and remain the source-level baseline.
 
 This record covers the second vertical slice after the vocabulary and hot-loop models in
 [`ir-fact-preserving-hot-loops.md`](ir-fact-preserving-hot-loops.md): monomorphic Core IR from
@@ -306,10 +310,14 @@ Core/LIR/codegen path and its observable output are unchanged. The reasons are c
   back to the existing native compiler for unsupported whole-program entries. Neither is wired
   into the default `emela-core`/`emela-lir`/codegen pipeline, and no default-behaviour env hook or
   default replacement was added.
-- This slice deliberately does not perform fact-producing analyses or guard removal. The next
-  steps are range/size/loop-invariant proof production, `ArrayGetProven` conversion with
-  translation validation, ownership/`Drop` balancing (including aggregate destruction that
-  releases nested array references), and then gradual pipeline integration with differential
+- This slice deliberately does not perform fact-producing analyses or guard removal. The Plan
+  layer (`crates/emela-ir/src/plan/ownership.rs`) now proves static pure-data ownership for the
+  real lowered hot functions with loops, replacing their generated `Share`/COW probes and
+  reference-counted fallbacks with explicit entry/snapshot copies, static COW-arm resolution and
+  a `static_pure_data` Low SSA/C mode with no loop RC/drop/retain/release/share/probe
+  operations. The next steps are bounds/range/size proof production, `ArrayGetProven` conversion
+  with translation validation, copy hoisting/minimization, aggregate destruction / `Drop`
+  balancing for non-static paths, and gradual default pipeline integration with differential
   checks against the existing compiler on the full benchmark suite.
 - The residual measurement tooling (`benchmark/ir-measurement/`) already collects real Core/LIR
   evidence and is described in

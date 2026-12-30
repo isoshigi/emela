@@ -217,6 +217,9 @@ bool emela_low_array_get(em_low_ctx *ctx, em_low_array *array, int32_t index, si
 unsigned char *emela_low_array_set_unique_slot(em_low_ctx *ctx, em_low_array *array,
                                                int32_t index, size_t elem_size,
                                                int32_t elem_mode);
+unsigned char *emela_low_array_set_static_slot(em_low_ctx *ctx, em_low_array *array,
+                                               int32_t index, size_t elem_size,
+                                               int32_t elem_mode);
 em_low_array *emela_low_array_copy_checked(em_low_ctx *ctx, em_low_array *array, int32_t index,
                                            size_t elem_size, int32_t elem_mode);
 uint64_t emela_low_region_frame_new(em_low_ctx *ctx);

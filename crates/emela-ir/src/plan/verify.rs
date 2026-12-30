@@ -75,6 +75,7 @@ impl<'a> Verifier<'a> {
     fn run(mut self) -> Vec<PlanVerifyError> {
         self.check_structure();
         self.check_constraints_provenance();
+        self.check_static_ownership();
         self.check_regions();
         self.check_region_resets();
         self.check_values();
@@ -1244,6 +1245,325 @@ impl<'a> Verifier<'a> {
         }
     }
 
+    fn check_static_ownership(&mut self) {
+        if self.plan.static_ownership.is_some() {
+            let constraints = self.plan.function_constraints;
+            if constraints.call_may_fail != ConstraintState::Known(false)
+                || constraints.call_may_suspend != ConstraintState::Known(false)
+                || constraints.call_host_interaction
+                || constraints.call_has_with_release
+            {
+                self.error(
+                    "static ownership",
+                    PlanErrorKind::UnjustifiedDecision,
+                    "static ownership is not eligible for a function with direct call constraints",
+                );
+            }
+        }
+        let input = PlanInput {
+            functions: vec![FunctionInput::with_metadata(
+                self.plan.source.clone(),
+                self.plan.function_metadata.clone(),
+            )],
+            calls: Vec::new(),
+        };
+        let analysis = match analyze_input(&input) {
+            Ok(analysis) => analysis,
+            Err(error) => {
+                self.error(
+                    "source analysis",
+                    PlanErrorKind::ConstraintMismatch,
+                    format!("static ownership source analysis failed: {error}"),
+                );
+                return;
+            }
+        };
+        let expected = super::ownership::plan_static_ownership(
+            &self.plan.source,
+            &self.plan.function_metadata,
+            &analysis.analyses[0],
+        )
+        .map(|analysis| analysis.plan);
+        match (&self.plan.static_ownership, expected) {
+            (None, _) => {
+                for guard in &self.plan.guards {
+                    if guard.resolution != GuardResolution::Runtime {
+                        self.error(
+                            format!("guard#{}", guard.id),
+                            PlanErrorKind::InvalidOperation,
+                            "guard resolution requires a recorded static ownership plan",
+                        );
+                    }
+                }
+                for planned in &self.plan.values {
+                    if matches!(
+                        planned.strategy,
+                        StrategyPlan::Selected {
+                            strategy: MemoryStrategy::StaticOwned,
+                            ..
+                        }
+                    ) {
+                        self.error(
+                            format!("%{}", value_index(planned.value)),
+                            PlanErrorKind::UnjustifiedDecision,
+                            "static-owned strategy requires a recorded static ownership plan",
+                        );
+                    }
+                }
+            }
+            (Some(_), None) => {
+                self.error(
+                    "static ownership",
+                    PlanErrorKind::UnjustifiedDecision,
+                    "recorded static ownership plan is not justified by the source function",
+                );
+            }
+            (Some(recorded), Some(expected)) => {
+                if recorded != &expected {
+                    self.error(
+                        "static ownership",
+                        PlanErrorKind::UnjustifiedDecision,
+                        "recorded static ownership plan disagrees with the re-derived analysis",
+                    );
+                }
+                for guard in &self.plan.guards {
+                    let expected_resolution = expected
+                        .probe_decisions
+                        .iter()
+                        .find(|decision| {
+                            decision.block == guard.block && decision.probe == guard.cond
+                        })
+                        .map(|decision| match decision.resolution {
+                            StaticProbeResolution::AlwaysPass => GuardResolution::AlwaysPass,
+                            StaticProbeResolution::AlwaysFail => GuardResolution::AlwaysFail,
+                        })
+                        .unwrap_or(GuardResolution::Runtime);
+                    if guard.resolution != expected_resolution {
+                        self.error(
+                            format!("guard#{}", guard.id),
+                            PlanErrorKind::InvalidOperation,
+                            "guard resolution disagrees with the static ownership plan",
+                        );
+                    }
+                }
+                for entry in &self.plan.blocks {
+                    for op in &entry.ops {
+                        match op {
+                            PlanOp::RcShare { .. } => self.error(
+                                format!("block#{}", block_index(entry.block)),
+                                PlanErrorKind::UnsoundDropDecision,
+                                "static ownership plan may not keep a reference-counted Share",
+                            ),
+                            PlanOp::Release { .. } => self.error(
+                                format!("block#{}", block_index(entry.block)),
+                                PlanErrorKind::UnsoundDropDecision,
+                                "static ownership plan may not keep a reference-counted release",
+                            ),
+                            PlanOp::Alias { .. } => self.error(
+                                format!("block#{}", block_index(entry.block)),
+                                PlanErrorKind::InvalidOperation,
+                                "static ownership plan resolves Shares explicitly, not through an unsupported Alias",
+                            ),
+                            PlanOp::RegionReset { .. } => self.error(
+                                format!("block#{}", block_index(entry.block)),
+                                PlanErrorKind::InvalidOperation,
+                                "static ownership plan may not keep a region reset",
+                            ),
+                            PlanOp::Observe { .. } => self.error(
+                                format!("block#{}", block_index(entry.block)),
+                                PlanErrorKind::InvalidOperation,
+                                "static ownership plan may not keep an observation event",
+                            ),
+                            _ => {}
+                        }
+                    }
+                }
+                let mut entry_ops: Vec<ValueId> = Vec::new();
+                for block in &self.plan.blocks {
+                    for op in &block.ops {
+                        if let PlanOp::StaticEntryCopy { param } = op {
+                            if block.block != self.plan.source.entry {
+                                self.error(
+                                    format!("block#{}", block_index(block.block)),
+                                    PlanErrorKind::InvalidOperation,
+                                    "static entry copies must be emitted in the entry block",
+                                );
+                            }
+                            entry_ops.push(*param);
+                        }
+                    }
+                }
+                if entry_ops != expected.entry_copies {
+                    self.error(
+                        "static ownership",
+                        PlanErrorKind::InvalidOperation,
+                        "static entry copy operations disagree with the static ownership plan",
+                    );
+                }
+                for planned in &self.plan.values {
+                    let managed = type_has_managed_heap_verify(&planned.ty);
+                    match &planned.strategy {
+                        StrategyPlan::Selected {
+                            strategy: MemoryStrategy::StaticOwned,
+                            ..
+                        } => {
+                            if !managed {
+                                self.error(
+                                    format!("%{}", value_index(planned.value)),
+                                    PlanErrorKind::UnjustifiedDecision,
+                                    "static-owned strategy is only valid for heap-bearing values",
+                                );
+                            }
+                            let expected_ownership =
+                                if expected.statically_owned.contains(&planned.value) {
+                                    Some(Ownership::Unique)
+                                } else {
+                                    planned.input_facts.ownership
+                                };
+                            if planned.planned_facts.ownership != expected_ownership {
+                                self.error(
+                                    format!("%{}", value_index(planned.value)),
+                                    PlanErrorKind::OwnershipAgreement,
+                                    "static-owned planned ownership disagrees with the static ownership plan",
+                                );
+                            }
+                            let mut expected_facts = planned.input_facts.clone();
+                            expected_facts.ownership = expected_ownership;
+                            if planned.planned_facts != expected_facts {
+                                self.error(
+                                    format!("%{}", value_index(planned.value)),
+                                    PlanErrorKind::FactStrengthening,
+                                    "static-owned planned facts must preserve every input fact except proved unique ownership",
+                                );
+                            }
+                        }
+                        StrategyPlan::RcFallback { .. }
+                        | StrategyPlan::Deopt { .. }
+                        | StrategyPlan::Selected {
+                            strategy: MemoryStrategy::ReferenceCounted,
+                            ..
+                        } => {
+                            self.error(
+                                format!("%{}", value_index(planned.value)),
+                                PlanErrorKind::UnjustifiedDecision,
+                                "static pure-data plan may not keep an RC/deopt value strategy",
+                            );
+                        }
+                        _ => {
+                            if managed {
+                                self.error(
+                                    format!("%{}", value_index(planned.value)),
+                                    PlanErrorKind::UnjustifiedDecision,
+                                    "heap-bearing value in a static pure-data plan must use the static-owned strategy",
+                                );
+                            }
+                        }
+                    }
+                }
+                for (bid, block) in self.plan.source.blocks.iter() {
+                    let mut ownership_probes = Vec::new();
+                    for inst in &block.insts {
+                        if let InstOp::OwnershipUnique { .. } = inst.op
+                            && let Some(result) = inst.result
+                        {
+                            ownership_probes.push(result);
+                        }
+                    }
+                    let plan_block = self.plan.blocks.iter().find(|b| b.block == bid);
+                    if let Some(plan_block) = plan_block {
+                        for probe in ownership_probes {
+                            let count = plan_block
+                                .ops
+                                .iter()
+                                .filter(|op| {
+                                    matches!(
+                                        op,
+                                        PlanOp::ElideOwnershipProbe { result: Some(r), .. }
+                                            if *r == probe
+                                    )
+                                })
+                                .count();
+                            if count != 1 {
+                                self.error(
+                                    format!("block#{}", block_index(bid)),
+                                    PlanErrorKind::InvalidOperation,
+                                    "every ownership probe in a static plan must be elided exactly once",
+                                );
+                            }
+                        }
+                        for op in &plan_block.ops {
+                            if let Some(index) = op.source_index() {
+                                let Some(inst) = block.insts.get(index) else {
+                                    continue;
+                                };
+                                match &inst.op {
+                                    InstOp::Share { .. }
+                                        if !matches!(
+                                            op,
+                                            PlanOp::StaticShareMove { .. }
+                                                | PlanOp::StaticShareCopy { .. }
+                                        ) =>
+                                    {
+                                        self.error(
+                                            format!("block#{}", block_index(bid)),
+                                            PlanErrorKind::InvalidOperation,
+                                            "a source Share in a static plan must be resolved as an explicit move or copy",
+                                        );
+                                    }
+                                    InstOp::ArraySetUnique {
+                                        unique_guard: Some(guard),
+                                        ..
+                                    } if expected.probe_decisions.iter().any(|decision| {
+                                        decision.probe == *guard
+                                            && decision.resolution
+                                                == StaticProbeResolution::AlwaysPass
+                                    }) && !matches!(op, PlanOp::StaticSetUnique { .. }) =>
+                                    {
+                                        self.error(
+                                            format!("block#{}", block_index(bid)),
+                                            PlanErrorKind::InvalidOperation,
+                                            "a statically unique store must remove its runtime uniqueness guard",
+                                        );
+                                    }
+                                    InstOp::Drop { .. }
+                                        if !matches!(op, PlanOp::ElideDrop { .. }) =>
+                                    {
+                                        self.error(
+                                            format!("block#{}", block_index(bid)),
+                                            PlanErrorKind::UnsoundDropDecision,
+                                            "a pure-data drop in a static plan must be elided",
+                                        );
+                                    }
+                                    _ if matches!(op, PlanOp::StaticSetUnique { .. }) => {
+                                        let valid = matches!(
+                                            &inst.op,
+                                            InstOp::ArraySetUnique {
+                                                unique_guard: Some(guard),
+                                                ..
+                                            } if expected.probe_decisions.iter().any(|decision| {
+                                                decision.probe == *guard
+                                                    && decision.resolution
+                                                        == StaticProbeResolution::AlwaysPass
+                                            })
+                                        );
+                                        if !valid {
+                                            self.error(
+                                                format!("block#{}", block_index(bid)),
+                                                PlanErrorKind::InvalidOperation,
+                                                "StaticSetUnique requires a pass-resolved guarded ArraySetUnique",
+                                            );
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     fn check_values(&mut self) {
         for planned in self.plan.values.clone() {
             self.check_value(&planned);
@@ -1481,6 +1801,7 @@ impl<'a> Verifier<'a> {
                 "planned array element layout disagrees with the shape plan",
             );
         }
+        self.check_planned_fact_preservation(subject, planned);
         // Effects and defects rows must remain separate and may not lose possibility.
         if let Some(effects) = &new.effects
             && effects
@@ -1583,6 +1904,152 @@ impl<'a> Verifier<'a> {
         }
     }
 
+    /// Mirrors the planner's preservation rules for non-deopt value plans. A same-representation
+    /// plan emits no conversion, so the materialised value keeps the source facts and the planned
+    /// facts may differ only by an ownership proof. A representation-changing plan becomes a
+    /// `ReprConvert`, which preserves the facts and region eligibility checked here (also checked
+    /// on the materialised Low SSA instruction).
+    fn check_planned_fact_preservation(&mut self, subject: &str, planned: &PlanValue) {
+        if matches!(planned.strategy, StrategyPlan::Deopt { .. }) {
+            return;
+        }
+        let old = &planned.input_facts;
+        let new = &planned.planned_facts;
+        if new.repr == old.repr {
+            if new.element_layout != old.element_layout {
+                self.error(
+                    subject,
+                    PlanErrorKind::UnsupportedRepresentation,
+                    "same-representation plan must preserve the input array element layout because materialisation emits no conversion",
+                );
+            }
+            if new.region != old.region
+                || new.range != old.range
+                || new.sizes != old.sizes
+                || new.effects != old.effects
+                || new.defects != old.defects
+                || new.provenance != old.provenance
+            {
+                self.error(
+                    subject,
+                    PlanErrorKind::UnsupportedRepresentation,
+                    "same-representation plan must preserve all input facts except an ownership proof because materialisation emits no conversion",
+                );
+            }
+            if new.ownership != old.ownership
+                && !matches!(
+                    (&planned.strategy, new.ownership),
+                    (
+                        StrategyPlan::Selected {
+                            strategy: MemoryStrategy::Borrowed,
+                            ..
+                        },
+                        Some(Ownership::Borrowed)
+                    ) | (
+                        StrategyPlan::Selected {
+                            strategy: MemoryStrategy::Unique,
+                            ..
+                        },
+                        Some(Ownership::Unique)
+                    ) | (
+                        StrategyPlan::Selected {
+                            strategy: MemoryStrategy::StaticOwned,
+                            ..
+                        },
+                        Some(Ownership::Unique)
+                    )
+                )
+            {
+                self.error(
+                    subject,
+                    PlanErrorKind::OwnershipAgreement,
+                    "same-representation plan may change ownership only to a Borrowed or Unique ownership proof",
+                );
+            }
+            return;
+        }
+        if conversion_kind(old.repr, new.repr).is_none() {
+            self.error(
+                subject,
+                PlanErrorKind::UnsupportedRepresentation,
+                format!(
+                    "planned representation change from {} to {} has no explicit conversion",
+                    old.repr, new.repr
+                ),
+            );
+        }
+        if new.ownership != old.ownership {
+            self.error(
+                subject,
+                PlanErrorKind::UnsupportedRepresentation,
+                "representation-changing plan must preserve the input ownership fact",
+            );
+        }
+        if new.range != old.range {
+            self.error(
+                subject,
+                PlanErrorKind::UnsupportedRepresentation,
+                "representation-changing plan must preserve the input range fact",
+            );
+        }
+        if new.sizes != old.sizes {
+            self.error(
+                subject,
+                PlanErrorKind::UnsupportedRepresentation,
+                "representation-changing plan must preserve the input size facts",
+            );
+        }
+        if new.element_layout != old.element_layout {
+            self.error(
+                subject,
+                PlanErrorKind::UnsupportedRepresentation,
+                "representation-changing plan must preserve the input array element layout",
+            );
+        }
+        if new.effects != old.effects {
+            self.error(
+                subject,
+                PlanErrorKind::UnsupportedRepresentation,
+                "representation-changing plan must preserve the input effects row",
+            );
+        }
+        if new.defects != old.defects {
+            self.error(
+                subject,
+                PlanErrorKind::UnsupportedRepresentation,
+                "representation-changing plan must preserve the input defects row",
+            );
+        }
+        if let (Some(old_region), Some(new_region)) = (old.region, new.region)
+            && old_region != new_region
+        {
+            self.error(
+                subject,
+                PlanErrorKind::RegionLifetime,
+                "representation-changing plan may not change the value's region fact",
+            );
+        }
+        let introduces_region = old.region.is_none() && new.region.is_some();
+        if (introduces_region || old.region.is_some()) && new.ownership != Some(Ownership::Unique) {
+            self.error(
+                subject,
+                PlanErrorKind::RegionLifetime,
+                "representation conversion touching a region fact requires Unique ownership",
+            );
+        }
+        if introduces_region
+            && (old.region.is_some()
+                || old.ownership != Some(Ownership::Unique)
+                || !planned.constraints.fresh_allocation)
+        {
+            self.error(
+                subject,
+                PlanErrorKind::RegionLifetime,
+                "representation conversion may introduce a region fact only on a uniquely owned fresh allocation",
+            );
+        }
+    }
+
     fn check_shape(&mut self, subject: &str, planned: &PlanValue) {
         let repr = planned.planned_facts.repr;
         if planned.shape.repr() != repr {
@@ -1666,6 +2133,15 @@ impl<'a> Verifier<'a> {
                                 subject,
                                 PlanErrorKind::UnsoundDropDecision,
                                 "inline/stack value has a non-inline release shape",
+                            );
+                        }
+                    }
+                    MemoryStrategy::StaticOwned => {
+                        if release != ShapeRelease::NoDrop {
+                            self.error(
+                                subject,
+                                PlanErrorKind::UnsoundDropDecision,
+                                "static pure-data strategy requires a no-drop shape",
                             );
                         }
                     }
@@ -1941,6 +2417,22 @@ impl<'a> Verifier<'a> {
                                 subject,
                                 PlanErrorKind::OwnershipAgreement,
                                 "derived unique strategy must record a Derived Unique ownership transition",
+                            );
+                        }
+                    }
+                    MemoryStrategy::StaticOwned => {
+                        if self.plan.static_ownership.is_none() {
+                            self.error(
+                                subject,
+                                PlanErrorKind::UnjustifiedDecision,
+                                "static-owned strategy requires a recorded static ownership plan",
+                            );
+                        }
+                        if !obligations.is_pure_data() {
+                            self.error(
+                                subject,
+                                PlanErrorKind::UnsoundDropDecision,
+                                "static-owned strategy requires pure-data obligations",
                             );
                         }
                     }
@@ -2465,7 +2957,8 @@ impl<'a> Verifier<'a> {
                                 MemoryStrategy::Region(_) => (ReleaseObligation::RegionBulk, false),
                                 MemoryStrategy::Stack
                                 | MemoryStrategy::Inline
-                                | MemoryStrategy::Borrowed => {
+                                | MemoryStrategy::Borrowed
+                                | MemoryStrategy::StaticOwned => {
                                     (ReleaseObligation::PureStorage, false)
                                 }
                                 MemoryStrategy::ReferenceCounted => {
@@ -2789,6 +3282,182 @@ impl<'a> Verifier<'a> {
                             }
                         }
                     }
+                    PlanOp::StaticEntryCopy { param } => {
+                        if !self
+                            .plan
+                            .static_ownership
+                            .as_ref()
+                            .is_some_and(|static_plan| static_plan.entry_copies.contains(param))
+                        {
+                            self.error(
+                                subject.clone(),
+                                PlanErrorKind::InvalidOperation,
+                                "static entry copy does not match the static ownership plan",
+                            );
+                        }
+                    }
+                    PlanOp::StaticShareMove {
+                        source_index,
+                        result,
+                        value,
+                    }
+                    | PlanOp::StaticShareCopy {
+                        source_index,
+                        result,
+                        value,
+                    } => {
+                        let is_move = matches!(op, PlanOp::StaticShareMove { .. });
+                        if let Some(inst) = source_block.insts.get(*source_index) {
+                            match &inst.op {
+                                InstOp::Share { value: share_value } if share_value == value => {
+                                    if inst.result != *result {
+                                        self.error(
+                                            subject.clone(),
+                                            PlanErrorKind::InvalidOperation,
+                                            "static Share result disagrees with source Share result",
+                                        );
+                                    }
+                                }
+                                _ => self.error(
+                                    subject.clone(),
+                                    PlanErrorKind::InvalidOperation,
+                                    "static Share resolution does not correspond to a source Share",
+                                ),
+                            }
+                        } else {
+                            self.error(
+                                subject.clone(),
+                                PlanErrorKind::InvalidOperation,
+                                "static Share plan op index is out of range",
+                            );
+                        }
+                        let expected_mode = if is_move {
+                            StaticShareMode::Move
+                        } else {
+                            StaticShareMode::Copy
+                        };
+                        if !self
+                            .plan
+                            .static_ownership
+                            .as_ref()
+                            .is_some_and(|static_plan| {
+                                static_plan.share_decisions.iter().any(|decision| {
+                                    decision.block == plan_block.block
+                                        && decision.inst_index == *source_index
+                                        && decision.result == *result
+                                        && decision.value == *value
+                                        && decision.mode == expected_mode
+                                })
+                            })
+                        {
+                            self.error(
+                                subject.clone(),
+                                PlanErrorKind::UnjustifiedDecision,
+                                "static Share resolution disagrees with the static ownership plan",
+                            );
+                        }
+                    }
+                    PlanOp::ElideOwnershipProbe {
+                        source_index,
+                        result,
+                    } => {
+                        if let Some(inst) = source_block.insts.get(*source_index) {
+                            match &inst.op {
+                                InstOp::OwnershipUnique { .. } if inst.result == *result => {}
+                                _ => self.error(
+                                    subject.clone(),
+                                    PlanErrorKind::InvalidOperation,
+                                    "elided ownership probe does not correspond to a source OwnershipUnique",
+                                ),
+                            }
+                        } else {
+                            self.error(
+                                subject.clone(),
+                                PlanErrorKind::InvalidOperation,
+                                "elided ownership probe index is out of range",
+                            );
+                        }
+                        if !self
+                            .plan
+                            .static_ownership
+                            .as_ref()
+                            .is_some_and(|static_plan| {
+                                static_plan.probe_decisions.iter().any(|decision| {
+                                    decision.block == plan_block.block
+                                        && decision.inst_index == *source_index
+                                        && decision.probe == result.unwrap_or(decision.probe)
+                                })
+                            })
+                        {
+                            self.error(
+                                subject.clone(),
+                                PlanErrorKind::UnjustifiedDecision,
+                                "elided ownership probe is not recorded in the static ownership plan",
+                            );
+                        }
+                    }
+                    PlanOp::StaticSetUnique {
+                        source_index,
+                        result,
+                        array,
+                        index,
+                        value,
+                        bounds_guard,
+                    } => {
+                        let mut source_probe = None;
+                        if let Some(inst) = source_block.insts.get(*source_index) {
+                            match &inst.op {
+                                InstOp::ArraySetUnique {
+                                    array: sa,
+                                    index: si,
+                                    value: sv,
+                                    bounds_guard: sb,
+                                    unique_guard: Some(guard),
+                                } if inst.result == *result
+                                    && sa == array
+                                    && si == index
+                                    && sv == value
+                                    && sb == bounds_guard => source_probe = Some(*guard),
+                                _ => self.error(
+                                    subject.clone(),
+                                    PlanErrorKind::InvalidOperation,
+                                    "static unique store does not correspond to a guarded source ArraySetUnique",
+                                ),
+                            }
+                        } else {
+                            self.error(
+                                subject.clone(),
+                                PlanErrorKind::InvalidOperation,
+                                "static unique store index is out of range",
+                            );
+                        }
+                        if self.plan.static_ownership.is_none() {
+                            self.error(
+                                subject.clone(),
+                                PlanErrorKind::InvalidOperation,
+                                "static unique store requires a recorded static ownership plan",
+                            );
+                        } else if let Some(probe) = source_probe
+                            && !self
+                                .plan
+                                .static_ownership
+                                .as_ref()
+                                .is_some_and(|static_plan| {
+                                    static_plan.probe_decisions.iter().any(|decision| {
+                                        decision.probe == probe
+                                            && decision.value == *array
+                                            && decision.resolution
+                                                == StaticProbeResolution::AlwaysPass
+                                    })
+                                })
+                        {
+                            self.error(
+                                subject.clone(),
+                                PlanErrorKind::UnjustifiedDecision,
+                                "static unique store requires a pass-resolved ownership probe in the recorded static ownership plan",
+                            );
+                        }
+                    }
                     PlanOp::RegionReset {
                         source_index,
                         region,
@@ -2908,7 +3577,15 @@ impl<'a> Verifier<'a> {
                     (InstOp::Drop { .. }, PlanOp::Release { .. } | PlanOp::ElideDrop { .. }) => {
                         true
                     }
-                    (InstOp::Share { .. }, PlanOp::Alias { .. } | PlanOp::RcShare { .. }) => true,
+                    (
+                        InstOp::Share { .. },
+                        PlanOp::Alias { .. }
+                        | PlanOp::RcShare { .. }
+                        | PlanOp::StaticShareMove { .. }
+                        | PlanOp::StaticShareCopy { .. },
+                    ) => true,
+                    (InstOp::OwnershipUnique { .. }, PlanOp::ElideOwnershipProbe { .. }) => true,
+                    (InstOp::ArraySetUnique { .. }, PlanOp::StaticSetUnique { .. }) => true,
                     (InstOp::Observe(_), _)
                     | (InstOp::Drop { .. }, _)
                     | (InstOp::Share { .. }, _) => false,
@@ -3353,6 +4030,8 @@ fn inst_operand_values(op: &InstOp) -> Vec<(ValueId, &'static str)> {
     match op {
         InstOp::Const(_) | InstOp::Observe(_) | InstOp::RegionReset { .. } => {}
         InstOp::Alias { value } => out.push((*value, "aliased operand")),
+        InstOp::Move { value } => out.push((*value, "moved operand")),
+        InstOp::CopyValue { value } => out.push((*value, "copied operand")),
         InstOp::DirectCall { args, .. } => {
             for arg in args {
                 out.push((*arg, "call argument"));
@@ -3492,6 +4171,17 @@ fn escape_at_least(recorded: EscapeState, expected: EscapeState) -> bool {
         EscapeState::Escaping => 2,
     };
     rank(recorded) >= rank(expected)
+}
+
+fn type_has_managed_heap_verify(ty: &Type) -> bool {
+    match ty {
+        Type::Array(_) => true,
+        Type::Record(fields) => fields.iter().any(type_has_managed_heap_verify),
+        Type::Sum(variants) => variants
+            .iter()
+            .any(|fields| fields.iter().any(type_has_managed_heap_verify)),
+        Type::Int | Type::Bool | Type::Float | Type::String | Type::Error => false,
+    }
 }
 
 /// Verifies one planned function.
@@ -4480,6 +5170,20 @@ pub fn verify_plan(module: &PlanModule) -> Result<(), Vec<PlanVerifyError>> {
     }
     for call in &module.calls {
         verify_call_plan(module, call, &mut errors);
+        for (index, role) in [(call.caller, "caller"), (call.callee, "callee")] {
+            if let Some(function) = module.functions.get(index)
+                && function.static_ownership.is_some()
+            {
+                errors.push(PlanVerifyError {
+                    function: Some(function.name.clone()),
+                    subject: format!("call#{}", call.site),
+                    kind: PlanErrorKind::UnjustifiedDecision,
+                    message: format!(
+                        "static ownership is not eligible for a function with module call edges ({role})"
+                    ),
+                });
+            }
+        }
     }
     verify_module_analysis(module, &mut errors);
     if errors.is_empty() {

@@ -256,3 +256,71 @@ fn base_array_facts(ty: &Type, layout: ArrayElementLayout) -> Facts {
     facts.element_layout = Some(layout);
     facts
 }
+
+#[test]
+fn static_pure_data_functions_emit_explicit_copies_without_retains_shares_or_drops() {
+    let layout = ArrayElementLayout::Word;
+    let array_ty = Type::Array(Box::new(Type::Int));
+    let record_ty = Type::Record(vec![array_ty.clone(), array_ty.clone()]);
+    let mut function = Function::new("static_pure_data_copy", record_ty.clone());
+    function.static_pure_data = true;
+    let mut array_parameter = base_array_facts(&array_ty, layout);
+    array_parameter.ownership = Some(emela_ir::facts::Ownership::Shared);
+    array_parameter.provenance = Provenance::Parameter;
+    let array = function.alloc_value("array", array_parameter);
+    function.params.push(array);
+    let entry = function.entry;
+    let mut copied_facts = base_array_facts(&array_ty, ArrayElementLayout::Word);
+    copied_facts.ownership = Some(emela_ir::facts::Ownership::Unique);
+    copied_facts.provenance = Provenance::Derived {
+        rule: SmolStr::from("explicit static copy"),
+        sources: vec![array],
+    };
+    let copied = function.alloc_value("copied", copied_facts);
+    function.blocks[entry].insts.push(Instruction::new(
+        Some(copied),
+        InstOp::CopyValue { value: array },
+    ));
+    let mut record_facts = Facts::new(record_ty.clone(), Repr::InlineAggregate);
+    record_facts.effects = Some(Row::pure());
+    record_facts.defects = Some(Row::pure());
+    let record = function.alloc_value("record", record_facts);
+    function.blocks[entry].insts.push(Instruction::new(
+        Some(record),
+        InstOp::RecordNew {
+            fields: vec![copied, copied],
+        },
+    ));
+    function.blocks[entry].term = Some(Terminator::Return { value: record });
+    verify(&function).expect("static copy fixture verifies");
+    let materialized = MaterializedFunction {
+        function,
+        conversions: Vec::new(),
+        value_map: Default::default(),
+        plan_counts: Default::default(),
+    };
+    let module = module_of(materialized);
+    let emitted = emit_low_module(&module).expect("static copy module emits");
+    let stats = emitted.stats.functions[0];
+    assert_eq!(stats.value_copies, 1);
+    assert_eq!(stats.rc_or_drop_ops(), 0);
+    let body_start = emitted
+        .source
+        .find("void emela_low_fn_0_static_pure_data_copy")
+        .expect("emitted function body");
+    let body = &emitted.source[body_start..];
+    for forbidden in [
+        "emela_low_retain_t",
+        "emela_low_release_t",
+        "emela_low_array_retain_ref",
+        "emela_low_array_release_ref",
+        "emela_low_array_share",
+        "emela_low_array_drop",
+    ] {
+        assert!(
+            !body.contains(forbidden),
+            "static pure-data function body must not call {forbidden}:\n{body}"
+        );
+    }
+    assert!(body.contains("emela_low_copy_t"), "{body}");
+}

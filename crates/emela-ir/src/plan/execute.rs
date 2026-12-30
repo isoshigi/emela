@@ -6,6 +6,7 @@ use crate::eval::{EvalValue, OpCounts, TracedEvalResult};
 use crate::ir::{BlockId, Function, ValueId};
 
 use super::ir::*;
+use super::materialize::{MaterializeError, materialize_function};
 
 /// Counts of planned operations by category.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -17,6 +18,11 @@ pub struct PlanOpCounts {
     pub observe_ops: u32,
     pub elided_drops: u32,
     pub region_resets: u32,
+    pub static_entry_copies: u32,
+    pub static_share_moves: u32,
+    pub static_share_copies: u32,
+    pub elided_ownership_probes: u32,
+    pub static_sets: u32,
 }
 
 impl PlanOpCounts {
@@ -28,6 +34,11 @@ impl PlanOpCounts {
         self.observe_ops += other.observe_ops;
         self.elided_drops += other.elided_drops;
         self.region_resets += other.region_resets;
+        self.static_entry_copies += other.static_entry_copies;
+        self.static_share_moves += other.static_share_moves;
+        self.static_share_copies += other.static_share_copies;
+        self.elided_ownership_probes += other.elided_ownership_probes;
+        self.static_sets += other.static_sets;
     }
 
     pub fn rc_or_drop_ops(&self) -> u32 {
@@ -56,6 +67,11 @@ pub fn plan_op_counts(plan: &PlanFunction) -> PlanOpCounts {
                 PlanOp::Observe { .. } => counts.observe_ops += 1,
                 PlanOp::ElideDrop { .. } => counts.elided_drops += 1,
                 PlanOp::RegionReset { .. } => counts.region_resets += 1,
+                PlanOp::StaticEntryCopy { .. } => counts.static_entry_copies += 1,
+                PlanOp::StaticShareMove { .. } => counts.static_share_moves += 1,
+                PlanOp::StaticShareCopy { .. } => counts.static_share_copies += 1,
+                PlanOp::ElideOwnershipProbe { .. } => counts.elided_ownership_probes += 1,
+                PlanOp::StaticSetUnique { .. } => counts.static_sets += 1,
             }
         }
     }
@@ -78,6 +94,11 @@ pub fn plan_op_counts_in_blocks(plan: &PlanFunction, blocks: &[BlockId]) -> Plan
                 PlanOp::Observe { .. } => counts.observe_ops += 1,
                 PlanOp::ElideDrop { .. } => counts.elided_drops += 1,
                 PlanOp::RegionReset { .. } => counts.region_resets += 1,
+                PlanOp::StaticEntryCopy { .. } => counts.static_entry_copies += 1,
+                PlanOp::StaticShareMove { .. } => counts.static_share_moves += 1,
+                PlanOp::StaticShareCopy { .. } => counts.static_share_copies += 1,
+                PlanOp::ElideOwnershipProbe { .. } => counts.elided_ownership_probes += 1,
+                PlanOp::StaticSetUnique { .. } => counts.static_sets += 1,
             }
         }
     }
@@ -169,6 +190,8 @@ fn substitute_op(op: &mut crate::ir::InstOp, aliases: &FxHashMap<ValueId, ValueI
         | InstOp::Share { value }
         | InstOp::Drop { value }
         | InstOp::Alias { value }
+        | InstOp::Move { value }
+        | InstOp::CopyValue { value }
         | InstOp::ReprConvert { value, .. } => rw(value),
         InstOp::RegionReset { .. } => {}
         InstOp::DirectCall { args, .. } => {
@@ -243,13 +266,18 @@ fn substitute_op(op: &mut crate::ir::InstOp, aliases: &FxHashMap<ValueId, ValueI
 
 /// Translates a plan into an executable fact-preserving `Function` for the reference evaluator.
 ///
-/// A non-RC alias is removed and its uses are substituted by the aliased value; an elided pure
-/// drop is removed; preserved releases and observation events stay at their source positions.
-/// Region reset markers have no runtime effect in this reference translation because the
-/// evaluator does not model region arenas. This translation is for semantic comparison with the
-/// reference evaluator; it is not the target-backend lowering and the plan verifier is the
-/// authority for plan well-formedness.
-pub fn materialize_for_eval(plan: &PlanFunction) -> Function {
+/// A static pure-data plan is materialised through the verified Low SSA boundary, and a
+/// materialisation refusal is returned as a structured error instead of dropping static
+/// operations. For non-static plans, a non-RC alias is removed and its uses are substituted by
+/// the aliased value; an elided pure drop is removed; preserved releases and observation events
+/// stay at their source positions. Region reset markers have no runtime effect in this reference
+/// translation because the evaluator does not model region arenas. This translation is for
+/// semantic comparison with the reference evaluator; it is not the target-backend lowering and
+/// the plan verifier is the authority for plan well-formedness.
+pub fn materialize_for_eval(plan: &PlanFunction) -> Result<Function, MaterializeError> {
+    if plan.static_ownership.is_some() {
+        return materialize_function(plan).map(|materialized| materialized.function);
+    }
     let mut aliases: FxHashMap<ValueId, ValueId> = FxHashMap::default();
     for block in &plan.blocks {
         for op in &block.ops {
@@ -294,7 +322,13 @@ pub fn materialize_for_eval(plan: &PlanFunction) -> Function {
                         crate::ir::InstOp::Observe(event.clone()),
                     ));
                 }
-                PlanOp::ElideDrop { .. } | PlanOp::RegionReset { .. } => {}
+                PlanOp::ElideDrop { .. }
+                | PlanOp::RegionReset { .. }
+                | PlanOp::StaticEntryCopy { .. }
+                | PlanOp::StaticShareMove { .. }
+                | PlanOp::StaticShareCopy { .. }
+                | PlanOp::ElideOwnershipProbe { .. }
+                | PlanOp::StaticSetUnique { .. } => {}
             }
         }
         if u32::from(plan_block.block.into_raw()) as usize >= function.blocks.len() {
@@ -310,11 +344,14 @@ pub fn materialize_for_eval(plan: &PlanFunction) -> Function {
             substitute_terminator(term, &aliases);
         }
     }
-    function
+    Ok(function)
 }
 
 /// Interprets a plan through the explicit translation layer with the default step limit.
-pub fn interpret_plan(plan: &PlanFunction, args: &[EvalValue]) -> PlanExecution {
+pub fn interpret_plan(
+    plan: &PlanFunction,
+    args: &[EvalValue],
+) -> Result<PlanExecution, MaterializeError> {
     interpret_plan_with_limit(plan, args, 10_000_000)
 }
 
@@ -323,13 +360,13 @@ pub fn interpret_plan_with_limit(
     plan: &PlanFunction,
     args: &[EvalValue],
     limit: u64,
-) -> PlanExecution {
-    let function = materialize_for_eval(plan);
+) -> Result<PlanExecution, MaterializeError> {
+    let function = materialize_for_eval(plan)?;
     let result = crate::eval::eval_traced_with_limit(&function, args, limit);
     let eval_counts = result.result.counts.clone();
-    PlanExecution {
+    Ok(PlanExecution {
         result,
         plan_counts: plan_op_counts(plan),
         eval_counts,
-    }
+    })
 }

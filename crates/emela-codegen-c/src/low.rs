@@ -127,19 +127,23 @@ impl std::error::Error for LowCError {}
 pub struct LowCFunctionStats {
     pub array_allocs: u32,
     pub array_copies: u32,
+    pub value_copies: u32,
     pub array_shares: u32,
     pub array_drops: u32,
     pub array_retains: u32,
     pub array_releases: u32,
+    pub ownership_probes: u32,
     pub region_resets: u32,
     pub direct_calls: u32,
     pub call_boundary_copies: u32,
     pub loop_array_allocs: u32,
     pub loop_array_copies: u32,
+    pub loop_value_copies: u32,
     pub loop_array_shares: u32,
     pub loop_array_drops: u32,
     pub loop_array_retains: u32,
     pub loop_array_releases: u32,
+    pub loop_ownership_probes: u32,
     pub loop_region_resets: u32,
     pub loop_direct_calls: u32,
     pub loop_call_boundary_copies: u32,
@@ -690,17 +694,26 @@ fn type_needs_copy_helper(ty: &Type) -> bool {
         || (matches!(ty, Type::Record(_) | Type::Sum(_)) && holds_array_ref(ty))
 }
 
-/// Emits `emela_low_copy_t<N>` for `ty` when [`type_needs_copy_helper`] is true.
-fn emit_copy_helper_prototypes(table: &TypeTable, out: &mut String) {
+/// Emits `emela_low_copy_t<N>` for `ty` when [`type_needs_copy_helper`] is true, and
+/// `emela_low_copy_skip_t<N>` for array types whose reachable static `ArraySetCopy` needs the
+/// overwritten slot skipped.
+fn emit_copy_helper_prototypes(table: &TypeTable, skip_types: &FxHashSet<Type>, out: &mut String) {
     for (index, ty) in table.types.iter().enumerate() {
         if !type_needs_copy_helper(ty) {
             continue;
         }
         let c_ty = table.c_type(ty);
         match ty {
-            Type::Array(_) => out.push_str(&format!(
-                "static inline em_low_array *emela_low_copy_t{index}(em_low_ctx *ctx, em_low_array *v);\n"
-            )),
+            Type::Array(_) => {
+                out.push_str(&format!(
+                    "static inline em_low_array *emela_low_copy_t{index}(em_low_ctx *ctx, em_low_array *v);\n"
+                ));
+                if skip_types.contains(ty) {
+                    out.push_str(&format!(
+                        "static inline em_low_array *emela_low_copy_skip_t{index}(em_low_ctx *ctx, em_low_array *v, int32_t skip_index);\n"
+                    ));
+                }
+            }
             Type::Record(_) | Type::Sum(_) => out.push_str(&format!(
                 "static inline {c_ty} emela_low_copy_t{index}(em_low_ctx *ctx, const {c_ty} *v);\n"
             )),
@@ -719,7 +732,116 @@ fn copy_value_expr(table: &TypeTable, ty: &Type, lvalue: &str) -> String {
     }
 }
 
-fn emit_copy_helpers(table: &TypeTable, out: &mut String) -> Result<(), LowCError> {
+fn copy_value_expr_skipping(
+    table: &TypeTable,
+    ty: &Type,
+    lvalue: &str,
+    skip_index: &str,
+) -> String {
+    match ty {
+        Type::Array(_) => format!(
+            "emela_low_copy_skip_t{}(ctx, {lvalue}, {skip_index})",
+            table.index_of(ty)
+        ),
+        _ => copy_value_expr(table, ty, lvalue),
+    }
+}
+
+fn emit_array_copy_helper(
+    table: &TypeTable,
+    out: &mut String,
+    index: usize,
+    elem: &Type,
+    layout: &ArrayElementLayout,
+    skip_index: bool,
+) -> Result<(), LowCError> {
+    let storage = element_storage_from_layout(table, elem, layout)
+        .map_err(|message| LowCError::new(None, LowCErrorKind::UnsupportedLayout, message))?;
+    let elem_size = storage.elem_size().to_owned();
+    let elem_mode = storage.elem_mode().to_owned();
+    let name = if skip_index {
+        format!("emela_low_copy_skip_t{index}")
+    } else {
+        format!("emela_low_copy_t{index}")
+    };
+    if skip_index {
+        out.push_str(&format!(
+            "static inline em_low_array *{name}(em_low_ctx *ctx, em_low_array *v, int32_t skip_index) {{\n"
+        ));
+    } else {
+        out.push_str(&format!(
+            "static inline em_low_array *{name}(em_low_ctx *ctx, em_low_array *v) {{\n"
+        ));
+    }
+    out.push_str("  emela_low_array_check_live(ctx, v);\n");
+    out.push_str("  if (ctx->status != EM_LOW_OK) { return NULL; }\n");
+    out.push_str(&format!(
+        "  if (!emela_low_array_check_layout(ctx, v, {elem_size}, {elem_mode})) {{ return NULL; }}\n"
+    ));
+    if skip_index {
+        // Match the evaluator's order: check the destination index before allocating the result
+        // array or copying any surviving element, so an out-of-bounds store raises the bounds
+        // defect without constructing a discarded copy.
+        out.push_str(
+            "  if (skip_index < 0 || (uint32_t)skip_index >= (uint32_t)v->len) {\n    emela_low_set_defect(ctx, EM_LOW_DEFECT_INDEX_OUT_OF_BOUNDS);\n    return NULL;\n  }\n",
+        );
+    }
+    out.push_str(&format!(
+        "  em_low_array *copy = emela_low_array_new(ctx, v->len, {elem_size}, {elem_mode});\n"
+    ));
+    out.push_str("  for (int32_t i = 0; i < v->len; i++) {\n");
+    if skip_index {
+        // Static ArraySetCopy immediately writes the replacement element into the skipped slot
+        // through emela_low_array_set_static_slot; skipping avoids copying and discarding a deep
+        // copy of the overwritten element.
+        out.push_str("    if (i == skip_index) { continue; }\n");
+    }
+    match &storage {
+        ElementStorage::Direct { c_type, .. } => {
+            let elem_ty = table.c_type(elem);
+            out.push_str(&format!("    {elem_ty} elem = {{0}};\n"));
+            out.push_str(&format!(
+                "    emela_low_array_get(ctx, v, i, {elem_size}, {elem_mode}, &elem);\n"
+            ));
+            out.push_str("    if (ctx->status != EM_LOW_OK) { return NULL; }\n");
+            let copied = copy_value_expr(table, elem, "elem");
+            out.push_str(&format!("    {elem_ty} copied = {copied};\n"));
+            out.push_str("    if (ctx->status != EM_LOW_OK) { return NULL; }\n");
+            out.push_str(&format!(
+                "    unsigned char *slot = emela_low_array_set_static_slot(ctx, copy, i, {elem_size}, {elem_mode});\n"
+            ));
+            out.push_str("    if (ctx->status != EM_LOW_OK) { return NULL; }\n");
+            out.push_str("    memcpy(slot, &copied, sizeof(copied));\n");
+            let _ = c_type;
+        }
+        ElementStorage::WordBoxed { c_type, .. } => {
+            out.push_str(&format!("    {c_type} *box = NULL;\n"));
+            out.push_str(&format!(
+                "    memcpy(&box, v->data + (size_t)i * {elem_size}, sizeof(box));\n"
+            ));
+            out.push_str(
+                "    if (box == NULL) { emela_low_set_invalid(ctx, \"missing boxed array element\"); return NULL; }\n",
+            );
+            let copied = copy_value_expr(table, elem, "*box");
+            out.push_str(&format!("    {c_type} copied = {copied};\n"));
+            out.push_str("    if (ctx->status != EM_LOW_OK) { return NULL; }\n");
+            out.push_str(&format!(
+                "    {c_type} *new_box = ({c_type} *)emela_low_box_copy(ctx, &copied, sizeof(copied));\n"
+            ));
+            out.push_str(&format!(
+                "    memcpy(copy->data + (size_t)i * {elem_size}, &new_box, sizeof(new_box));\n"
+            ));
+        }
+    }
+    out.push_str("  }\n  return copy;\n}\n\n");
+    Ok(())
+}
+
+fn emit_copy_helpers(
+    table: &TypeTable,
+    skip_types: &FxHashSet<Type>,
+    out: &mut String,
+) -> Result<(), LowCError> {
     for (index, ty) in table.types.iter().enumerate() {
         if !type_needs_copy_helper(ty) {
             continue;
@@ -728,62 +850,10 @@ fn emit_copy_helpers(table: &TypeTable, out: &mut String) -> Result<(), LowCErro
         match ty {
             Type::Array(elem) => {
                 let layout = table.layout_for_type(ty);
-                let storage =
-                    element_storage_from_layout(table, elem, &layout).map_err(|message| {
-                        LowCError::new(None, LowCErrorKind::UnsupportedLayout, message)
-                    })?;
-                let elem_size = storage.elem_size().to_owned();
-                let elem_mode = storage.elem_mode().to_owned();
-                out.push_str(&format!(
-                    "static inline em_low_array *emela_low_copy_t{index}(em_low_ctx *ctx, em_low_array *v) {{\n"
-                ));
-                out.push_str("  emela_low_array_check_live(ctx, v);\n");
-                out.push_str("  if (ctx->status != EM_LOW_OK) { return NULL; }\n");
-                out.push_str(&format!(
-                    "  if (!emela_low_array_check_layout(ctx, v, {elem_size}, {elem_mode})) {{ return NULL; }}\n"
-                ));
-                out.push_str(&format!(
-                    "  em_low_array *copy = emela_low_array_new(ctx, v->len, {elem_size}, {elem_mode});\n"
-                ));
-                out.push_str("  for (int32_t i = 0; i < v->len; i++) {\n");
-                match &storage {
-                    ElementStorage::Direct { c_type, .. } => {
-                        let elem_ty = table.c_type(elem);
-                        out.push_str(&format!("    {elem_ty} elem = {{0}};\n"));
-                        out.push_str(&format!(
-                            "    emela_low_array_get(ctx, v, i, {elem_size}, {elem_mode}, &elem);\n"
-                        ));
-                        out.push_str("    if (ctx->status != EM_LOW_OK) { return NULL; }\n");
-                        let copied = copy_value_expr(table, elem, "elem");
-                        out.push_str(&format!("    {elem_ty} copied = {copied};\n"));
-                        out.push_str("    if (ctx->status != EM_LOW_OK) { return NULL; }\n");
-                        out.push_str(&format!(
-                            "    unsigned char *slot = emela_low_array_set_unique_slot(ctx, copy, i, {elem_size}, {elem_mode});\n"
-                        ));
-                        out.push_str("    if (ctx->status != EM_LOW_OK) { return NULL; }\n");
-                        out.push_str("    memcpy(slot, &copied, sizeof(copied));\n");
-                        let _ = c_type;
-                    }
-                    ElementStorage::WordBoxed { c_type, .. } => {
-                        out.push_str(&format!("    {c_type} *box = NULL;\n"));
-                        out.push_str(&format!(
-                            "    memcpy(&box, v->data + (size_t)i * {elem_size}, sizeof(box));\n"
-                        ));
-                        out.push_str(
-                            "    if (box == NULL) { emela_low_set_invalid(ctx, \"missing boxed array element\"); return NULL; }\n",
-                        );
-                        let copied = copy_value_expr(table, elem, "*box");
-                        out.push_str(&format!("    {c_type} copied = {copied};\n"));
-                        out.push_str("    if (ctx->status != EM_LOW_OK) { return NULL; }\n");
-                        out.push_str(&format!(
-                            "    {c_type} *new_box = ({c_type} *)emela_low_box_copy(ctx, &copied, sizeof(copied));\n"
-                        ));
-                        out.push_str(&format!(
-                            "    memcpy(copy->data + (size_t)i * {elem_size}, &new_box, sizeof(new_box));\n"
-                        ));
-                    }
+                emit_array_copy_helper(table, out, index, elem, &layout, false)?;
+                if skip_types.contains(ty) {
+                    emit_array_copy_helper(table, out, index, elem, &layout, true)?;
                 }
-                out.push_str("  }\n  return copy;\n}\n\n");
             }
             Type::Record(fields) => {
                 out.push_str(&format!(
@@ -1193,11 +1263,115 @@ fn emit_export_helpers(table: &TypeTable, out: &mut String) -> Result<(), LowCEr
     Ok(())
 }
 
+fn function_const_bools(function: &Function) -> FxHashMap<ValueId, bool> {
+    function
+        .blocks
+        .iter()
+        .flat_map(|(_, block)| &block.insts)
+        .filter_map(|inst| match (&inst.op, inst.result) {
+            (InstOp::Const(Const::Bool(value)), Some(result)) => Some((result, *value)),
+            _ => None,
+        })
+        .collect()
+}
+
+fn reachable_targets(
+    function: &Function,
+    const_bools: &FxHashMap<ValueId, bool>,
+    term: &Terminator,
+) -> Vec<BlockId> {
+    match term {
+        Terminator::Br(branch) => vec![branch.target],
+        Terminator::CondBr {
+            cond,
+            then_branch,
+            else_branch,
+        } if function.static_pure_data => match const_bools.get(cond) {
+            Some(true) => vec![then_branch.target],
+            Some(false) => vec![else_branch.target],
+            None => vec![then_branch.target, else_branch.target],
+        },
+        Terminator::CondBr {
+            then_branch,
+            else_branch,
+            ..
+        } => vec![then_branch.target, else_branch.target],
+        Terminator::Guard { cond, pass, fail } if function.static_pure_data => {
+            match const_bools.get(cond) {
+                Some(true) => pass.iter().map(|branch| branch.target).collect(),
+                Some(false) => fail.iter().map(|branch| branch.target).collect(),
+                None => pass
+                    .iter()
+                    .chain(fail.iter())
+                    .map(|branch| branch.target)
+                    .collect(),
+            }
+        }
+        Terminator::Guard { pass, fail, .. } => pass
+            .iter()
+            .chain(fail.iter())
+            .map(|branch| branch.target)
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn reachable_blocks(function: &Function, const_bools: &FxHashMap<ValueId, bool>) -> Vec<BlockId> {
+    let mut reachable: FxHashSet<BlockId> = FxHashSet::default();
+    let mut work = vec![function.entry];
+    reachable.insert(function.entry);
+    while let Some(block) = work.pop() {
+        if !function.block_exists(block) {
+            continue;
+        }
+        if let Some(term) = &function.blocks[block].term {
+            for target in reachable_targets(function, const_bools, term) {
+                if function.block_exists(target) && reachable.insert(target) {
+                    work.push(target);
+                }
+            }
+        }
+    }
+    function
+        .blocks
+        .iter()
+        .map(|(bid, _)| bid)
+        .filter(|bid| reachable.contains(bid))
+        .collect()
+}
+
+/// Array types with a reachable static `ArraySetCopy`, which need the skip-copy helper that avoids
+/// deep-copying the overwritten element.
+fn static_array_set_copy_types(module: &MaterializedModule) -> FxHashSet<Type> {
+    let mut types = FxHashSet::default();
+    for function in &module.functions {
+        let f = &function.function;
+        if !f.static_pure_data {
+            continue;
+        }
+        let const_bools = function_const_bools(f);
+        for bid in reachable_blocks(f, &const_bools) {
+            if !f.block_exists(bid) {
+                continue;
+            }
+            for inst in &f.blocks[bid].insts {
+                if let InstOp::ArraySetCopy { array, .. } = &inst.op
+                    && f.value_exists(*array)
+                {
+                    types.insert(f.values[*array].facts.ty.clone());
+                }
+            }
+        }
+    }
+    types
+}
+
 fn emit_module_with_table(
     module: &MaterializedModule,
     table: &TypeTable,
 ) -> Result<LowCModule, LowCError> {
     let region_ids = build_region_ids(module);
+    let skip_copy_types = static_array_set_copy_types(module);
     let mut out = String::new();
     out.push_str("/* Generated by emela-codegen-c from verified fact-preserving Low SSA. */\n");
     out.push_str("#include \"");
@@ -1206,7 +1380,7 @@ fn emit_module_with_table(
     emit_type_definitions(table, &mut out);
     emit_type_helper_prototypes(table, &mut out);
     emit_export_helper_prototypes(table, &mut out);
-    emit_copy_helper_prototypes(table, &mut out);
+    emit_copy_helper_prototypes(table, &skip_copy_types, &mut out);
     if table.types.iter().any(type_needs_helpers)
         || table.types.iter().any(type_needs_export_helper)
         || table.types.iter().any(type_needs_copy_helper)
@@ -1215,7 +1389,7 @@ fn emit_module_with_table(
     }
     emit_type_helpers(table, &mut out);
     emit_export_helpers(table, &mut out)?;
-    emit_copy_helpers(table, &mut out)?;
+    emit_copy_helpers(table, &skip_copy_types, &mut out)?;
     let mut symbols = Vec::with_capacity(module.functions.len());
     for (index, function) in module.functions.iter().enumerate() {
         symbols.push(c_function_symbol(index, &function.function.name));
@@ -1243,6 +1417,16 @@ fn emit_module_with_table(
             loop_blocks: collect_loop_blocks(&function.function),
             current_block: function.function.entry,
             temp_counter: 0,
+            const_bools: function
+                .function
+                .blocks
+                .iter()
+                .flat_map(|(_, block)| &block.insts)
+                .filter_map(|inst| match (&inst.op, inst.result) {
+                    (InstOp::Const(Const::Bool(value)), Some(result)) => Some((result, *value)),
+                    _ => None,
+                })
+                .collect(),
         };
         let (body, fstats) = emitter.emit()?;
         out.push_str(&body);
@@ -1292,6 +1476,7 @@ struct FunctionEmitter<'a> {
     loop_blocks: FxHashSet<BlockId>,
     current_block: BlockId,
     temp_counter: usize,
+    const_bools: FxHashMap<ValueId, bool>,
 }
 
 fn function_signature(table: &TypeTable, function: &Function) -> String {
@@ -1330,6 +1515,13 @@ impl<'a> FunctionEmitter<'a> {
         }
     }
 
+    fn bump_value_copy(&mut self) {
+        self.stats.value_copies += 1;
+        if self.in_loop() {
+            self.stats.loop_value_copies += 1;
+        }
+    }
+
     fn bump_share(&mut self) {
         self.stats.array_shares += 1;
         if self.in_loop() {
@@ -1341,6 +1533,13 @@ impl<'a> FunctionEmitter<'a> {
         self.stats.array_drops += 1;
         if self.in_loop() {
             self.stats.loop_array_drops += 1;
+        }
+    }
+
+    fn bump_ownership_probe(&mut self) {
+        self.stats.ownership_probes += 1;
+        if self.in_loop() {
+            self.stats.loop_ownership_probes += 1;
         }
     }
 
@@ -1423,7 +1622,7 @@ impl<'a> FunctionEmitter<'a> {
         }
         self.out
             .push_str(&format!("  goto {};\n", block_label(function.entry)));
-        let block_ids: Vec<BlockId> = function.blocks.iter().map(|(bid, _)| bid).collect();
+        let block_ids = reachable_blocks(function, &self.const_bools);
         for bid in block_ids {
             self.current_block = bid;
             self.out.push_str(&format!("{}: {{\n", block_label(bid)));
@@ -1499,6 +1698,9 @@ impl<'a> FunctionEmitter<'a> {
     }
 
     fn emit_retain(&mut self, ty: &Type, lvalue: &str) {
+        if self.function.static_pure_data {
+            return;
+        }
         if let Some(stmt) = emit_retain_stmt(self.table, ty, lvalue, "ctx") {
             self.line(stmt);
             self.bump_retain();
@@ -1507,6 +1709,9 @@ impl<'a> FunctionEmitter<'a> {
     }
 
     fn emit_release(&mut self, ty: &Type, lvalue: &str) {
+        if self.function.static_pure_data {
+            return;
+        }
         if let Some(stmt) = emit_release_stmt(self.table, ty, lvalue) {
             self.line(stmt);
             self.bump_release();
@@ -1907,8 +2112,13 @@ impl<'a> FunctionEmitter<'a> {
                 let (elem, layout) = self.array_layout_for_value(*array, "ArraySetUnique array")?;
                 let storage = element_layout_info(self.table, &self.function.name, &elem, &layout)?;
                 let slot = self.next_temp();
+                let slot_helper = if self.function.static_pure_data {
+                    "emela_low_array_set_static_slot"
+                } else {
+                    "emela_low_array_set_unique_slot"
+                };
                 self.line(format!(
-                    "unsigned char *{slot} = emela_low_array_set_unique_slot(ctx, {}, {}, {}, {});",
+                    "unsigned char *{slot} = {slot_helper}(ctx, {}, {}, {}, {});",
                     value_var(*array),
                     value_var(*index),
                     storage.elem_size(),
@@ -1942,59 +2152,82 @@ impl<'a> FunctionEmitter<'a> {
                 let storage = element_layout_info(self.table, &self.function.name, &elem, &layout)?;
                 self.bump_copy();
                 let copy = self.next_temp();
-                self.line(format!(
-                    "em_low_array *{copy} = emela_low_array_copy_checked(ctx, {}, {}, {}, {});",
-                    value_var(*array),
-                    value_var(*index),
-                    storage.elem_size(),
-                    storage.elem_mode()
-                ));
-                self.emit_status_check();
-                let elem_ty = self.value_type(*value)?.clone();
-                let c_ty = storage.c_type().to_owned();
-                let loop_index = self.next_temp();
-                self.line(format!(
+                if self.function.static_pure_data {
+                    let array_ty = self.value_type(*array)?.clone();
+                    let copied = copy_value_expr_skipping(
+                        self.table,
+                        &array_ty,
+                        &value_var(*array),
+                        &value_var(*index),
+                    );
+                    self.line(format!("em_low_array *{copy} = {copied};"));
+                    self.emit_status_check();
+                    let slot_at = self.next_temp();
+                    self.line(format!(
+                        "unsigned char *{slot_at} = emela_low_array_set_static_slot(ctx, {copy}, {}, {}, {});",
+                        value_var(*index),
+                        storage.elem_size(),
+                        storage.elem_mode()
+                    ));
+                    self.emit_status_check();
+                    self.emit_store_slot(&storage, &slot_at, &value_var(*value))?;
+                    self.line(format!("{} = {copy};", value_var(result)));
+                    self.emit_region_tag(result)?;
+                } else {
+                    self.line(format!(
+                        "em_low_array *{copy} = emela_low_array_copy_checked(ctx, {}, {}, {}, {});",
+                        value_var(*array),
+                        value_var(*index),
+                        storage.elem_size(),
+                        storage.elem_mode()
+                    ));
+                    self.emit_status_check();
+                    let elem_ty = self.value_type(*value)?.clone();
+                    let c_ty = storage.c_type().to_owned();
+                    let loop_index = self.next_temp();
+                    self.line(format!(
                     "for (int32_t {loop_index} = 0; {loop_index} < {copy}->len; {loop_index}++) {{"
                 ));
-                let slot = self.next_temp();
-                self.line(format!(
-                    "  unsigned char *{slot} = {copy}->data + (size_t){loop_index} * {};",
-                    storage.elem_size()
-                ));
-                let element = self.next_temp();
-                self.line(format!("  {c_ty} {element} = {{0}};"));
-                let old_out = self.out.len();
-                self.emit_load_slot(&storage, &slot, &element)?;
-                // Indent the load statements inside the loop body.
-                let added = self.out.split_off(old_out);
-                for line in added.lines() {
-                    self.out.push_str("  ");
-                    self.out.push_str(line.trim_start());
-                    self.out.push('\n');
+                    let slot = self.next_temp();
+                    self.line(format!(
+                        "  unsigned char *{slot} = {copy}->data + (size_t){loop_index} * {};",
+                        storage.elem_size()
+                    ));
+                    let element = self.next_temp();
+                    self.line(format!("  {c_ty} {element} = {{0}};"));
+                    let old_out = self.out.len();
+                    self.emit_load_slot(&storage, &slot, &element)?;
+                    // Indent the load statements inside the loop body.
+                    let added = self.out.split_off(old_out);
+                    for line in added.lines() {
+                        self.out.push_str("  ");
+                        self.out.push_str(line.trim_start());
+                        self.out.push('\n');
+                    }
+                    let retain_index = self.out.len();
+                    self.emit_retain(&elem_ty, &element);
+                    let added = self.out.split_off(retain_index);
+                    for line in added.lines() {
+                        self.out.push_str("  ");
+                        self.out.push_str(line.trim_start());
+                        self.out.push('\n');
+                    }
+                    self.line("}");
+                    self.emit_retain(&elem_ty, &value_var(*value));
+                    let old_name = self.next_temp();
+                    self.line(format!("{c_ty} {old_name} = {{0}};"));
+                    let slot_at = self.next_temp();
+                    self.line(format!(
+                        "unsigned char *{slot_at} = {copy}->data + (size_t){} * {};",
+                        value_var(*index),
+                        storage.elem_size()
+                    ));
+                    self.emit_load_slot(&storage, &slot_at, &old_name)?;
+                    self.emit_store_slot(&storage, &slot_at, &value_var(*value))?;
+                    self.emit_release(&elem_ty, &old_name);
+                    self.line(format!("{} = {copy};", value_var(result)));
+                    self.emit_region_tag(result)?;
                 }
-                let retain_index = self.out.len();
-                self.emit_retain(&elem_ty, &element);
-                let added = self.out.split_off(retain_index);
-                for line in added.lines() {
-                    self.out.push_str("  ");
-                    self.out.push_str(line.trim_start());
-                    self.out.push('\n');
-                }
-                self.line("}");
-                self.emit_retain(&elem_ty, &value_var(*value));
-                let old_name = self.next_temp();
-                self.line(format!("{c_ty} {old_name} = {{0}};"));
-                let slot_at = self.next_temp();
-                self.line(format!(
-                    "unsigned char *{slot_at} = {copy}->data + (size_t){} * {};",
-                    value_var(*index),
-                    storage.elem_size()
-                ));
-                self.emit_load_slot(&storage, &slot_at, &old_name)?;
-                self.emit_store_slot(&storage, &slot_at, &value_var(*value))?;
-                self.emit_release(&elem_ty, &old_name);
-                self.line(format!("{} = {copy};", value_var(result)));
-                self.emit_region_tag(result)?;
             }
             InstOp::ArrayRepeat { value, len } => {
                 let result = result.ok_or_else(|| {
@@ -2039,21 +2272,34 @@ impl<'a> FunctionEmitter<'a> {
                     "  for (int32_t {count}_i = 0; {count}_i < {count}; {count}_i++) {{"
                 ));
                 let elem_ty = self.value_type(*value)?.clone();
-                let retain_start = self.out.len();
-                self.emit_retain(&elem_ty, &value_var(*value));
-                let added = self.out.split_off(retain_start);
-                for line in added.lines() {
-                    self.out.push_str("    ");
-                    self.out.push_str(line.trim_start());
-                    self.out.push('\n');
-                }
+                let slot_value =
+                    if self.function.static_pure_data && type_needs_copy_helper(&elem_ty) {
+                        let elem_var = self.next_temp();
+                        let c_ty = self.table.c_type(&elem_ty);
+                        let copied = copy_value_expr(self.table, &elem_ty, &value_var(*value));
+                        self.out
+                            .push_str(&format!("    {c_ty} {elem_var} = {copied};\n"));
+                        self.out
+                            .push_str("    if (ctx->status != EM_LOW_OK) { return; }\n");
+                        elem_var
+                    } else {
+                        let retain_start = self.out.len();
+                        self.emit_retain(&elem_ty, &value_var(*value));
+                        let added = self.out.split_off(retain_start);
+                        for line in added.lines() {
+                            self.out.push_str("    ");
+                            self.out.push_str(line.trim_start());
+                            self.out.push('\n');
+                        }
+                        value_var(*value)
+                    };
                 let slot = self.next_temp();
                 self.line(format!(
                     "    unsigned char *{slot} = {result_var}->data + (size_t){count}_i * {};",
                     storage.elem_size()
                 ));
                 let store_start = self.out.len();
-                self.emit_store_slot(&storage, &slot, &value_var(*value))?;
+                self.emit_store_slot(&storage, &slot, &slot_value)?;
                 let added = self.out.split_off(store_start);
                 for line in added.lines() {
                     self.out.push_str("    ");
@@ -2099,13 +2345,25 @@ impl<'a> FunctionEmitter<'a> {
                 ));
                 for (index, elem_value) in elems.iter().enumerate() {
                     let elem_ty = self.value_type(*elem_value)?.clone();
-                    self.emit_retain(&elem_ty, &value_var(*elem_value));
+                    let slot_value = if self.function.static_pure_data
+                        && type_needs_copy_helper(&elem_ty)
+                    {
+                        let elem_var = self.next_temp();
+                        let c_ty = self.table.c_type(&elem_ty);
+                        let copied = copy_value_expr(self.table, &elem_ty, &value_var(*elem_value));
+                        self.line(format!("{c_ty} {elem_var} = {copied};"));
+                        self.emit_status_check();
+                        elem_var
+                    } else {
+                        self.emit_retain(&elem_ty, &value_var(*elem_value));
+                        value_var(*elem_value)
+                    };
                     let slot = self.next_temp();
                     self.line(format!(
                         "unsigned char *{slot} = {result_var}->data + (size_t){index} * {};",
                         storage.elem_size()
                     ));
-                    self.emit_store_slot(&storage, &slot, &value_var(*elem_value))?;
+                    self.emit_store_slot(&storage, &slot, &slot_value)?;
                 }
                 self.emit_region_tag(result)?;
             }
@@ -2186,6 +2444,7 @@ impl<'a> FunctionEmitter<'a> {
                         "OwnershipUnique without result",
                     )
                 })?;
+                self.bump_ownership_probe();
                 self.line(format!(
                     "{} = emela_low_array_ownership_unique(ctx, {}) ? INT32_C(1) : INT32_C(0);",
                     value_var(result),
@@ -2341,6 +2600,47 @@ impl<'a> FunctionEmitter<'a> {
                         format!("Drop operand has unsupported type {value_ty}"),
                     ));
                 }
+            }
+            InstOp::Move { value } => {
+                let result = result.ok_or_else(|| {
+                    self.error(LowCErrorKind::UnsupportedOperation, "Move without result")
+                })?;
+                let value_ty = self.value_type(*value)?.clone();
+                self.emit_check_live(&value_ty, &value_var(*value));
+                self.line(format!("{} = {};", value_var(result), value_var(*value)));
+                self.emit_region_tag(result)?;
+            }
+            InstOp::CopyValue { value } => {
+                let result = result.ok_or_else(|| {
+                    self.error(
+                        LowCErrorKind::UnsupportedOperation,
+                        "CopyValue without result",
+                    )
+                })?;
+                let value_ty = self.value_type(*value)?.clone();
+                self.bump_value_copy();
+                let expr = if matches!(value_ty, Type::Array(_) | Type::Record(_) | Type::Sum(_))
+                    && type_needs_copy_helper(&value_ty)
+                {
+                    match &value_ty {
+                        Type::Array(_) => {
+                            copy_value_expr(self.table, &value_ty, &value_var(*value))
+                        }
+                        Type::Record(_) | Type::Sum(_) => format!(
+                            "emela_low_copy_t{}(ctx, &{})",
+                            self.table.index_of(&value_ty),
+                            value_var(*value)
+                        ),
+                        _ => value_var(*value),
+                    }
+                } else {
+                    value_var(*value)
+                };
+                self.line(format!("{} = {expr};", value_var(result)));
+                if type_needs_copy_helper(&value_ty) {
+                    self.emit_status_check();
+                }
+                self.emit_region_tag(result)?;
             }
             InstOp::Alias { value } => {
                 let result = result.ok_or_else(|| {
@@ -2687,6 +2987,17 @@ impl<'a> FunctionEmitter<'a> {
                 cond,
                 then_branch,
                 else_branch,
+            } if self.function.static_pure_data && self.const_bools.contains_key(cond) => {
+                if self.const_bools.get(cond) == Some(&true) {
+                    self.emit_branch(then_branch)?;
+                } else {
+                    self.emit_branch(else_branch)?;
+                }
+            }
+            Terminator::CondBr {
+                cond,
+                then_branch,
+                else_branch,
             } => {
                 self.line(format!("if ({} != 0) {{", value_var(*cond)));
                 let saved = self.out.clone();
@@ -2709,6 +3020,27 @@ impl<'a> FunctionEmitter<'a> {
                     self.out.push('\n');
                 }
                 self.line("}");
+            }
+            Terminator::Guard { cond, pass, fail }
+                if self.function.static_pure_data && self.const_bools.contains_key(cond) =>
+            {
+                if self.const_bools.get(cond) == Some(&true) {
+                    let branch = pass.as_ref().ok_or_else(|| {
+                        self.error(
+                            LowCErrorKind::UnsupportedOperation,
+                            "Guard without pass branch",
+                        )
+                    })?;
+                    self.emit_branch(branch)?;
+                } else {
+                    let branch = fail.as_ref().ok_or_else(|| {
+                        self.error(
+                            LowCErrorKind::UnsupportedOperation,
+                            "Guard without fail branch",
+                        )
+                    })?;
+                    self.emit_branch(branch)?;
+                }
             }
             Terminator::Guard { cond, pass, fail } => {
                 let pass = pass.as_ref().ok_or_else(|| {

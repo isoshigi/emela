@@ -236,6 +236,23 @@ unsigned char *emela_low_array_set_unique_slot(em_low_ctx *ctx, em_low_array *ar
   return array->data + (size_t)index * elem_size;
 }
 
+unsigned char *emela_low_array_set_static_slot(em_low_ctx *ctx, em_low_array *array,
+                                               int32_t index, size_t elem_size,
+                                               int32_t elem_mode) {
+  emela_low_array_check_live(ctx, array);
+  if (ctx->status != EM_LOW_OK) {
+    return NULL;
+  }
+  if (!emela_low_array_check_layout(ctx, array, elem_size, elem_mode)) {
+    return NULL;
+  }
+  if (index < 0 || (uint32_t)index >= (uint32_t)array->len) {
+    emela_low_set_defect(ctx, EM_LOW_DEFECT_INDEX_OUT_OF_BOUNDS);
+    return NULL;
+  }
+  return array->data + (size_t)index * elem_size;
+}
+
 em_low_array *emela_low_array_copy_checked(em_low_ctx *ctx, em_low_array *array, int32_t index,
                                            size_t elem_size, int32_t elem_mode) {
   emela_low_array_check_live(ctx, array);

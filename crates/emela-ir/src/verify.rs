@@ -684,6 +684,7 @@ impl<'a> Checker<'a> {
         self.check_region_resets();
         self.check_order_tokens();
         self.check_consumption();
+        self.check_static_pure_data();
         for record in &f.rewrites {
             self.errors.extend(check_rewrite_record(f, record));
         }
@@ -2764,6 +2765,159 @@ impl<'a> Checker<'a> {
                             }
                         }
                     }
+                    InstOp::Move { value } => {
+                        let result = self.require_result(inst.result, bid, "Move");
+                        let input = self.use_value(*value, point, Some(bid), "Move operand");
+                        if let (Some(v), Some(rv)) = (input, result)
+                            && value_exists_in(self.f, v)
+                            && value_exists_in(self.f, rv)
+                        {
+                            let src = self.f.values[v].facts.clone();
+                            let dst = self.f.values[rv].facts.clone();
+                            if src.ty != dst.ty || src.repr != dst.repr {
+                                self.error(
+                                    Some(bid),
+                                    ErrorKind::InvalidAlias,
+                                    format!(
+                                        "move result {} must keep type {} and representation {}, found {} / {}",
+                                        value_name(self.f, rv),
+                                        src.ty,
+                                        src.repr,
+                                        dst.ty,
+                                        dst.repr
+                                    ),
+                                );
+                            }
+                            if !matches!(
+                                src.ownership,
+                                Some(Ownership::Owned | Ownership::Unique | Ownership::Shared)
+                            ) {
+                                self.error(
+                                    Some(bid),
+                                    ErrorKind::InvalidAlias,
+                                    format!(
+                                        "move operand {} must carry an owning ownership fact, found {:?}",
+                                        value_name(self.f, v),
+                                        src.ownership
+                                    ),
+                                );
+                            }
+                            if dst.ownership != src.ownership {
+                                self.error(
+                                    Some(bid),
+                                    ErrorKind::InvalidAlias,
+                                    format!(
+                                        "move result {} must preserve the ownership fact {:?} of operand {}, found {:?}",
+                                        value_name(self.f, rv),
+                                        src.ownership,
+                                        value_name(self.f, v),
+                                        dst.ownership
+                                    ),
+                                );
+                            }
+                            if dst.region != src.region
+                                || dst.range != src.range
+                                || dst.element_layout != src.element_layout
+                                || dst.sizes != src.sizes
+                            {
+                                self.error(
+                                    Some(bid),
+                                    ErrorKind::InvalidAlias,
+                                    format!(
+                                        "move result {} must preserve the region, range, element layout and sizes of {}",
+                                        value_name(self.f, rv),
+                                        value_name(self.f, v)
+                                    ),
+                                );
+                            }
+                            if dst.effects != src.effects || dst.defects != src.defects {
+                                self.error(
+                                    Some(bid),
+                                    ErrorKind::InvalidAlias,
+                                    format!(
+                                        "move result {} must preserve the effects and defects facts of {}",
+                                        value_name(self.f, rv),
+                                        value_name(self.f, v)
+                                    ),
+                                );
+                            }
+                            if let Provenance::Derived { sources, .. } = &dst.provenance
+                                && !sources.contains(value)
+                            {
+                                self.error(
+                                    Some(bid),
+                                    ErrorKind::InvalidAlias,
+                                    format!(
+                                        "derived move result {} must name its source {} in provenance",
+                                        value_name(self.f, rv),
+                                        value_name(self.f, v)
+                                    ),
+                                );
+                            }
+                        }
+                    }
+                    InstOp::CopyValue { value } => {
+                        let result = self.require_result(inst.result, bid, "CopyValue");
+                        let input = self.use_value(*value, point, Some(bid), "CopyValue operand");
+                        if let (Some(v), Some(rv)) = (input, result)
+                            && value_exists_in(self.f, v)
+                            && value_exists_in(self.f, rv)
+                        {
+                            let src = self.f.values[v].facts.clone();
+                            let dst = self.f.values[rv].facts.clone();
+                            if src.ty != dst.ty || src.repr != dst.repr {
+                                self.error(
+                                    Some(bid),
+                                    ErrorKind::InvalidAlias,
+                                    format!(
+                                        "copy result {} must keep type {} and representation {}, found {} / {}",
+                                        value_name(self.f, rv),
+                                        src.ty,
+                                        src.repr,
+                                        dst.ty,
+                                        dst.repr
+                                    ),
+                                );
+                            }
+                            if dst.element_layout != src.element_layout || dst.sizes != src.sizes {
+                                self.error(
+                                    Some(bid),
+                                    ErrorKind::InvalidAlias,
+                                    format!(
+                                        "copy result {} must preserve the element layout and sizes of {}",
+                                        value_name(self.f, rv),
+                                        value_name(self.f, v)
+                                    ),
+                                );
+                            }
+                            if matches!(src.ty, Type::Array(_))
+                                && dst.ownership != Some(Ownership::Unique)
+                            {
+                                self.error(
+                                    Some(bid),
+                                    ErrorKind::InvalidAlias,
+                                    format!(
+                                        "copy of an array must produce Unique ownership, found {:?} on {}",
+                                        dst.ownership,
+                                        value_name(self.f, rv)
+                                    ),
+                                );
+                            }
+                            if let Provenance::Derived { sources, .. } = &dst.provenance
+                                && !sources.contains(value)
+                            {
+                                self.error(
+                                    Some(bid),
+                                    ErrorKind::InvalidAlias,
+                                    format!(
+                                        "derived copy result {} must name its source {} in provenance",
+                                        value_name(self.f, rv),
+                                        value_name(self.f, v)
+                                    ),
+                                );
+                            }
+                        }
+                    }
                     InstOp::RegionReset { region } => {
                         if let Some(v) = inst.result {
                             self.error(
@@ -2894,6 +3048,78 @@ impl<'a> Checker<'a> {
                                             "conversion result {} must have Derived provenance citing its input {}",
                                             value_name(self.f, rv),
                                             value_name(self.f, *value)
+                                        ),
+                                    );
+                                }
+                            }
+                            if let Some(input_value) = input {
+                                let src = self.f.values[input_value].facts.clone();
+                                let dst = self.f.values[rv].facts.clone();
+                                if dst.ownership != src.ownership {
+                                    self.error(
+                                        Some(bid),
+                                        ErrorKind::InvalidAlias,
+                                        format!(
+                                            "conversion result {} must preserve the ownership fact {:?} of input {}, found {:?}",
+                                            value_name(self.f, rv),
+                                            src.ownership,
+                                            value_name(self.f, input_value),
+                                            dst.ownership
+                                        ),
+                                    );
+                                }
+                                if dst.range != src.range {
+                                    self.error(
+                                        Some(bid),
+                                        ErrorKind::InvalidAlias,
+                                        format!(
+                                            "conversion result {} must preserve the integer range of input {}",
+                                            value_name(self.f, rv),
+                                            value_name(self.f, input_value)
+                                        ),
+                                    );
+                                }
+                                if dst.sizes != src.sizes {
+                                    self.error(
+                                        Some(bid),
+                                        ErrorKind::InvalidAlias,
+                                        format!(
+                                            "conversion result {} must preserve the size facts of input {}",
+                                            value_name(self.f, rv),
+                                            value_name(self.f, input_value)
+                                        ),
+                                    );
+                                }
+                                if dst.element_layout != src.element_layout {
+                                    self.error(
+                                        Some(bid),
+                                        ErrorKind::InvalidAlias,
+                                        format!(
+                                            "conversion result {} must preserve the element layout of input {}",
+                                            value_name(self.f, rv),
+                                            value_name(self.f, input_value)
+                                        ),
+                                    );
+                                }
+                                if dst.effects != src.effects {
+                                    self.error(
+                                        Some(bid),
+                                        ErrorKind::InvalidAlias,
+                                        format!(
+                                            "conversion result {} must preserve the effects row of input {}",
+                                            value_name(self.f, rv),
+                                            value_name(self.f, input_value)
+                                        ),
+                                    );
+                                }
+                                if dst.defects != src.defects {
+                                    self.error(
+                                        Some(bid),
+                                        ErrorKind::InvalidAlias,
+                                        format!(
+                                            "conversion result {} must preserve the defects row of input {}",
+                                            value_name(self.f, rv),
+                                            value_name(self.f, input_value)
                                         ),
                                     );
                                 }
@@ -4040,6 +4266,153 @@ impl<'a> Checker<'a> {
         }
     }
 
+    fn check_static_pure_data(&mut self) {
+        let f = self.f;
+        if !f.static_pure_data {
+            return;
+        }
+        let mut const_bools: FxHashMap<ValueId, bool> = FxHashMap::default();
+        for (_, block) in f.blocks.iter() {
+            for inst in &block.insts {
+                if let (InstOp::Const(Const::Bool(value)), Some(result)) = (&inst.op, inst.result) {
+                    const_bools.insert(result, *value);
+                }
+            }
+        }
+        let mut runtime_reachable: FxHashSet<BlockId> = FxHashSet::default();
+        let mut stack = vec![f.entry];
+        runtime_reachable.insert(f.entry);
+        while let Some(bid) = stack.pop() {
+            if !block_exists_in(f, bid) {
+                continue;
+            }
+            let Some(term) = &f.blocks[bid].term else {
+                continue;
+            };
+            let mut targets = Vec::new();
+            match term {
+                Terminator::Br(branch) => targets.push(branch.target),
+                Terminator::CondBr {
+                    cond,
+                    then_branch,
+                    else_branch,
+                } => match const_bools.get(cond) {
+                    Some(true) => targets.push(then_branch.target),
+                    Some(false) => targets.push(else_branch.target),
+                    None => {
+                        targets.push(then_branch.target);
+                        targets.push(else_branch.target);
+                    }
+                },
+                Terminator::Guard { cond, pass, fail } => match const_bools.get(cond) {
+                    Some(true) => targets.extend(pass.iter().map(|b| b.target)),
+                    Some(false) => targets.extend(fail.iter().map(|b| b.target)),
+                    None => {
+                        targets.extend(pass.iter().map(|b| b.target));
+                        targets.extend(fail.iter().map(|b| b.target));
+                    }
+                },
+                Terminator::Defect(_)
+                | Terminator::Fail { .. }
+                | Terminator::Return { .. }
+                | Terminator::Unreachable => {}
+            }
+            for target in targets {
+                if block_exists_in(f, target) && runtime_reachable.insert(target) {
+                    stack.push(target);
+                }
+            }
+        }
+        for (bid, block) in f.blocks.iter() {
+            let reachable = runtime_reachable.contains(&bid);
+            for (ii, inst) in block.insts.iter().enumerate() {
+                match &inst.op {
+                    InstOp::Share { .. } => self.error(
+                        Some(bid),
+                        ErrorKind::ContractViolation,
+                        format!(
+                            "static pure-data function contains reference-counted Share at instruction {ii}"
+                        ),
+                    ),
+                    InstOp::Drop { .. } => self.error(
+                        Some(bid),
+                        ErrorKind::ContractViolation,
+                        format!(
+                            "static pure-data function contains reference-counted Drop at instruction {ii}"
+                        ),
+                    ),
+                    InstOp::OwnershipUnique { .. } if reachable => self.error(
+                        Some(bid),
+                        ErrorKind::ContractViolation,
+                        format!(
+                            "static pure-data function reaches a runtime OwnershipUnique probe at instruction {ii}"
+                        ),
+                    ),
+                    InstOp::ArraySetUnique {
+                        unique_guard: Some(_),
+                        ..
+                    } if reachable => self.error(
+                        Some(bid),
+                        ErrorKind::ContractViolation,
+                        format!(
+                            "static pure-data function reaches a runtime uniqueness guard at instruction {ii}"
+                        ),
+                    ),
+                    InstOp::DirectCall { .. } if reachable => self.error(
+                        Some(bid),
+                        ErrorKind::ContractViolation,
+                        format!(
+                            "static pure-data function reaches a direct call at instruction {ii}"
+                        ),
+                    ),
+                    InstOp::Observe(_) if reachable => self.error(
+                        Some(bid),
+                        ErrorKind::ContractViolation,
+                        format!(
+                            "static pure-data function reaches an observation event at instruction {ii}"
+                        ),
+                    ),
+                    InstOp::RegionReset { .. } if reachable => self.error(
+                        Some(bid),
+                        ErrorKind::ContractViolation,
+                        format!(
+                            "static pure-data function reaches a region reset at instruction {ii}"
+                        ),
+                    ),
+                    InstOp::ReprConvert { .. } if reachable => self.error(
+                        Some(bid),
+                        ErrorKind::ContractViolation,
+                        format!(
+                            "static pure-data function reaches a representation conversion at instruction {ii}"
+                        ),
+                    ),
+                    InstOp::Alias { .. } if reachable => self.error(
+                        Some(bid),
+                        ErrorKind::ContractViolation,
+                        format!(
+                            "static pure-data function reaches an alias at instruction {ii}"
+                        ),
+                    ),
+                    InstOp::StringAppend { .. } if reachable => self.error(
+                        Some(bid),
+                        ErrorKind::ContractViolation,
+                        format!(
+                            "static pure-data function reaches a string append at instruction {ii}"
+                        ),
+                    ),
+                    _ => {}
+                }
+            }
+            if reachable && matches!(block.term, Some(Terminator::Fail { .. })) {
+                self.error(
+                    Some(bid),
+                    ErrorKind::ContractViolation,
+                    "static pure-data function reaches a fail terminator".to_owned(),
+                );
+            }
+        }
+    }
+
     fn check_order_tokens(&mut self) {
         let f = self.f;
         let nblocks = f.blocks.len();
@@ -4188,6 +4561,9 @@ fn contract_operands(op: &InstOp) -> Vec<ValueId> {
 }
 
 fn consumed_operands(op: &InstOp) -> Vec<ValueId> {
+    if let InstOp::Move { value } = op {
+        return vec![*value];
+    }
     let Some(cid) = contract_for_op(op) else {
         return Vec::new();
     };
@@ -4207,9 +4583,11 @@ pub(crate) fn inst_used_values(inst: &Instruction) -> Vec<ValueId> {
             vec![*lhs, *rhs]
         }
         InstOp::Unary { operand, .. } => vec![*operand],
-        InstOp::Sqrt { value } | InstOp::FloatNeg { value } | InstOp::Share { value } => {
-            vec![*value]
-        }
+        InstOp::Sqrt { value }
+        | InstOp::FloatNeg { value }
+        | InstOp::Share { value }
+        | InstOp::Move { value }
+        | InstOp::CopyValue { value } => vec![*value],
         InstOp::ArrayLen { array } => vec![*array],
         InstOp::ArrayGet {
             array,

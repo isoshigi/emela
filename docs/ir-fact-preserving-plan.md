@@ -1,13 +1,13 @@
 # Plan IR and memory-strategy planner: foundation record
 
 Status: implemented as an explicit layer in `crates/emela-ir/src/plan/` and covered by
-`crates/emela-ir/tests/plan.rs` (44 tests), `crates/emela-ir/tests/analysis_materialize.rs`
+`crates/emela-ir/tests/plan.rs` (77 tests), `crates/emela-ir/tests/analysis_materialize.rs`
 (60 proof-analysis and materialisation tests), and the real-benchmark integration test
 `crates/emela-driver/tests/ir_fact_plan.rs`. An explicit non-default C emission path for the
 materialised Low SSA is implemented in `emela-codegen-c::low`, recorded in
 [`ir-fact-preserving-low-ssa-c.md`](ir-fact-preserving-low-ssa-c.md) and covered by
-`crates/emela-codegen-c/tests/low.rs` and `crates/emela-driver/tests/ir_fact_low_c.rs` (30
-differential tests), with an explicit opt-in driver boundary in
+`crates/emela-codegen-c/tests/low.rs` (4 tests) and `crates/emela-driver/tests/ir_fact_low_c.rs`
+(33 differential tests), with an explicit opt-in driver boundary in
 `emela_driver::fact_pipeline` covered by `crates/emela-driver/tests/ir_fact_plan_pipeline.rs`
 (7 tests) and recorded in
 [`ir-fact-preserving-plan-pipeline.md`](ir-fact-preserving-plan-pipeline.md). The Plan IR and
@@ -64,6 +64,10 @@ The public surface is in `emela_ir::plan` (`crates/emela-ir/src/plan/mod.rs`):
 - `cfg.rs`: dominance, natural-loop and edge helpers shared by the planner and verifier.
 - `proofs.rs`: shared sound range/size and unique/shared-free proof inference used by the
   planner, verifier and public analysis.
+- `ownership.rs`: static pure-data ownership planning and verification for pure-data loop
+  kernels that mutate arrays: explicit entry copies, explicit copy/move resolution of `Share`,
+  explicit operand/extraction copies, linear ownership fixed points and static resolution of
+  ownership-count COW probes.
 
 ## 2. Vocabulary
 
@@ -74,7 +78,7 @@ The public surface is in `emela_ir::plan` (`crates/emela-ir/src/plan/mod.rs`):
 - the input facts snapshot and the planned facts;
 - `StrategyPlan`:
   - `Selected { strategy, cost, rule }` where `MemoryStrategy` is `Stack`, `Inline`,
-    `Borrowed`, `Unique`, `Region(RegionId)` or `ReferenceCounted`;
+    `Borrowed`, `Unique`, `Region(RegionId)`, `StaticOwned` or `ReferenceCounted`;
   - `RcFallback { reason, cost }`;
   - `Deopt { reason }`.
   Reference counting is one selectable strategy in the same enum, not the default for every
@@ -88,7 +92,9 @@ The public surface is in `emela_ir::plan` (`crates/emela-ir/src/plan/mod.rs`):
   `InlineAggregate { fields }`) and a recursive element shape, so nested arrays such as
   `Array[Array[Int]]` and record elements such as n-body's seven-`Float` `Body` have explicit
   layouts. Inline aggregate layouts are validated against the record field types and field
-  representations.
+  representations. A value's own array layout is its source `element_layout` fact when present;
+  a nested array shape uses the common `element_layout` fact of source values of that array
+  type when they agree and keeps the type-directed default otherwise.
 - `AggregatePlan` with `AggregateUsage`: `KeepValue`, `Destructure { reason }`,
   `ReuseInPlace { reason }` or `Deopt { reason }`. The usage is one enum choice, so
   destructuring and in-place reuse are mutually exclusive. A choice records its proof rule,
@@ -112,7 +118,13 @@ The public surface is in `emela_ir::plan` (`crates/emela-ir/src/plan/mod.rs`):
 - `release_points` (`ReleasePoint`: source position, `Drop` or `WithRelease`, obligation,
   preserved flag and reason);
 - `blocks` (`PlanBlock` with `PlanOp` list and source terminator):
-  `Source`, `Alias`, `RcShare`, `Release`, `Observe`, `ElideDrop` and `RegionReset`;
+  `Source`, `Alias`, `RcShare`, `Release`, `Observe`, `ElideDrop`, `RegionReset`,
+  `StaticEntryCopy`, `StaticShareMove`, `StaticShareCopy`, `ElideOwnershipProbe` and
+  `StaticSetUnique`;
+- `static_ownership: Option<StaticOwnershipPlan>`: when present, the explicit static
+  pure-data ownership decisions for the function (entry copies, `Share` moves/copies, resolved
+  ownership probes, explicit operand/extraction copies and proved unique array values). Every
+  guard records `GuardResolution` (`Runtime`, `AlwaysPass` or `AlwaysFail`);
 - `decision_log` (`DecisionRecord`: subject, kind, rule, outcome, detail, cost, fallback and
   fact transitions);
 - `function_constraints` (`FunctionConstraints`: effective fail/suspend/host/with-release
@@ -341,7 +353,36 @@ For pure-data values (no obligations):
     proof unavailable), or `Deopt` when a constraint or obligation is unknown or boundary-like.
 - **Sized containers:** arrays of records get `InlineAggregate { fields }` when the element
   record is pure data and the field representations are compatible; otherwise `Word`.
-  Nested arrays use `Word` at each array level and recurse the element shape.
+  Nested arrays recurse the element shape and use `Word` for array-valued elements; a nested
+  array type whose source values all carry the same element layout fact uses that fact, and a
+  missing or conflicting layout fact keeps the type-directed default.
+
+Before a candidate is admitted, the planner checks that any planned representation change is
+expressible as a `ReprConvert` whose result preserves the source ownership, range, size facts,
+element layout, effects and defects, and whose scoped-region introduction is allowed on an
+exclusively owned fresh allocation with no existing region. A candidate whose planned ownership
+would differ from the source across a representation change (for example `Borrowed` on a
+`Repr::Region` source, or `Unique` on a non-`Ref` source with shared ownership) is skipped, and a
+`Region` candidate requires a fresh uniquely owned value with no existing region and a real
+representation change with a valid conversion kind so the conversion result carries the new
+scoped region fact. Equal input and planned representations need no `ReprConvert` only when no
+scoped region is introduced and the planned array element layout equals the input layout fact.
+The shape plan takes the source array element layout fact when one is present, and a
+same-representation strategy may record only ownership proofs (`Borrowed` or derived `Unique`)
+in its planned facts while the materialised value keeps its input facts. The plan verifier
+enforces the same preservation rules: a non-deopt same-representation plan may change only the
+ownership proof and must preserve the element layout, region, range, sizes, effects, defects and
+provenance; a representation-changing plan requires a feasible conversion kind and preserves
+ownership, range, sizes, element layout, effects and defects together with the region rules
+before materialisation. An array value without
+an element layout fact cannot use a same-representation non-deopt strategy because its shape
+would synthesize a layout that the materialised value does not carry, so it falls back to
+`Deopt` with `PreserveOriginal` and keeps the absent layout. A fresh allocation whose input
+representation is already `Repr::Region` without a region fact cannot select a `Region` strategy
+and uses another feasible strategy or fallback. After strategy selection, any non-deopt strategy
+whose planned conversion still cannot satisfy those preservation rules falls back to `Deopt`
+with `FallbackCode::PreserveOriginal` and the source facts, so a successful plan with verified
+source facts materialises and verifies.
 
 ### 3.4 Aggregates, guards and releases
 
@@ -367,6 +408,105 @@ For pure-data values (no obligations):
 - The fallback plan on every decision is one of `Guarded { guard, fail_block, fallback }`,
   `ReferenceCounted { reason, release_sites }` or `Deopt { reason }`. Missing fallbacks are a
   verifier error.
+
+### 3.4.1 Static pure-data ownership plan
+
+`ownership.rs` derives a static pure-data ownership plan for a function when all of its values
+carry pure-data obligations, the function constraints are total (no fail, suspension, host
+interaction or `with` release), no value, result or type-obligation type contains a `String` or
+`Error` (checked recursively through array, record and sum fields), no instruction is a
+`DirectCall`, `Observe`, `ReprConvert`, `RegionReset`, `Alias`, `StringAppend`, `Move` or
+`CopyValue`, no terminator
+is `Fail`, the function contains a natural loop and an array mutation together with a `Share` or
+`OwnershipUnique` instruction, no module direct-call edge involves the function, and any metadata
+escape entry is not an explicit `Unknown`. Input representations must also already match the
+representations the static plan uses: scalar `Int`/`Bool`/`Float` values must carry their scalar
+representation, non-heap `Record` values must carry `InlineAggregate`, and every `Array` value
+must carry an element layout fact because static materialisation reuses the source value and
+its facts without a representation conversion. A non-natural input representation would
+require a reachable `ReprConvert` during materialisation, and an array value without an element
+layout fact cannot preserve its absent layout in a static shape plan, so such a function is
+outside the static fragment and keeps the non-static path. Static planning preserves the input
+element layout on every array shape and derives only proved `Unique` ownership on
+`statically_owned` arrays. A function outside these conditions, or whose static proof fails (for
+example a standalone unguarded `ArraySetUnique` whose operand is not statically unique), keeps
+the existing per-value strategies and reference-counted/deopt fallbacks. The
+planner records the derived plan in `PlanFunction.static_ownership`; the verifier re-runs the
+same deterministic analysis, rejects recorded call constraints or module call edges on a
+function with a static plan, and requires exact equality, so a forged plan, guard resolution,
+copy list or uniqueness claim is rejected.
+
+The plan is built from a field-sensitive ownership fixed point and liveness:
+
+- **Fixed-point convergence.** Ownership equations are monotone over the finite field-path
+  boolean lattice. The fixed point starts from every tracked field path as true and iterates
+  to equality; a missing ownership entry is false, every reachable incoming argument of a
+  block/loop/join parameter must prove `Some(true)` for the same path, an empty incoming set
+  proves nothing, and field paths of non-active sum variants are vacuously owned when
+  constructed by `EnumNew`. Non-owned inputs therefore remove their paths and the removal
+  propagates through arguments and definitions to convergence. Each fixed-point loop verifies
+  convergence and fails closed (`None`, keeping the non-static path) if its finite iteration
+  bound is exceeded; no unconverged optimistic intermediate state is accepted. The decision
+  loops likewise only upgrade copy flags and probe resolutions and fail closed if they do not
+  reach a fixed point.
+
+- **Entry copy of externally shared parameters.** An array or heap-bearing aggregate parameter
+  with any non-read-only use is copied once at entry with an explicit `CopyValue`; body uses of
+  the parameter refer to the unique copy. The entry copy is only allowed when
+  `param_entry_copy_safe` proves that no observation use of the parameter is reachable from any
+  `ArraySetUnique` mutation point in the CFG (accounting for instruction order within a block).
+  A parameter that is observed after a mutation keeps its shared value and the later COW probes
+  resolve to explicit copying arms instead; this preserves caller/input value semantics.
+- **Share resolution.** Every source `Share { value }` is resolved either to `StaticShareMove`
+  (an identity token transfer, materialised as `Move`) when `value` is statically unique and not
+  live after the share, or to `StaticShareCopy` (an explicit deep copy, materialised as
+  `CopyValue`) when the source remains live or its storage may be aliased. The ownership fixed
+  point upgrades a candidate move to a copy when the source is not proven owned.
+- **Linear branch parameters.** Block/loop/join parameters receive owned fields only when every
+  reachable incoming argument has `owned_at(argument, field_path) == Some(true)` (an absent
+  entry or an empty incoming set proves nothing), the argument is not directly live-in at the
+  target block (which would create a second live name of the same storage), and the same
+  argument is not passed twice in one branch. Field paths propagate through intermediate block
+  parameters and loop/join edges, so a shared record or array passed through an intermediate
+  parameter stays unowned unless every incoming path is proved owned. Duplicate heap field
+  operands in one construction and duplicate extractions of the same aggregate field are forced
+  to explicit copies. A source `Share` result that is mutated while its source is observed is
+  therefore isolated by explicit copies rather than runtime owner counts.
+- **Construction and extraction.** `RecordNew`/`EnumNew` heap fields are moved when the field
+  value is dead after construction and owned; otherwise an explicit `CopyValue` is inserted
+  before the constructor (`StaticOperandCopy`). `ArraySetUnique`/`ArraySetCopy` heap values use
+  the same rule. Heap-bearing `ArrayGet`/`ArrayGetProven` results always get an explicit
+  `CopyValue` after the get; `RecordGet`/`EnumField` heap results move only when the base is
+  solely read by tag/field extraction and the selected field path is owned, otherwise they get
+  an explicit extraction copy. `ArrayRepeat`/`ArrayFromList` allocate fresh copies of
+  heap-bearing elements in static mode. Nested arrays, records and sums are tracked by field
+  access paths.
+- **COW probe resolution.** An `OwnershipUnique` probe is recognized only when its result is
+  used solely by a `Guard` terminator whose pass/fail branches are a single `ArraySetUnique`
+  (with that probe as `unique_guard`) and a single `ArraySetCopy` with the same array, index,
+  value and bounds guard, joining through one block parameter. Any other probe use keeps the
+  existing reference-counted path. For a recognized probe the planner resolves `AlwaysPass`
+  when the converged ownership map proves the array operand owned at that point, otherwise
+  `AlwaysFail`; a reachable probe resolution only moves from pass to fail in the outer fixed
+  point, so a pass arm is selected only for a proved owned operand and a later ownership upgrade
+  keeps the conservative copying arm. A pass resolution elides the probe and materialises an
+  in-place store with no runtime uniqueness guard (`StaticSetUnique`); a fail resolution takes
+  the explicit `ArraySetCopy` arm. No runtime `OwnershipUnique` probe remains on a reachable
+  static path, and static in-place stores use the owner-count-free C slot helper
+  (`emela_low_array_set_static_slot`); the non-static C path keeps `OwnershipUnique` and the
+  `emela_low_array_set_unique_slot` owner-count check.
+- **Drops and release obligations.** Pure-data `Drop` instructions are elided through the
+  existing release-point mechanism; `StaticOwned` values have `NoDrop` shape and no per-value
+  release. Values with finalizer, `with`, host, untracked or unknown obligations never enter this
+  plan and retain the reference-counted fallback, preserved release points and ordered
+  `Observe(WithRelease)` events described in §3.1 and §3.4.
+- **Facts and operations.** Heap-bearing values in a static plan select
+  `MemoryStrategy::StaticOwned`; arrays in `statically_owned` derive `Ownership::Unique`, while
+  arrays whose token is not proved unique keep their input ownership fact and aggregates keep
+  their input ownership facts. Representation is unchanged (no conversions are needed). The
+  plan emits no `RcShare`, `Release`, `Alias`, reference-counted fallback or deopt strategy; its
+  explicit copies are separate from reference counting and are reported by materialisation/C
+  statistics.
 
 ### 3.5 Low SSA materialisation boundary
 
@@ -437,6 +577,48 @@ and its own fallback/guard/release-emission checks, then builds Low SSA and veri
   function-region reset is at the end of every function exit block after all other instructions,
   appears once per exit block, and never inside a natural loop. Static/Heap/Host regions cannot
   be reset.
+- `ReprConvert { value, to, kind }`: a value-preserving representation conversion. The result
+  keeps the input's type and must preserve its ownership, range, size facts, element layout,
+  effects row and defects row exactly; the representation changes according to `kind`, the
+  region may be preserved, dropped or introduced under the scoped-region rules above, and the
+  result carries `Derived` provenance citing the input. A conversion cannot strengthen or weaken
+  ownership or other preserved facts before a subsequent instruction observes them.
+- `InstOp::Move { value }`: a statically planned identity ownership transfer. It consumes the
+  owning operand token, keeps type, representation, ownership, region, range, layout, size,
+  effects and defects facts on the result exactly as on the operand (a `Shared` or `Owned`
+  operand cannot become `Unique`, and a `Unique` operand cannot become `Shared` or `Owned`). It
+  has no runtime reference-count operation; the evaluator returns the same runtime value and C
+  emits an assignment after the liveness check.
+- `InstOp::CopyValue { value }`: an explicit deep copy of a pure-data array, record or sum.
+  Arrays allocate fresh elements recursively, records/sums copy fields recursively and scalars
+  copy by value; the source is unchanged. An array copy result must carry `Unique` ownership
+  and preserve layout/size facts. The evaluator uses its recursive `copy_value`; the C path
+  uses the generated recursive `emela_low_copy_t<N>` helpers.
+- `PlanFunction.static_ownership` materialisation/verification on top of the above: static
+  plans set `Function.static_pure_data = true`, insert entry and operand/extraction copies,
+  replace each `Share` with `Move`/`CopyValue`, elide resolved ownership probes, emit
+  `ArraySetUnique` without `unique_guard` for pass-resolved stores, and turn a resolved guard
+  into a conditional branch whose condition is a constant boolean so that structurally valid
+  but unreachable arms remain verifiable while emitted C and execution skip them. When a static
+  entry, extraction or operand copy substitutes for a source operand of a moved or copied
+  value, derived provenance source ids in the result facts are rewritten to the substituted
+  copy so `Move`/`CopyValue` provenance checks name the materialised operand. A static `Share`
+  result materialised as `CopyValue` or `Move` receives derived provenance naming its resolved
+  source operand while retaining every source already declared by the result provenance, and
+  non-derived result provenance becomes derived from that source. A static
+  `ArraySetCopy` skips deep-copying the overwritten source element: the evaluator checks the
+  source liveness and destination bounds before copying and then copies every other source slot
+  directly into the result array and stores the replacement at the overwritten index; the C
+  path calls a generated `emela_low_copy_skip_t<N>` helper that checks liveness, layout and
+  destination bounds before allocating the result array or copying surviving elements, skips
+  that index, and then uses the same static slot store. A pass resolution keeps a constant true
+  definition of the probe name; a fail resolution keeps the probe and its unique-store arm
+  inside a structurally reachable but constantly false branch,
+  with a local `Guard` preserving the Low SSA uniqueness-guard contract. The Low SSA verifier
+  checks a `static_pure_data` function for no `Share`/`Drop` anywhere, no `OwnershipUnique`,
+  uniqueness guard, direct call, observation, region reset, representation conversion, alias,
+  string append or `Fail` terminator on any runtime-reachable path (constant boolean branch
+  conditions decide runtime reachability), and no malformed `Move`/`CopyValue` facts.
 - `InstOp::DirectCall { callee, args }`: an explicit direct call with a callee name and argument
   values. The single-function verifier checks the callee name and argument dominance. The module
   verifier (`verify_materialized_module`) checks the call record against the callee signature,
@@ -494,7 +676,9 @@ and its own fallback/guard/release-emission checks, then builds Low SSA and veri
   instruction requires its original representation an explicit roundtrip `ReprConvert` is
   inserted before the instruction or terminator, so converted values feed all consumers and the
   result still verifies. `Alias` results carry the planned non-owning `Borrowed` ownership merged
-  with the source's region/range/layout/size facts.
+  with the source's region/range/layout/size facts. When a source value has a planned
+  representation change, the planner has already admitted only fact-preserving conversions or
+  fallen back to `Deopt` with the source representation.
 - **Killed:** plan-only decision metadata, strategy labels, cost values, proof strings and fallback
   decisions stay in the plan report rather than in executable instructions; `PlanOp::ElideDrop`
   removes a pure-data source `Drop` only when the plan proved a stack/inline/borrowed/region or
@@ -503,7 +687,11 @@ and its own fallback/guard/release-emission checks, then builds Low SSA and veri
   so a verified plan whose result strategy changes e.g. `Share` to `Borrowed` still materialises a
   contract-valid `Share` result. Planned `Borrowed`/derived `Unique` facts that do not change
   representation remain plan proofs; representation changes are represented by conversions and
-  roundtrips.
+  roundtrips. A planned shape takes the source array element layout fact when present, and an
+  array value without that fact falls back to source-preserving `Deopt`, so planned and
+  materialised layout facts match. A nested array shape also takes the common layout fact of
+  source values of its array type when they agree, and otherwise remains a type-directed shape
+  description.
 
 **Fallbacks and guards:** source `Guard` terminators keep their explicit pass and fail branches;
 materialisation refuses a plan guard with a missing branch or fallback. A `Deopt` plan keeps the
@@ -673,7 +861,14 @@ kind and message. They check:
   has a non-empty reason and removes the fact, Derive has a non-empty proof, existing sources
   and the derived fact; Type is unchanged; planned representation is compatible with the type;
   element layouts are valid; effects/defects rows stay separate and never lose atoms; no
-  unproved range narrowing; deopt keeps all input facts.
+  unproved range narrowing; deopt keeps all input facts. Non-deopt planned facts must be
+  materialisable: a same-representation plan may differ from the input facts only by a
+  `Borrowed` or `Unique` ownership proof and must keep the element layout and every other input
+  fact; a representation-changing plan requires a feasible conversion kind and preserves
+  ownership, range, sizes, element layout, effects and defects, and may change or introduce a
+  region fact only under the conversion region rules (an introduced region needs a uniquely
+  owned fresh allocation). Forged same-representation layout or fact changes and forged
+  conversion-fact/region changes are rejected before materialisation.
 - **Decision justification:** every value decision record has a non-empty rule, a fallback
   and matches its value's transitions; selected strategies satisfy their structural proofs
   (Borrowed requires planned `Borrowed` and read-only/non-escaping proof; Unique requires the
@@ -716,7 +911,9 @@ kind and message. They check:
   array store result may introduce a scoped region fact only on a uniquely owned fresh
   allocation result (or preserve a region the input already carries); a conversion, array store
   result or extraction that would place an independently owned object in a scoped region is
-  rejected.
+  rejected. A representation conversion preserves ownership, range, size facts, element layout,
+  effects and defects exactly; strengthening or weakening any of those facts through the
+  conversion is rejected.
 - **Release semantics:** every source `Drop` and `Observe(WithRelease)` must have exactly one
   matching release point at the exact source location, value/order/detail and obligation;
   clearing release point records is rejected, as are duplicate or misplaced records.
@@ -748,6 +945,22 @@ kind and message. They check:
   `Deopt`, which preserves the original convention/plan); a call with `result = None` is
   rejected unless the result convention is `Value` or `Unique`; finalizer-bearing function
   parameters and results use reference counting or deopt.
+- **Static ownership plan checks:** when `static_ownership` is present, the verifier re-runs
+  `plan_static_ownership` from `plan.source` and the recorded metadata and requires exact
+  equality with the recorded plan. A function with recorded direct-call constraints or a module
+  call edge (as either caller or callee) is rejected if it records a static plan. Every source
+  `OwnershipUnique` must have exactly one `ElideOwnershipProbe`; every guard's
+  `GuardResolution` must match the re-derived probe decision; every source `Share` must resolve
+  to `StaticShareMove` or `StaticShareCopy`; every pure-data `Drop` must become `ElideDrop`; and
+  pass-resolved unique stores must be `StaticSetUnique`; a `StaticSetUnique` is rejected unless
+  a static ownership plan is recorded and its source `ArraySetUnique` uniqueness guard has a
+  recorded `AlwaysPass` probe decision for the same array. Synthetic `PlanOp::RegionReset` or
+  `PlanOp::Observe` operations are rejected in a static plan. Entry copy operations must match
+  `entry_copies`; every heap-bearing value must use `StaticOwned`, its planned facts must equal
+  the input facts except proved `Unique` ownership for `statically_owned` arrays; RC/deopt
+  strategies and preserved releases are rejected in a static plan. The plan verifier also
+  verifies the Low SSA function produced by materialisation (including the `static_pure_data`
+  invariant checks above).
 - **Model checks:** every value, parameter, result and call decision has a decision log entry
   with a fallback; `None` fallbacks, empty reasons/rules and malformed debug/name fields are
   rejected.
@@ -778,18 +991,23 @@ trusts:
 
 `execute.rs` keeps the earlier explicit reference translation for semantic tests, and
 `materialize.rs` is the verified Low SSA materialisation described in §3.5. Neither is a target
-backend. `materialize_for_eval` translates a `PlanFunction` into a fact-preserving `Function` for
-the existing reference evaluator:
+backend. `materialize_for_eval` returns a structured `Result<Function, MaterializeError>`:
 
-- `materialize_for_eval` translates a `PlanFunction` into a fact-preserving `Function` for the
-  existing reference evaluator: `Alias` operations are removed and their uses substituted by
-  the aliased value, `ElideDrop` operations are removed, `RcShare` becomes `Share`, preserved
+- `materialize_for_eval` materialises a plan with `static_ownership` through the verified
+  `materialize_function` boundary and propagates any materialisation refusal as an error; it
+  never drops static operations or falls through to the generic translation. For non-static
+  plans it translates a `PlanFunction` into a fact-preserving `Function` for the existing
+  reference evaluator: `Alias` operations are removed and their uses substituted by the
+  aliased value, `ElideDrop` operations are removed, `RcShare` becomes `Share`, preserved
   `Release` becomes `Drop`, `Observe` stays at its position, and `RegionReset` has no runtime
   instruction in this reference translation because the evaluator does not model region
-  arenas. The materialised function is not claimed to pass the fact verifier; the plan
-  verifier is authoritative for the plan and the source function verifier handles the source.
-- `interpret_plan` runs that translation on the reference evaluator and returns both the
-  evaluator outcome/trace and the plan-operation counts (`PlanOpCounts`).
+  arenas. The non-static materialised function is not claimed to pass the fact verifier; the
+  plan verifier is authoritative for the plan and the source function verifier handles the
+  source.
+- `interpret_plan` and `interpret_plan_with_limit` return
+  `Result<PlanExecution, MaterializeError>`; a static materialisation failure is returned
+  instead of silently interpreting a plan with missing static operations. On success they
+  return the evaluator outcome/trace and the plan-operation counts (`PlanOpCounts`).
 - The traced evaluator (`emela_ir::eval_traced`, `eval_traced_with_limit`) records ordered
   observation events, drop events, defects and failures. Tests compare source and planned
   traces for finalizer/`with` fallback ordering.
@@ -805,7 +1023,7 @@ the existing reference evaluator:
 
 ## 7. Tests and evidence
 
-`cargo test -p emela-ir` includes `crates/emela-ir/tests/plan.rs` (44 tests) covering:
+`cargo test -p emela-ir` includes `crates/emela-ir/tests/plan.rs` (77 tests) covering:
 
 - pure scalar and inline record plans: all pure values select Stack/Inline, no RC values,
   complete keep/kill/derive transitions, decision fallbacks, source/planned evaluator
@@ -824,7 +1042,13 @@ the existing reference evaluator:
   evaluator equality (`[7,2,3]`);
 - fresh non-escaping allocation in a loop: `Region(LoopIteration)` scoped to the loop header
   with `RegionReset`, `RegionBulk` shape, source/planned evaluator equality (`20`); pure drop
-  of a fresh non-escaping allocation elided with `elided_drops=1` and equality (`4`);
+  of a fresh non-escaping allocation elided with `elided_drops=1` and equality (`4`); a fresh
+  `Repr::Region` allocation without a region fact does not select an unchanged-`Region`
+  strategy under default or region-favouring costs, selects `Unique`, creates no plan region and
+  materialises, verifies and evaluates equally while the `Repr::Ref` case selects `Region` with
+  an explicit conversion; a scalar parameter whose `Repr::Region` input has no conversion to the
+  natural scalar representation plans `Deopt` with `FallbackCode::PreserveOriginal`, keeps its
+  input facts, creates no conversion and materialises, verifies and evaluates equally;
 - function-region resets emitted on every function exit in source order, loop-region reset
   placement, rejection of missing/duplicated/misplaced/loop-body function resets and unused
   resets, and no orphan plan-created regions when a region candidate loses cost selection;
@@ -889,7 +1113,46 @@ the existing reference evaluator:
   region; release omission, unpreserved finalizer point, no-drop shape on a finalizer value,
   missing/with observation ordering; call convention mismatch, unsound unique call with
   unknown suspension, missing call/convention fallback, wrong result convention,
-  finalizer-borrowing call and finalizer-bearing parameter non-RC convention.
+  finalizer-borrowing call and finalizer-bearing parameter non-RC convention;
+- static pure-data ownership plan tests: shared-parameter loop entry copy with resolved unique
+  COW probe and zero loop RC/copy ops; observed shared input taking the explicit copying COW arm
+  with preserved input values; live-source `Share` becoming an explicit copy while downstream
+  probes resolve unique; nested `Array[Array[Int]]` loop extraction/construction with explicit
+  copies and zero RC/drop; field-path ownership through intermediate record and array block
+  parameters preserving shared inputs; records, sums and arrays containing only `String` or
+  `Error` fields refused by the static plan while the non-static plan verifies; a >256-value
+  ownership chain converging with explicit copies and no optimistic acceptance; a cyclic
+  unowned parameter staying unowned; `interpret_plan` propagating a static materialisation
+  failure; forged static plans, probe/guard resolutions, entry copy lists, facts and strategies
+  rejected by the plan verifier; forged module call edges and call constraints rejected; a
+  synthetic static-plan `RegionReset` rejected; finalizer/`with` obligations and unknown escape
+  refusing the static plan and keeping RC fallback; and Low SSA static-mode invariant negatives
+  (reachable probe/Share/Drop/RegionReset/ReprConvert/Alias/StringAppend/Fail, invalid
+  `CopyValue` ownership and invalid `Move` result facts); exact `Move` ownership and fact
+  preservation (rejecting ownership strengthening or weakening and effects strengthening, and
+  accepting matching ownership); source `Move`/`CopyValue` excluded from the static plan with
+  safe non-static materialisation; `StaticSetUnique` rejected in a non-static plan or without a
+  pass-resolved probe decision; static `ArraySetCopy` skipping the overwritten element's deep
+  copy with an exact evaluator heap-allocation count; extraction-copied `RecordGet` and
+  `ArrayGet` sources followed by derived-provenance `Share` copy/move materialising with
+  provenance rewritten to the substituted static copy, and static `Share` copy/move whose
+  result provenance cites an unrelated source adding the resolved source while retaining the
+  declared source; a layout-less array loop keeping a non-static source-preserving `Deopt` plan
+  with absent layouts through plan, materialisation, verification and evaluation; non-natural
+  boxed/ref scalar and record inputs keeping the non-static path with materialising and
+  verifying fallback; a read-only `Repr::Region` `Array[Int]` parameter and the `Ref`/`Region`
+  representation with `Shared`/`Unique`/absent ownership matrix planning, materialising,
+  verifying and matching the evaluator; a read-only `Word` `Array[Record[Int]]` parameter
+  preserving the `Word` layout on its shape, planned and materialised facts through plan,
+  materialisation, verification and evaluation; a forged same-representation plan changing the
+  element layout or effects row and a forged representation-changing plan changing ownership
+  rejected by plan verification and standalone materialisation; a nested `Array[Array[Record[Int]]]`
+  shape preserving the inner array value layout fact; and `ReprConvert` fact-preservation
+  negatives for ownership strengthening (including a conversion-to-box ownership strengthening
+  before a `Move`), range, size, element layout, effects and defects changes with an
+  unchanged-ownership positive control. Real-benchmark
+  static-plan materialisation, evaluator equality and the fannkuch `n=5` dynamic `CopyValue`
+  total are also checked in the driver plan test.
 
 `crates/emela-ir/tests/analysis_materialize.rs` (60 tests) covers the proof analyses and
 materialisation:
@@ -981,28 +1244,34 @@ occurrences reuse the last flag for loop executions. Observations, defects, fail
 order must match exactly. The mapping uses static release-point order per value; the drivers in
 this test do not mix preserved and elided points for the same value across unordered branches. The materialised benchmark functions evaluate to fannkuch `(11, 7)` at
 `n = 5` and n-body initial, one-iteration and two-iteration energy bits
-`0xbfc5a441459acfc8`, `0xbfc5a43f830e2430` and `0xbfc5a43dbe5b5e1a`. The test asserts zero static
-RC duplicate/release operations in the loop bodies of the real lowered n-body functions
-`planets`, `offset_momentum`, `energy$outer`, `attract` and `positions`; the materialised
-loop-block RC/drop instruction count equals the plan count for every function. It also asserts
-948 dynamic `Share` executions for materialised fannkuch `run` at `n = 5` (source and materialised
-outcomes and traces match).
-Honest residual counts after the ownership-observation guard: all real fannkuch/n-body functions
-plan `Region` 0 because their array functions contain `OwnershipUnique`/COW probes, so
-materialised conversions and region resets are 0 in these real functions. Fannkuch `run` keeps 6
-static `RcShare`/`Share` instructions (8 loop-block fallback operations), 0 releases and 948
-dynamic Share executions at `n = 5`; `next`/`count_flips`/`flip`/`shift`/`refill` keep 3/1/1/1/1
-static Share instructions and 1/1/0/0/0 loop-block fallback operations. N-body
-`planets`/`offset_momentum`/`energy$outer`/`attract`/`positions` have zero static loop RC/drop
-operations, but the materialised functions still contain fallback RC operations outside loops
-(`offset_momentum` 0, `energy$outer` 0, `attract` 1, `positions` 1, `velocities` 2 and `simulate`
-4 static `Share` instructions; `energy$outer` has one materialised `Alias`), so this is not a
-claim that the whole functions are RC-free. The shared-free analysis proves two derived join
-parameters unique in `offset_momentum` (four unique values total, one RC fallback), four static
-shared-free values in `attract`, one in `planets`; static `Unique` values with `Share`/alias flow
-in the other functions are not claimed shared-free, and fannkuch `Share`/COW sharing remains a
-conservative fallback.
-
+`0xbfc5a441459acfc8`, `0xbfc5a43f830e2430` and `0xbfc5a43dbe5b5e1a`. `plan_and_verify` asserts
+zero planned `RcShare`/`Release` operations and zero loop RC/drop operations for every real
+benchmark function it plans, including fannkuch `run` and the n-body functions `planets`,
+`offset_momentum`, `energy$outer`, `attract`, `positions`, `velocities` and `simulate`; the
+materialised loop-block RC/drop instruction count equals the plan count for every function.
+The C-side residual stats test asserts zero emitted RC/drop/share/probe call sites (total and
+loop) for all thirteen functions. It asserts zero dynamic `Share` executions for materialised
+fannkuch `run` at `n = 5`, while
+source and materialised outcomes/traces match (the static plan uses entry copies and an
+explicit live-`Share` copy per outer permutation instead of runtime `Share`).
+Static pure-data ownership planning now applies to the real fannkuch and n-body hot functions
+with array mutations: the mutating functions (`run`, `next`, `count_flips`, `flip`, `shift`,
+`refill`, `offset_momentum`, `attract`, `positions`, `velocities`, `simulate`) plan
+`static_owned` values with zero `RcFallback` values, zero `RcShare`/`Drop` plan operations and
+zero loop RC/drop operations; `planets` and `energy$outer` remain on their non-RC
+read-only/allocating plans with zero RC/drop operations. The static plan replaces the
+fannkuch `Share` chains with explicit entry copies and (for the one live-source snapshot)
+explicit `CopyValue`s, and resolves every generated COW probe statically (`AlwaysPass` for all
+real hot functions). Explicit copies remain and are reported separately: at `n = 5`
+materialised fannkuch `run` executes 122 dynamic `CopyValue`s (two entry copies and one
+live-`Share` copy per outer permutation, matching the algorithm's value-copy semantics); both
+the driver plan test and the explicit pipeline test assert that dynamic total, and the C path
+emits no `Share`, `Drop`, retain, release or ownership-probe call sites in any loop
+of any benchmark hot function (see [`ir-fact-preserving-plan-pipeline.md`](ir-fact-preserving-plan-pipeline.md)
+for the per-function measurement table). N-body functions emit one entry copy outside their
+loops; fannkuch `next`/`count_flips`/`flip`/`shift`/`refill` emit one or two copies outside
+their loops. This is a static-ownership result for the benchmark hot functions, not a claim
+that arbitrary pure-data/finalizer/host programs are RC-free.
 ## 8. Remaining integration work
 
 The foundation deliberately does not change the default pipeline. The real analyses and the
@@ -1029,12 +1298,23 @@ native compiler for whole-program entries; it is recorded in
   and tests ordered `Observe(WithRelease)`/`Drop` trace events (including through the explicit
   driver boundary) but does not execute callbacks, and the reference evaluator likewise only
   records order.
-- Replace `Share` aliases/RC fallback only when a stronger proof establishes shared-free
-  semantics; keep explicit COW/guard fallbacks for unproven shared arrays such as the real
-  fannkuch arrays. The current Low SSA region verifier is a structural CFG/fact check (not a
-  runtime reachability proof) and the materialiser keeps source contract facts with explicit
-  roundtrip conversions; evidence/closure/host call models and richer alias/region proofs remain
-  open.
+- Static pure-data ownership now resolves `Share`, COW probes and loop RC/drop for the real
+  benchmark hot functions through `ownership.rs`, explicit `CopyValue`/`Move` and the
+  `static_pure_data` Low SSA mode. The plan is deliberately limited to pure-data loop kernels
+  without direct calls, representation conversions, aliases, observations or finalizer/`with`
+  obligations, and any value or type containing `String` or `Error` keeps the non-static path;
+  eligible functions with direct call edges or an unsupported shape also keep the existing
+  RC/deopt path. Entry copies are guarded by a conservative CFG observation-safety check, and
+  live-source `Share`/nested extraction use explicit copies that can still execute in loops (for
+  example one per outer fannkuch permutation and one per nested-array extraction). The static
+  ownership fixed point is structural field-path uniqueness with explicit convergence and
+  fail-closed iteration bounds, not a general alias/SMT solver; broader path-sensitive
+  uniqueness, loop copy hoisting and nested aggregate copy minimization remain future work. The
+  Low SSA verifier's runtime-reachability check for static functions uses constant boolean
+  branch conditions and rejects reachable region resets, conversions, aliases, string appends
+  and failure terminators; otherwise the region verifier remains a structural CFG/fact check.
+  Finalizer/`with` callbacks, host boundaries and evidence/closure call models remain outside
+  this path.
 - Add proof-producing guard elimination (`ArrayGetProven` conversion) and translation validation
   for each materialised transformation; the current range/size analysis is sound but
   deliberately conservative for unbounded loops and unknown values.

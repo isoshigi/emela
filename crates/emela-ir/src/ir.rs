@@ -67,6 +67,11 @@ pub struct Function {
     pub regions: Arena<Region>,
     /// Rewrites that replaced uses of a value, with the contract they stated.
     pub rewrites: Vec<RewriteRecord>,
+    /// Whether this function uses statically planned pure-data ownership: values are never
+    /// reference counted, nested container slots do not retain or release array references, and
+    /// mutations are the explicit in-place or copying operations the plan placed. The default is
+    /// reference-counted `false`.
+    pub static_pure_data: bool,
 }
 
 impl Function {
@@ -83,6 +88,7 @@ impl Function {
             entry,
             regions: Arena::new(),
             rewrites: Vec::new(),
+            static_pure_data: false,
         }
     }
 
@@ -290,6 +296,19 @@ pub enum InstOp {
         value: ValueId,
         to: Repr,
         kind: ConversionKind,
+    },
+    /// Transfers one owning value token to a new SSA name without changing the runtime value.
+    /// The operand is consumed and may not be used afterwards on the same path. This is a
+    /// statically planned identity move used instead of a reference-counting `Share`.
+    Move {
+        value: ValueId,
+    },
+    /// Explicit deep copy of a statically managed pure-data value: arrays allocate fresh
+    /// elements recursively, records and sums copy their fields recursively and scalars copy by
+    /// value. The source is unchanged and the result is independent storage. This replaces a
+    /// runtime reference-count increment or copy-on-write probe with an explicit copy.
+    CopyValue {
+        value: ValueId,
     },
     /// An observation event with an explicit order token. No value result.
     Observe(Event),
