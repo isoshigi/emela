@@ -4,6 +4,8 @@
 //! It is apart from both, because it calls into both: the Heap IR passes do not depend on the
 //! optimisation passes, and the optimisation passes use the Heap IR's helpers.
 
+use std::sync::OnceLock;
+
 use crate::heap::{convert_closures, explicit_defects, insert_rc, state_machines};
 use crate::ir::Module;
 use crate::opt;
@@ -39,29 +41,52 @@ pub fn to_heap_with(m: &mut Module, optimize: bool) -> opt::Stats {
 /// `optimize` off no optimisation runs, borrow inference included; with [`opt::Options::default`]
 /// this is exactly [`to_heap_with`].
 pub fn to_heap_with_options(m: &mut Module, optimize: bool, options: opt::Options) -> opt::Stats {
-    let mut stats = if optimize {
+    let flow = if optimize {
         opt::run_flow_with(m, options)
     } else {
         opt::run_flow(m, false)
     };
+    emit_lir_stats("flow", flow);
+    let mut stats = flow;
     convert_closures(m);
     // SRA and closure devirtualisation need lifted closures, and must run before `state_machines`
     // fixes `Suspend::saved` (parent plan §4.3).
-    stats.merge(if optimize {
+    let mid = if optimize {
         opt::run_mid_with(m, options)
     } else {
         opt::run_mid(m, false)
-    });
+    };
+    emit_lir_stats("mid", mid);
+    stats.merge(mid);
     explicit_defects(m);
     state_machines(m);
     if optimize && options.rules.borrow {
         stats.merge(insert_borrow_signature_with(m, options.rules.reuse).into_stats());
     }
     insert_rc(m);
-    stats.merge(if optimize {
+    let heap = if optimize {
         opt::run_heap_with(m, options)
     } else {
         opt::run_heap(m, false)
-    });
+    };
+    emit_lir_stats("heap", heap);
+    stats.merge(heap);
     stats
+}
+
+/// Whether `IRMEASURE_STATS` requests stats output (`1` or `true`,
+/// case-insensitive; `0` and other values keep it off). Cached once per process.
+fn stats_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("IRMEASURE_STATS").is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+    })
+}
+
+/// Emits one LIR stage's `Stats` when `IRMEASURE_STATS` is enabled. The `Debug` format is the
+/// `IRMEASURE lir-<stage> Stats { field: value, ... }` line read by `aggregate_stats.py`.
+fn emit_lir_stats(stage: &str, stats: opt::Stats) {
+    if stats_enabled() {
+        eprintln!("IRMEASURE lir-{stage} {:?}", stats);
+    }
 }

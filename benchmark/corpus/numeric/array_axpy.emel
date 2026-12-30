@@ -1,0 +1,64 @@
+# Numeric array update (`Array.set` in a loop) with input-dependent sizes.
+#
+# Inputs: [length] [rounds] [scale]
+#   length array length (default 4096)
+#   rounds number of axpy passes (default 50)
+#   scale  integer numerator of the Float factor, factor = scale / 8 (default 7)
+# Output: one rounded checksum line.
+#
+# The arrays are built from runtime sizes and updated element by element, so the
+# loop bounds, values and number of ownership checks cannot be folded.
+
+import Std.Array.{Array}
+import Std.Console.{Console}
+import Std.Process.{Args, Process}
+
+fn arg_int(index: Int, fallback: Int) -> Int uses { Args } {
+  args <- Args
+  args.get(index) match {
+    Some(text) -> Int.parse(text) escape { _ -> fallback }
+    None       -> fallback
+  }
+}
+
+fn at(a: Array[Float], index: Int) -> Float {
+  Array.get(a, index) match {
+    Some(value) -> value
+    None        -> panic("out of range")
+  }
+}
+
+fn make_array(length: Int) -> Array[Float] {
+  Array.from_list(List.map(List.range(0, length), |i| Float.from_int(i % 13) * 0.5 + 0.25))
+}
+
+fn axpy(y: Array[Float], x: Array[Float], factor: Float, length: Int) -> Array[Float] {
+  loop go(i: 0, y:) {
+    if i >= length {
+      y
+    } else {
+      go(i + 1, Array.set(y, i, at(y, i) + factor * at(x, i)))
+    }
+  }
+}
+
+fn main() {
+  with Process() {
+    console <- Console
+    length = arg_int(0, 4096)
+    rounds = arg_int(1, 50)
+    scale = arg_int(2, 7)
+    factor = Float.from_int(scale) / 8.0
+    x = make_array(length)
+    y = make_array(length)
+    result = loop go(round: 0, current: y) {
+      if round >= rounds {
+        current
+      } else {
+        go(round + 1, axpy(current, x, factor, length))
+      }
+    }
+    total = Array.fold(result, 0.0, |acc, value| acc + value)
+    console.print_line(Int.to_string(Float.round(total * 100.0)))
+  }
+}

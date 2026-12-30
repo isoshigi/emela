@@ -7,7 +7,7 @@
 //! after them, so those left arguments are bound to temporaries first to keep left-to-right
 //! evaluation order.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 
 use emela_core::*;
@@ -17,6 +17,7 @@ use crate::{Options, RUNTIME_FILE, RuntimeMode, inline_runtime};
 mod assert;
 mod builtins;
 mod effects;
+mod equality;
 mod errors;
 mod fiber;
 mod floats;
@@ -47,6 +48,8 @@ pub(crate) struct Emitter<'m> {
     indent: usize,
     next_tmp: u32,
     next_label: u32,
+    /// Per-function numbering of IR locals, so changes in other functions do not shift names.
+    local_ids: HashMap<Local, u32>,
     used: BTreeSet<&'static str>,
     loops: Vec<LoopCtx>,
     /// The Float variables, of the loops of the function being emitted, that are held as numbers
@@ -66,6 +69,9 @@ pub(crate) struct Emitter<'m> {
     generator: bool,
     /// JS names of the top-level functions, by `FnId` index ([`function_names`]).
     fn_names: Vec<String>,
+    /// All top-level JS names emitted for functions and unit variants, used by
+    /// [`effects::global_ref`] to avoid shadowing bare global references.
+    top_level_names: HashSet<String>,
 }
 
 /// `launch` ends the output with `$launch(import.meta.main, import.meta.url, main)` (`[target.js.module]`).
@@ -76,12 +82,14 @@ pub(crate) fn emit_module(
     launch: bool,
 ) -> String {
     let exported = |id: FnId, f: &Function| f.exported || extra_exports.contains(&id);
+    let (fn_names, top_level_names) = function_names(m);
     let mut e = Emitter {
         m,
         out: String::new(),
         indent: 0,
         next_tmp: 0,
         next_label: 0,
+        local_ids: HashMap::new(),
         used: BTreeSet::new(),
         loops: Vec::new(),
         held_as_numbers: BTreeSet::new(),
@@ -91,7 +99,8 @@ pub(crate) fn emit_module(
         fail_targets: Vec::new(),
         imports: Vec::new(),
         generator: false,
-        fn_names: function_names(m),
+        fn_names,
+        top_level_names,
     };
 
     // An error value carries a descriptor in `$tag` that identifies the error at run time.
@@ -127,6 +136,7 @@ pub(crate) fn emit_module(
     }
 
     for (id, f) in m.functions.iter() {
+        e.reset_fn_ids();
         if let Some(ext) = &f.external {
             e.external_fn(id, f, ext);
             e.line("");
@@ -183,6 +193,7 @@ pub(crate) fn emit_module(
     while e.shows_done < e.shows.len() {
         let id = e.shows[e.shows_done];
         e.shows_done += 1;
+        e.reset_fn_ids();
         e.show_enum_fn(id);
         e.line("");
     }
@@ -202,6 +213,7 @@ pub(crate) fn emit_module(
             && js_exports
                 .iter()
                 .any(|x| x.interface.as_deref() == Some("default") && x.name == "fetch");
+        e.reset_fn_ids();
         e.host_export_fn(id, f, &wrapper, serve);
         e.line("");
         for x in js_exports {
@@ -335,6 +347,12 @@ impl Emitter<'_> {
         name
     }
 
+    fn reset_fn_ids(&mut self) {
+        self.next_tmp = 0;
+        self.next_label = 0;
+        self.local_ids.clear();
+    }
+
     fn tmp(&mut self) -> String {
         let t = format!("$t{}", self.next_tmp);
         self.next_tmp += 1;
@@ -347,7 +365,7 @@ impl Emitter<'_> {
         l
     }
 
-    fn local(&self, l: Local) -> String {
+    fn local(&mut self, l: Local) -> String {
         let hint: String = self.m.locals[l]
             .hint
             .chars()
@@ -359,7 +377,9 @@ impl Emitter<'_> {
                 }
             })
             .collect();
-        format!("{hint}${}", l.into_raw().into_u32())
+        let next = self.local_ids.len() as u32;
+        let id = *self.local_ids.entry(l).or_insert(next);
+        format!("{hint}${id}")
     }
 
     fn emit_dest(&mut self, dest: &Dest, v: &str) {
@@ -689,7 +709,7 @@ impl Emitter<'_> {
             // interpolation and `inspect` of one never get here.
             Type::Fn(_) => self.rt("$showFn").to_owned(),
             // Only the capabilities of Queue and Semaphore are shown (`[task.queue]`).
-            Type::Handler(e) => match self.m.effects[*e].display {
+            Type::Handler(decl, _) => match self.m.effect_decls[*decl].display {
                 Some(text) => format!("(() => {})", js_string(text)),
                 None => panic!("invalid IR: capability values cannot be shown (spec 8.2)"),
             },
@@ -791,10 +811,16 @@ impl Emitter<'_> {
         }
 
         let vs = self.values_in_order(&[lhs, rhs]);
+        if ty == OpTy::Structural {
+            let mut typer = Typer::new(self.m);
+            let ty = typer.type_of(lhs);
+            return self.structural_js(op, &typer, ty, &vs[0], &vs[1]);
+        }
         self.binary_js(op, ty, &vs[0], &vs[1])
     }
 
-    /// `a` and `b` are evaluated JS expressions. Does not handle `&&` and `||`.
+    /// `a` and `b` are evaluated JS expressions. Does not handle `&&`, `||` and structural equality
+    /// ([`equality`]).
     fn binary_js(&mut self, op: BinOp, ty: OpTy, a: &str, b: &str) -> String {
         let cmp = |js: &str| format!("({a} {js} {b})");
         match (ty, op) {
@@ -829,8 +855,6 @@ impl Emitter<'_> {
             (OpTy::Float, BinOp::Mul) => cmp("*"),
             (OpTy::Float, BinOp::Div) => cmp("/"),
             (OpTy::Float, BinOp::Rem) => cmp("%"),
-            (OpTy::Structural, BinOp::Eq) => format!("{}({a}, {b})", self.rt("$eq")),
-            (OpTy::Structural, BinOp::Ne) => format!("(!{}({a}, {b}))", self.rt("$eq")),
             (OpTy::String, BinOp::Eq) => cmp("==="),
             (OpTy::String, BinOp::Ne) => cmp("!=="),
             (OpTy::String, BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge) => {
@@ -1359,8 +1383,8 @@ pub(crate) fn is_identifier_name(name: &str) -> bool {
 /// functions without type arguments. Names that still clash get `$$2`, `$$3`, …. Locals are
 /// `hint$<digits>` with a hint without `$` ([`Emitter::local`]), so a function name never equals
 /// one: it has no `$`, or a `$` followed by something other than digits, or two `$`s.
-fn function_names(m: &Module) -> Vec<String> {
-    let mut used: std::collections::HashSet<String> = m
+fn function_names(m: &Module) -> (Vec<String>, HashSet<String>) {
+    let mut used: HashSet<String> = m
         .enums
         .iter()
         .flat_map(|(_, def)| {
@@ -1370,7 +1394,8 @@ fn function_names(m: &Module) -> Vec<String> {
                 .map(|v| unit_variant_name(&def.name, &v.name))
         })
         .collect();
-    m.functions
+    let names = m
+        .functions
         .iter()
         .map(|(_, f)| {
             let base = match f.name.split_once('[') {
@@ -1395,7 +1420,8 @@ fn function_names(m: &Module) -> Vec<String> {
             }
             name
         })
-        .collect()
+        .collect();
+    (names, used)
 }
 
 /// The Emela name of a function, without the type arguments of a monomorphized copy (for defect
@@ -1410,14 +1436,16 @@ pub(crate) fn source_name(name: &str) -> &str {
 /// original.
 pub(crate) fn fn_name(name: &str) -> String {
     let s: String = name.split('$').map(sanitize).collect::<Vec<_>>().join("$");
-    if RESERVED.contains(&s.as_str()) {
+    if JS_RESERVED.contains(&s.as_str()) || GENERATED_GLOBALS.contains(&s.as_str()) {
         format!("{s}$")
     } else {
         s
     }
 }
 
-const RESERVED: &[&str] = &[
+/// JS keywords, literals, and strict-mode restricted identifiers (`arguments`, `eval`) that cannot
+/// be used as a top-level function name or as the leading identifier of a bare global reference.
+pub(crate) const JS_RESERVED: &[&str] = &[
     "await",
     "break",
     "case",
@@ -1466,9 +1494,15 @@ const RESERVED: &[&str] = &[
     "yield",
     "arguments",
     "eval",
+];
+
+/// Globals used directly by generated code; top-level Emela functions with these names get a `$`
+/// suffix so they do not shadow them.
+const GENERATED_GLOBALS: &[&str] = &[
     "undefined",
     "NaN",
     "Infinity",
+    "globalThis",
     "Math",
     "BigInt",
     "Object",
@@ -1700,7 +1734,7 @@ mod tests {
             m.define(f, Vec::new(), TypeId::UNIT, Expr::Lit(Lit::Unit));
         }
         assert_eq!(
-            function_names(&m),
+            function_names(&m).0,
             [
                 "List_map",
                 "List_map$Int_String",
@@ -1715,5 +1749,6 @@ mod tests {
                 "pair$Int_String$$2",
             ]
         );
+        assert_eq!(fn_name("globalThis"), "globalThis$");
     }
 }

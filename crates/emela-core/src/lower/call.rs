@@ -35,8 +35,7 @@ impl<'a> Lowerer<'a> {
             .into_iter()
             .zip(written)
             .map(|(pos, arg)| {
-                let ty = self.expr_ty(arg);
-                let ty = self.ty(ty);
+                let ty = self.value_ty(arg);
                 (pos, self.expr(arg), ty)
             })
             .collect();
@@ -275,8 +274,7 @@ impl<'a> Lowerer<'a> {
             }
             Some(Item::Ctor(_) | Item::Error(_)) => match self.ctors.get(def) {
                 Some(&ctor) => {
-                    let mut ty_args = self.ty_args(def, callee);
-                    ty_args.truncate(self.visible_params(def));
+                    let ty_args = self.ctor_ty_args(def, callee);
                     Ok(Target::Ctor(ctor, ty_args))
                 }
                 None => Err(self.unsupported("this constructor", span)),

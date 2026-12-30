@@ -1,0 +1,69 @@
+# Map workload with input-dependent size and update count.
+#
+# Inputs (command-line arguments): [keys] [passes]
+#   keys   distinct keys inserted into the map (default 512)
+#   passes number of update/removal sweeps (default 4)
+# Output: "<Map.size> <checksum>" on standard output.
+#
+# The keys and passes come from `Std.Process.Args`, so the tree shape and the
+# number of updates are not known at compile time.
+
+import Std.Console.{Console}
+import Std.Map.{Map}
+import Std.Process.{Args, Process}
+
+fn arg_int(index: Int, fallback: Int) -> Int uses { Args } {
+  args <- Args
+  args.get(index) match {
+    Some(text) -> Int.parse(text) escape { _ -> fallback }
+    None       -> fallback
+  }
+}
+
+fn initial_map(keys: Int) -> Map[Int, Int] {
+  List.fold(
+    List.range(0, keys),
+    from: Map.empty(),
+    f: |m, key| Map.insert(m, key, key * 3 + 1),
+  )
+}
+
+fn sweep(keys: Int, pass: Int, m: Map[Int, Int]) -> Map[Int, Int] {
+  List.fold(
+    List.range(0, keys),
+    from: m,
+    f: |acc, key| {
+      if (key + pass) % 5 == 0 {
+        Map.update(acc, key, |old| Option.map(old, |v| v + pass + 7))
+      } else if (key + pass) % 7 == 0 {
+        Map.remove(acc, key)
+      } else {
+        acc
+      }
+    },
+  )
+}
+
+fn checksum(keys: Int, m: Map[Int, Int]) -> Int {
+  List.fold(
+    List.range(0, keys),
+    from: 0,
+    f: |acc, key| acc + Option.or(Map.get(m, key), -1),
+  )
+}
+
+fn main() {
+  with Process() {
+    console <- Console
+    keys = arg_int(0, 512)
+    passes = arg_int(1, 4)
+    final = loop go(pass: 0, m: initial_map(keys)) {
+      if pass >= passes {
+        m
+      } else {
+        go(pass + 1, sweep(keys, pass, m))
+      }
+    }
+    console.print_line("#{Map.size(final)} #{checksum(keys, final)}")
+  }
+}

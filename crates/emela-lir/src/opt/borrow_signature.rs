@@ -29,12 +29,15 @@
 //!         reason counts only when the callee reads no counted view out of the parameter at all:
 //!         a callee that consumes every view it reads (stores, returns, or passes it at an owned
 //!         position) is one where the owned convention lets Perceus reuse the parameter's cell in
-//!         place, which outweighs a caller's `dup`. Any other position only moves a drop and is
-//!         cleared.
-//! Equation: keep a borrowed position  ⇒  ∃ counted view whose base chain reaches the parameter
-//!         and which no use consumes under the tentative signatures, or no counted view reaches
-//!         the parameter and some direct call passes, at that position, a counted view of the
-//!         caller or a parameter the caller does not own under the tentative signatures.
+//!         place, which outweighs a caller's `dup`. A position with a view that starts a loop is
+//!         cleared as well: the loop owns its variables and may write them in place, which a
+//!         reference kept by the caller would turn into a copy. Any other position only moves a
+//!         drop and is cleared.
+//! Equation: keep a borrowed position  ⇒  no counted view whose base chain reaches the parameter is
+//!         an init of a loop, and either some such view is consumed by no use under the tentative
+//!         signatures, or there is no such view and some direct call passes, at that position, a
+//!         counted view of the caller or a parameter the caller does not own under the tentative
+//!         signatures.
 //! Preconditions: the module is at Stage::StateMachines; the borrow analysis answers `Known`; the
 //!         function has a body, is not exported, its value is never taken (no `FnRef`, no
 //!         `MakeClosure` of it), and it is not the environment slot of a lifted function.
@@ -57,12 +60,15 @@
 //!         may suspend keeps the owned convention, because the caller's suspension frame was
 //!         built before this pass and does not save an argument the call leaves owned. A position
 //!         with views that are all consumed keeps the owned convention, because the borrow removes
-//!         no counting work and the owned parameter can be reused in place. A position with no
+//!         no counting work and the owned parameter can be reused in place. A position with a view
+//!         that starts a loop keeps it whatever the other views do, from before the cascade over
+//!         the suspending calls. A position with no
 //!         view that every caller passes an owned value keeps the owned convention, because the
 //!         borrow removes no `dup` at any call site. An external function has no body and no
 //!         signature.
 //! Budget: one borrow analysis of the module, one walk of every value to find the functions whose
-//!         value is taken, and the suspension cascade plus the C2 fixpoint. Each fixpoint round
+//!         value is taken, and the suspension cascade and the C2 fixpoint, in turn until neither
+//!         clears a slot (each can enable the other). Each fixpoint round
 //!         walks the statements of every function once to collect the call sites that justify a
 //!         position and once more for the functions with a borrowed position, and clears at least
 //!         one slot, so there are at most as many rounds as borrowed slots.
@@ -228,16 +234,58 @@ pub(crate) fn insert_borrow_signature_with(m: &mut Module, reuse: bool) -> Borro
                 *slot &= !reusable.contains(p);
             }
         }
+        // The cascade below then makes a suspending callee own the parameter too.
+        if borrowed.contains(&true) {
+            let bases = view_bases(f);
+            for init in loop_inits(f) {
+                for (slot, &p) in borrowed.iter_mut().zip(&f.params) {
+                    *slot &= !reaches_base(&bases, init, p);
+                }
+            }
+        }
         signatures.insert(id, borrowed);
     }
-    // A borrowed argument is not consumed, so it stays owned in the caller across the call. A
-    // suspension frame was built before this pass, under the owned convention, and does not save
-    // it. Clear a borrowed position wherever a counted argument the caller owns is passed to a
-    // call that may suspend; the call site then consumes it as before. Clearing a caller's own
-    // signature can make more of its arguments owned, so repeat until nothing changes.
+    // Each rule can enable the other: an owned parameter is a counted argument the caller owns, and
+    // a cleared position makes the argument at its call sites consumed. Both only clear positions,
+    // so alternating them ends, and the last cascade sees the final signatures.
+    loop {
+        clear_borrows_at_suspending_calls(m, &ids, &mut signatures);
+        if !clear_borrows_that_save_nothing(m, &ids, &mut signatures) {
+            break;
+        }
+    }
+    let mut report = BorrowReport::default();
+    for id in ids {
+        let Some(borrowed) = signatures.get(&id) else {
+            continue;
+        };
+        if borrowed.contains(&true) {
+            report.functions += 1;
+            report.params += borrowed.iter().filter(|&&b| b).count() as u32;
+            m.functions[id].borrowed = borrowed.clone();
+        } else {
+            m.functions[id].borrowed.clear();
+        }
+    }
+    report.args = borrowed_args(m);
+    report
+}
+
+/// Clears the borrowed positions that a suspension frame does not save (the suspension cascade).
+///
+/// A borrowed argument is not consumed, so it stays owned in the caller across the call. A
+/// suspension frame was built before this pass, under the owned convention, and does not save it.
+/// Clear a borrowed position wherever a counted argument the caller owns is passed to a call that
+/// may suspend; the call site then consumes it as before. Clearing a caller's own signature can
+/// make more of its arguments owned, so repeat until nothing changes.
+fn clear_borrows_at_suspending_calls(
+    m: &Module,
+    ids: &[FnId],
+    signatures: &mut FxHashMap<FnId, Vec<bool>>,
+) {
     loop {
         let mut changed = false;
-        for &caller_id in &ids {
+        for &caller_id in ids {
             let caller = &m.functions[caller_id];
             if caller.body.is_none() {
                 continue;
@@ -263,7 +311,7 @@ pub(crate) fn insert_borrow_signature_with(m: &mut Module, reuse: bool) -> Borro
                         continue;
                     };
                     if !crate::heap::rc::counted(caller, *v)
-                        || !caller_owns(&signatures, caller_id, caller, *v)
+                        || !caller_owns(signatures, caller_id, caller, *v)
                     {
                         continue;
                     }
@@ -280,22 +328,6 @@ pub(crate) fn insert_borrow_signature_with(m: &mut Module, reuse: bool) -> Borro
             break;
         }
     }
-    clear_borrows_that_save_nothing(m, &ids, &mut signatures);
-    let mut report = BorrowReport::default();
-    for id in ids {
-        let Some(borrowed) = signatures.get(&id) else {
-            continue;
-        };
-        if borrowed.contains(&true) {
-            report.functions += 1;
-            report.params += borrowed.iter().filter(|&&b| b).count() as u32;
-            m.functions[id].borrowed = borrowed.clone();
-        } else {
-            m.functions[id].borrowed.clear();
-        }
-    }
-    report.args = borrowed_args(m);
-    report
 }
 
 /// Clears the borrowed positions that do not remove reference counting work inside their function
@@ -324,13 +356,16 @@ pub(crate) fn insert_borrow_signature_with(m: &mut Module, reuse: bool) -> Borro
 /// from the tentative signatures; it only shrinks as slots are cleared. The number of positions is
 /// finite and every round clears at least one, so the loop terminates; the rounds are bounded by
 /// the total number of borrowed slots.
+///
+/// Answers whether any position was cleared.
 fn clear_borrows_that_save_nothing(
     m: &mut Module,
     ids: &[FnId],
     signatures: &mut FxHashMap<FnId, Vec<bool>>,
-) {
+) -> bool {
     // `value_uses` reads the tentative signatures to decide which call arguments are consumed.
     write_signatures(m, ids, signatures);
+    let mut changed = false;
     loop {
         let justified = justified_by_callers(m, ids, signatures);
         let mut to_clear: Vec<(FnId, Vec<usize>)> = Vec::new();
@@ -373,8 +408,9 @@ fn clear_borrows_that_save_nothing(
             }
         }
         if to_clear.is_empty() {
-            break;
+            return changed;
         }
+        changed = true;
         for (id, clear) in to_clear {
             if let Some(sig) = signatures.get_mut(&id) {
                 for i in clear {
@@ -472,6 +508,19 @@ fn consumed_and_views(m: &Module, f: &Function) -> (FxHashSet<VarId>, FxHashMap<
         consumed.extend(crate::heap::rc::term_consumes(f, &seq.term));
     }
     (consumed, view_bases(f))
+}
+
+fn loop_inits(f: &Function) -> FxHashSet<VarId> {
+    let mut out = FxHashSet::default();
+    for (_, stmt) in f.stmts.iter() {
+        if let Stmt::Loop { inits, .. } = stmt {
+            out.extend(inits.iter().filter_map(|init| match init {
+                Operand::Var(v) => Some(*v),
+                Operand::Const(_) => None,
+            }));
+        }
+    }
+    out
 }
 
 /// Whether the base chain of `view` reaches `param` through the counted views in `bases`.

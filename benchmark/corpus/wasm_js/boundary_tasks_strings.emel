@@ -1,0 +1,61 @@
+# Task boundary returning Strings, plus String/Bytes operations.
+#
+# Inputs: [workers] [tokens] [rounds]
+#   workers tasks per round (default 4)
+#   tokens  tokens joined per task (default 200)
+#   rounds  task groups (default 5)
+# Output: one checksum line.
+#
+# Tasks carry String results through the generic boundary (`Task[String]`) on
+# every target; the joined strings are then encoded, split and measured in
+# bytes. This is an input-dependent boundary/representation workload for
+# WASM/JS as well as native.
+
+import Std.Bytes.{Bytes}
+import Std.Console.{Console}
+import Std.Process.{Args, Process}
+import Std.Task.{Task, Tasks}
+
+fn arg_int(index: Int, fallback: Int) uses { Args } {
+  args <- Args
+  args.get(index) match {
+    Some(text) -> Int.parse(text) escape { _ -> fallback }
+    None       -> fallback
+  }
+}
+
+fn task_text(worker: Int, tokens: Int, round: Int) -> String {
+  pieces = List.map(
+    List.range(0, tokens),
+    |i| Int.to_string((i * (worker + 3) + round) % 251),
+  )
+  List.join(pieces, ",")
+}
+
+fn main() -> () uses { Async } {
+  with Process() {
+    console <- Console
+    workers = arg_int(0, 4)
+    tokens = arg_int(1, 200)
+    rounds = arg_int(2, 5)
+    total = loop go(round: 0, acc: 0) {
+      if round >= rounds {
+        acc
+      } else {
+        joined = with tasks = Tasks() {
+          started = List.map(
+            List.range(0, workers),
+            |worker| tasks.start(|| task_text(worker, tokens, round)),
+          )
+          texts = List.map(started, |task| task.join())
+          List.join(texts, "|")
+        }
+        encoded = Bytes.encode_utf8(joined)
+        parts = String.split(joined, ",")
+        sum_parts = List.fold(parts, from: 0, f: |s, part| s + String.byte_size(part))
+        go(round + 1, acc + String.byte_size(joined) + Bytes.size(encoded) + sum_parts)
+      }
+    }
+    console.print_line(Int.to_string(total))
+  }
+}

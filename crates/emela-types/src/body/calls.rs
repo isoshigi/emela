@@ -2,8 +2,9 @@
 
 use emela_resolve::hir::{Arg, ExprId, ExprKind, LocalKind, Res, Span};
 
-use super::{BodyInfer, methods};
+use super::{BodyInfer, fn_parts, methods};
 use crate::FnTy;
+use crate::decl::signature::param_labels;
 use crate::diagnostic::{Diagnostic, DiagnosticKind};
 use crate::ty::{Row, Ty};
 
@@ -29,10 +30,18 @@ impl BodyInfer<'_> {
                 .map(|info| (&program.locals[*local].name, info.labels.clone())),
             _ => None,
         };
+        // A fn of the same group without a declared type has no signature yet; its labels are
+        // those of its declaration.
+        let own_labels = match &program.exprs[callee].kind {
+            ExprKind::Path(Res::Def(def)) if sigs.get(*def).is_none() => {
+                fn_parts(program, *def).map(|p| param_labels(program, p.params))
+            }
+            _ => None,
+        };
         let (callee_name, labels) = match (&program.exprs[callee].kind, &local_labels) {
             (ExprKind::Path(Res::Def(def)), _) => (
                 Some(&program.defs[*def].name),
-                sigs.get(*def).map(|sig| sig.labels.as_slice()),
+                (sigs.get(*def).map(|sig| sig.labels.as_slice())).or(own_labels.as_deref()),
             ),
             (_, Some((name, labels))) => (Some(*name), Some(labels.as_slice())),
             _ => (None, None),
@@ -151,11 +160,13 @@ impl BodyInfer<'_> {
     }
 
     /// Reports the right side of a `for`. The body is checked with the elements of a List, and else
-    /// with an unknown type, so that nothing more is reported for the same mistake. A right side with an error of its own is not reported.
+    /// with an unknown type, so that nothing more is reported for the same mistake: what the List
+    /// leaves undetermined in the type of its elements (`[]`, `[None]`) is unknown too. A right side
+    /// with an error of its own is not reported.
     fn report_for_source(&mut self, source: ExprId, ty: &Ty, args: &[Arg]) {
         let found = self.ctx.resolve_for_report(ty);
         let value = match &found {
-            Ty::List(a) => (**a).clone(),
+            Ty::List(a) => undetermined_as_unknown(a),
             _ => Ty::Error,
         };
         for arg in args {
@@ -172,5 +183,13 @@ impl BodyInfer<'_> {
                 kind: DiagnosticKind::ForSource { found },
             });
         }
+    }
+}
+
+/// The resolved type `ty` with an unknown type in place of each type variable.
+fn undetermined_as_unknown(ty: &Ty) -> Ty {
+    match ty {
+        Ty::Var(_) => Ty::Error,
+        ty => ty.map_children(undetermined_as_unknown),
     }
 }

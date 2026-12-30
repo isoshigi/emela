@@ -415,6 +415,7 @@ name = "emela-codegen-c"
 version = "0.29.3"
 dependencies = [
  "emela-core",
+ "emela-ir",
  "emela-lir",
  "emela-resolve",
  "emela-syntax",
@@ -423,6 +424,7 @@ dependencies = [
  "la-arena",
  "libtest-mimic",
  "rustc-hash 2.1.3",
+ "smol_str",
 ]
 
 [[package]]
@@ -477,6 +479,7 @@ dependencies = [
  "emela-codegen-wasm",
  "emela-core",
  "emela-fmt",
+ "emela-ir",
  "emela-lir",
  "emela-pome",
  "emela-resolve",
@@ -487,6 +490,7 @@ dependencies = [
  "libtest-mimic",
  "line-index",
  "pulldown-cmark",
+ "same-file",
  "serde",
  "serde_json",
  "smol_str",
@@ -503,6 +507,16 @@ dependencies = [
  "pretty",
  "proptest",
  "rowan",
+]
+
+[[package]]
+name = "emela-ir"
+version = "0.29.3"
+dependencies = [
+ "emela-core",
+ "la-arena",
+ "rustc-hash 2.1.3",
+ "smol_str",
 ]
 
 [[package]]

@@ -1,0 +1,57 @@
+# Higher-order wrapper and let-bound closure in a runtime-sized loop.
+#
+# The size and repetitions come from `Std.Process.Args`; the array and closure
+# captures are built at run time so the probe is not constant-folded.
+
+import Std.Array.{Array}
+import Std.Console.{Console}
+import Std.Process.{Args, Process}
+
+fn arg_int(index: Int, fallback: Int) -> Int uses { Args } {
+  args <- Args
+  args.get(index) match {
+    Some(text) -> Int.parse(text) escape { _ -> fallback }
+    None       -> fallback
+  }
+}
+
+fn apply(f: fn(Float) -> Float, x: Float) -> Float {
+  f(x)
+}
+
+fn at[A](a: Array[A], i: Int) -> A {
+  Array.get(a, i) match {
+    Some(x) -> x
+    None    -> panic("out of range")
+  }
+}
+
+fn sum_after_apply(a: Array[Float], k: Float) -> Float {
+  loop go(i: 0, acc: 0.0) {
+    if i < Array.size(a) {
+      go(i + 1, acc + apply(|v| v * k + 1.0, at(a, i)))
+    } else {
+      acc
+    }
+  }
+}
+
+fn main() {
+  with Process() {
+    console <- Console
+    length = arg_int(0, 64)
+    rounds = arg_int(1, 4)
+    seed = arg_int(2, 3)
+    a = Array.from_list(
+      List.range(0, length).map(|i| Float.from_int(i % 11) * 0.5 + Float.from_int(seed)),
+    )
+    total = loop go(round: 0, acc: 0.0) {
+      if round >= rounds {
+        acc
+      } else {
+        go(round + 1, acc + sum_after_apply(a, 2.0 + Float.from_int(round % 3)))
+      }
+    }
+    console.print_line(Int.to_string(Float.round(total * 1000.0)))
+  }
+}

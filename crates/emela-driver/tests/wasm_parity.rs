@@ -117,6 +117,51 @@ fn main() -> ExitCode {
 "#,
     ),
     (
+        "polymorphic_enum_capability",
+        r#"
+import Std.Queue.{Queue}
+
+effect Cell[T] {
+  fn get() -> T
+}
+
+enum Nest[T] {
+  End(use Cell[T])
+  More(Nest[List[T]])
+}
+
+enum Ring[A, B, C, D, E, F, G, H, I] {
+  Stop(use Queue[A])
+  Step(Ring[B, C, D, E, F, G, H, I, A])
+}
+
+handler Seven: Cell[Int] {
+  fn get() { 7 }
+}
+
+handler Singleton: Cell[List[Int]] {
+  fn get() { [42] }
+}
+
+fn main() {
+  with c = Seven, s = Singleton, q = Queue(4) {
+    a = End(c)
+    a match {
+      End(d) -> { _ = dbg(d.get()) }
+      More(_) -> ()
+    }
+    b: Nest[Int] = More(End(s))
+    b match {
+      More(End(d)) -> { _ = dbg(d.get()) }
+      _ -> ()
+    }
+    r: Ring[Int, Bool, String, Int, Bool, String, Int, Bool, String] = Stop(q)
+    _ = dbg(r)
+  }
+}
+"#,
+    ),
+    (
         "exit_code_zero",
         r#"
 import Std.Process.{EXIT_SUCCESS, ExitCode}
@@ -1097,6 +1142,11 @@ fn main() {
 }
 "#,
     ),
+    // The remainder does not round, whatever the exponents of the operands are.
+    (
+        "float_remainder",
+        include_str!("../../emela-codegen-c/tests/programs/float_remainder.emel"),
+    ),
     (
         "float_loops",
         include_str!("../../emela-codegen-c/tests/programs/float_loops.emel"),
@@ -1322,10 +1372,20 @@ fn main() {
         "array_set_negative",
         include_str!("../../emela-codegen-c/tests/programs/array_set_negative.emel"),
     ),
+    // A value that holds a NaN is not equal to itself (`[trait.builtin]`).
+    (
+        "structural_nan",
+        include_str!("../../emela-codegen-c/tests/programs/structural_nan.emel"),
+    ),
     // `[lib.api-rules]`: `each`, and the order in which the standard library calls `f`.
     (
         "each",
         include_str!("../../emela-codegen-c/tests/programs/each.emel"),
+    ),
+    // `[lib.api-rules]`: `any` and `all` of Map and Set, in key order, until the result is decided.
+    (
+        "any_all",
+        include_str!("../../emela-codegen-c/tests/programs/any_all.emel"),
     ),
     (
         "call_order",
@@ -1727,6 +1787,15 @@ fn main() {
         "generic_type_capability_field",
         include_str!("../../emela-codegen-c/tests/programs/generic_type_capability_field.emel"),
     ),
+    (
+        "two_set_params",
+        include_str!("../../emela-codegen-c/tests/programs/two_set_params.emel"),
+    ),
+    // The capability sets that a type hides (`[type.rules]`) are not type arguments at run time.
+    (
+        "hidden_capability_sets",
+        include_str!("../../emela-codegen-c/tests/programs/hidden_capability_sets.emel"),
+    ),
     // `[effect.handler]`: loops and local fns inside a handler with type parameters, in its init,
     // release, operations and inner handlers, and the functions of its bounds called in them.
     (
@@ -1747,10 +1816,19 @@ fn main() {
         "suspend_record_argument",
         include_str!("../../emela-codegen-c/tests/programs/suspend_record_argument.emel"),
     ),
+    // Suspension points in arms that nothing reaches (#1182).
+    (
+        "suspend_unreachable",
+        include_str!("../../emela-codegen-c/tests/programs/suspend_unreachable.emel"),
+    ),
     // The capabilities in the fields of handlers are in R (`[type.rules]`).
     (
         "handler_field_capability",
         include_str!("../../emela-codegen-c/tests/programs/handler_field_capability.emel"),
+    ),
+    (
+        "recursive_set_params",
+        include_str!("../../emela-codegen-c/tests/programs/recursive_set_params.emel"),
     ),
     (
         "captured_capabilities",
@@ -1764,11 +1842,25 @@ fn main() {
         "held_captures",
         include_str!("../../emela-codegen-c/tests/programs/held_captures.emel"),
     ),
+    // A capability of several effects passed as fewer of them (`[effect.use]`).
+    (
+        "narrowed_capability_arguments",
+        include_str!("../../emela-codegen-c/tests/programs/narrowed_capability_arguments.emel"),
+    ),
+    (
+        "written_back_set_params",
+        include_str!("../../emela-codegen-c/tests/programs/written_back_set_params.emel"),
+    ),
     // A record and a tuple as results of a call through a function value that may suspend, where
     // no function with that result does.
     (
         "suspend_value_record_result",
         include_str!("../../emela-codegen-c/tests/programs/suspend_value_record_result.emel"),
+    ),
+    // An impl on a type with set type parameters (`[trait.impl]`, issue #1132).
+    (
+        "impl_set_params",
+        include_str!("../../emela-codegen-c/tests/programs/impl_set_params.emel"),
     ),
 ];
 

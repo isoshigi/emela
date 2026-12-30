@@ -1,0 +1,281 @@
+{
+  "schema": 1,
+  "description": "Hotspot, baseline and probe definitions for the IR fact-preserving measurement tools.",
+  "benchmarks": {
+    "fannkuch-redux": {
+      "project": "benchmark/problems/fannkuch-redux/emela",
+      "baseline": "benchmark/ir-measurement/baselines/fannkuch-redux.c",
+      "sizes": [
+        8,
+        9,
+        10
+      ],
+      "hotspots": [
+        {
+          "name": "flip",
+          "emela": [
+            "flip"
+          ],
+          "baseline": [
+            "flip"
+          ],
+          "description": "array reversal loop; bounds and ownership checks"
+        },
+        {
+          "name": "shift",
+          "emela": [
+            "shift"
+          ],
+          "baseline": [
+            "shift"
+          ],
+          "description": "array rotation loop; bounds and ownership checks"
+        },
+        {
+          "name": "count_flips",
+          "emela": [
+            "count_flips"
+          ],
+          "baseline": [
+            "count_flips"
+          ],
+          "description": "flip counting loop over perm[0]"
+        },
+        {
+          "name": "next",
+          "emela": [
+            "next"
+          ],
+          "baseline": [
+            "next_state"
+          ],
+          "description": "permutation advance loop; baseline provides next_state mirroring this loop"
+        }
+      ]
+    },
+    "n-body": {
+      "project": "benchmark/problems/n-body/emela",
+      "baseline": "benchmark/ir-measurement/baselines/n-body.c",
+      "sizes": [
+        500000,
+        1000000,
+        2000000
+      ],
+      "hotspots": [
+        {
+          "name": "energy",
+          "emela": [
+            "energy_outer",
+            "energy_outer_inner"
+          ],
+          "baseline": [
+            "energy"
+          ],
+          "description": "energy inner/outer loops with Float sqrt"
+        },
+        {
+          "name": "positions",
+          "emela": [
+            "positions"
+          ],
+          "baseline": [
+            "positions"
+          ],
+          "description": "body position update loop"
+        },
+        {
+          "name": "velocities",
+          "emela": [
+            "velocities",
+            "attract"
+          ],
+          "baseline": [
+            "velocities"
+          ],
+          "description": "velocity update and attract loops"
+        }
+      ]
+    },
+    "binary-trees": {
+      "project": "benchmark/problems/binary-trees/emela",
+      "baseline": "benchmark/ir-measurement/baselines/binary-trees.c",
+      "sizes": [
+        12,
+        14,
+        16
+      ],
+      "hotspots": [
+        {
+          "name": "build",
+          "emela": [
+            "build"
+          ],
+          "baseline": [
+            "build"
+          ],
+          "description": "tree allocation recursion"
+        },
+        {
+          "name": "check",
+          "emela": [
+            "check"
+          ],
+          "baseline": [
+            "check"
+          ],
+          "description": "tree traversal recursion"
+        },
+        {
+          "name": "sum_checks",
+          "emela": [
+            "sum_checks"
+          ],
+          "baseline": [
+            "sum_checks"
+          ],
+          "description": "repeated build/check loop"
+        }
+      ]
+    }
+  },
+  "probes": {
+    "probe_dot": {
+      "path": "benchmark/ir-measurement/probes/probe_dot.emel",
+      "hotspots": [
+        {
+          "name": "main_go",
+          "emela": [
+            "main_go"
+          ]
+        },
+        {
+          "name": "dot_loop_go",
+          "emela": [
+            "dot_loop_go"
+          ]
+        }
+      ]
+    },
+    "probe_records": {
+      "path": "benchmark/ir-measurement/probes/probe_records.emel",
+      "hotspots": [
+        {
+          "name": "main_go",
+          "emela": [
+            "main_go"
+          ]
+        },
+        {
+          "name": "main_go_go2",
+          "emela": [
+            "main_go_go2"
+          ]
+        },
+        {
+          "name": "main_closure0",
+          "emela": [
+            "main_closure0"
+          ]
+        },
+        {
+          "name": "main_go_closure0",
+          "emela": [
+            "main_go_closure0"
+          ]
+        }
+      ]
+    },
+    "probe_any": {
+      "path": "benchmark/ir-measurement/probes/probe_any.emel",
+      "hotspots": [
+        {
+          "name": "work_go",
+          "emela": [
+            "work_go"
+          ]
+        },
+        {
+          "name": "main_closure0",
+          "emela": [
+            "main_closure0"
+          ]
+        },
+        {
+          "name": "main_closure0_closure0",
+          "emela": [
+            "main_closure0_closure0"
+          ]
+        },
+        {
+          "name": "main_closure0_closure0_closure0",
+          "emela": [
+            "main_closure0_closure0_closure0"
+          ]
+        },
+        {
+          "name": "main_closure0_closure0_closure1",
+          "emela": [
+            "main_closure0_closure0_closure1"
+          ]
+        }
+      ]
+    },
+    "probe_mono": {
+      "path": "benchmark/ir-measurement/probes/probe_mono.emel",
+      "hotspots": [
+        {
+          "name": "main_go",
+          "emela": [
+            "main_go"
+          ]
+        },
+        {
+          "name": "sum_after_apply_go",
+          "emela": [
+            "sum_after_apply_go"
+          ]
+        }
+      ]
+    },
+    "probe_effects": {
+      "path": "benchmark/ir-measurement/probes/probe_effects.emel",
+      "hotspots": [
+        {
+          "name": "main_go_by_State_",
+          "emela": [
+            "main_go_by_State_"
+          ]
+        },
+        {
+          "name": "main_go_inner_by_Scale_",
+          "emela": [
+            "main_go_inner_by_Scale_"
+          ]
+        },
+        {
+          "name": "Scale_release_by_State_",
+          "emela": [
+            "Scale_release_by_State_"
+          ]
+        }
+      ]
+    },
+    "probe_float": {
+      "path": "benchmark/ir-measurement/probes/probe_float.emel",
+      "hotspots": [
+        {
+          "name": "main_go",
+          "emela": [
+            "main_go"
+          ]
+        },
+        {
+          "name": "dot_go",
+          "emela": [
+            "dot_go"
+          ]
+        }
+      ]
+    }
+  }
+}

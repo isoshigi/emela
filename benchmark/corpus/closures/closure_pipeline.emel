@@ -1,0 +1,48 @@
+# Higher-order functions and captured closures.
+#
+# Inputs: [count] [rounds] [seed]
+#   count  number of closures built (default 256)
+#   rounds waves of calls through each closure (default 50)
+#   seed   integer seed mixed into the captures (default 11)
+# Output: one checksum line.
+#
+# The closures capture runtime values and are called through `apply`; the number
+# of closures and rounds is taken from the arguments.
+
+import Std.Console.{Console}
+import Std.Process.{Args, Process}
+
+fn arg_int(index: Int, fallback: Int) uses { Args } {
+  args <- Args
+  args.get(index) match {
+    Some(text) -> Int.parse(text) escape { _ -> fallback }
+    None       -> fallback
+  }
+}
+
+fn apply(f: fn(Int) -> Int, x: Int) -> Int {
+  f(x)
+}
+
+fn make_adder(k: Int) -> fn(Int) -> Int {
+  |x| x * 3 + k
+}
+
+fn main() {
+  with Process() {
+    console <- Console
+    count = arg_int(0, 256)
+    rounds = arg_int(1, 50)
+    seed = arg_int(2, 11)
+    closures = List.map(List.range(0, count), |i| make_adder((i * 7 + seed) % 23))
+    total = loop go(round: 0, acc: 0) {
+      if round >= rounds {
+        acc
+      } else {
+        partial = List.fold(closures, from: 0, f: |s, f| s + apply(f, round + seed))
+        go(round + 1, acc + partial)
+      }
+    }
+    console.print_line(Int.to_string(total))
+  }
+}

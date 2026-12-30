@@ -293,6 +293,7 @@ pub fn lower_with(
     let mut stats = crate::opt::run(&mut cx.module, &cx.core_fns, optimize);
     let (Some(target), Roots::Exported | Roots::Public | Roots::Tests) = (input.language, roots)
     else {
+        crate::opt::measure::finalize(&cx.module, &stats);
         return Ok(Lowered {
             module: cx.module,
             tests,
@@ -344,6 +345,9 @@ pub fn lower_with(
     // f(x) }`) becomes a candidate; δ left it alone before monomorphisation because of its set
     // type parameters. The rule keeps its budget and counter; see `opt::reduce::delta`.
     if optimize {
+        let handlers = resolve_handlers(&mut mono);
+        crate::opt::measure::emit_rule("handlers", handlers, 0);
+        stats.handlers += handlers;
         let core_fns = post_mono_core_fns(&mono.origins, &cx.core_fns);
         stats.merge(crate::opt::after_monomorphization(
             &mut mono.module,
@@ -355,11 +359,42 @@ pub fn lower_with(
         Roots::Tests => mono.roots,
         _ => Vec::new(),
     };
+    crate::opt::measure::finalize(&mono.module, &stats);
     Ok(Lowered {
         module: mono.module,
         tests,
         stats,
     })
+}
+
+/// Resolves the handlers known at compile time ([`crate::opt::handlers`]) in the monomorphic
+/// module, and drops the functions that nothing calls after it by monomorphizing again from the
+/// same roots. The scheduler goes too if nothing that may suspend is left
+/// ([`crate::opt::suspension`]). Returns how many calls it resolved.
+fn resolve_handlers(mono: &mut crate::mono::Monomorphized) -> u32 {
+    let resolved = crate::opt::handlers::static_handlers(&mut mono.module, &mono.roots);
+    if !resolved.changed {
+        return resolved.calls;
+    }
+    let mut roots = mono.roots.clone();
+    let program_roots = roots.len();
+    let mut new = crate::mono::monomorphize_traced(&mono.module, &roots);
+    if let Some(scheduler) = &mono.module.scheduler
+        && !crate::opt::suspension::clear_unused_marks(&mut new.module)
+    {
+        roots.extend(scheduler.functions());
+        new = crate::mono::monomorphize_traced(&mono.module, &roots);
+        if let Ok(functions) = new.roots.split_off(program_roots).try_into() {
+            new.module.scheduler = Some(crate::ir::Scheduler::new(functions));
+        }
+    }
+    crate::opt::check(&new.module);
+    // From the new functions to those lowering made. A copy for a handler has none.
+    new.origins = (new.origins.iter())
+        .filter_map(|(f, &old)| Some((f, *mono.origins.get(old)?)))
+        .collect();
+    *mono = new;
+    resolved.calls
 }
 
 /// The [`CoreFns`] map of the monomorphic module: every output function whose input lowering
@@ -687,7 +722,7 @@ impl<'a> Lowerer<'a> {
             .filter(|&i| matches!(params[i].kind, emela_types::ParamKind::Set))
             .collect();
         let ret = match &sig.scheme.ty {
-            Ty::Fn(f) => self.ty(&f.ret),
+            Ty::Fn(f) if !matches!(self.hir.item(def), Some(Item::Const(_))) => self.ty(&f.ret),
             ty => self.ty(ty),
         };
         (ret, params.len(), sets)
@@ -809,7 +844,8 @@ impl<'a> Lowerer<'a> {
     /// also need it, to pass it on to function arguments. Async is provided by the runtime
     /// (spec 8.3, 13.3) and has no handler value, so it needs no table.
     fn takes_ev(&self, def: DefId) -> bool {
-        matches!(self.types.sigs.get(def).map(|s| &s.scheme.ty), Some(Ty::Fn(f)) if self.row_needs_ev(&f.uses))
+        !matches!(self.hir.item(def), Some(Item::Const(_)))
+            && matches!(self.types.sigs.get(def).map(|s| &s.scheme.ty), Some(Ty::Fn(f)) if self.row_needs_ev(&f.uses))
     }
 
     /// Whether to pass the evidence table when calling a value of function type: always, whatever
@@ -926,10 +962,7 @@ impl<'a> Lowerer<'a> {
         let name = self.hir.defs[op].name.to_string();
         let suspend = matches!(self.hir.item(op), Some(Item::Op(o)) if o.sig.is_suspend);
         let types = self.types;
-        let Some((Ty::Fn(f), n)) = types
-            .sigs
-            .get(op)
-            .map(|s| (&s.scheme.ty, s.scheme.params.len()))
+        let Some((Ty::Fn(f), scheme)) = types.sigs.get(op).map(|s| (&s.scheme.ty, &s.scheme))
         else {
             return OpDef {
                 suspend,
@@ -939,9 +972,20 @@ impl<'a> Lowerer<'a> {
         // The scheme's parameters are the effect's, then the operation's own. A declared type has
         // no type variables, and its set parameters are read as possibly suspending (as in a
         // generic signature).
-        let own = n.saturating_sub(args.len());
+        // The capability sets that the types of a declaration hide (`[type.rules]`) are not among
+        // the operation's own: a call gives no type for them, so they are summarized here.
+        let mut own = 0;
         let mut subst = args.to_vec();
-        subst.extend((0..own).map(|i| self.module.type_param(i)));
+        for p in scheme.params.iter().skip(args.len()) {
+            let arg = match &p.caps {
+                Some(tags) => Type::Set(self.caps_summary(tags)),
+                None => {
+                    own += 1;
+                    Type::Param(own - 1)
+                }
+            };
+            subst.push(self.module.intern(arg));
+        }
         let outer = (self.current_def.take(), self.spec);
         self.spec = Specialization::MAX;
         let mut params: Vec<TypeId> = f.params.iter().map(|t| self.ty(t)).collect();

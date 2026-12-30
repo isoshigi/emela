@@ -16,6 +16,7 @@ emela-lir.workspace = true
 emela-codegen-js.workspace = true
 emela-codegen-c.workspace = true
 emela-codegen-wasm.workspace = true
+emela-ir.workspace = true
 la-arena.workspace = true
 smol_str.workspace = true
 line-index.workspace = true
@@ -26,6 +27,7 @@ emela-pome.workspace = true
 # `preserve_order`: `emela doctor --format json` writes its keys in the order of `[cmd.doctor]`.
 serde_json = { workspace = true, features = ["preserve_order"] }
 pulldown-cmark.workspace = true
+same-file.workspace = true
 
 [dev-dependencies]
 insta.workspace = true

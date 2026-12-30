@@ -49,8 +49,9 @@
 //!
 //! - **A loop with an accumulator as the reader.** `Array.fold` and a dot product are an
 //!   [`Expr::Loop`], and a temporary they read stays. The law would need the bound of the loop's
-//!   counter ([`sizes`] knows only counters of `ArrayMapRange`) and a place at the start of the
-//!   iteration for the element.
+//!   counter ([`sizes`] proves a counter that counts up from a known start under its guard, for
+//!   removing its tests; a loopified helper's counter starts at its parameter) and a place at
+//!   the start of the iteration for the element, inside the guard that bounds the counter.
 //! - **A size check in a function that is still called.** `sizes` reads one body. A check δ did not
 //!   copy, because the function is too large, says nothing.
 //! - **A producer that may stop the program.** An element that divides by an Int, or that still
@@ -64,7 +65,7 @@
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::intrinsics::Builtin;
-use crate::ir::{Callee, Expr, FnId, Lit, Module, Type, TypeId};
+use crate::ir::{Callee, Expr, FnId, Lit, Module, TypeId};
 
 use super::analysis::effect::{self, EffectSummaries};
 use super::analysis::sizes::{self, SizeFacts};
@@ -144,6 +145,8 @@ fn rounds(m: &mut Module, cx: &mut Context, f: FnId, body: &mut Expr, options: O
         }
         if options.laws.array_compose {
             let done = fusion::array_compose(m, cx, &facts, body);
+            // `array_compose` is reported once in the elementwise aggregate line below (and as a
+            // summary field in fusion-stats), not as a separate core rule line.
             round.array_compose += done.applied;
             round.deopt += done.deopt;
             check(m, f, body);
@@ -172,11 +175,20 @@ fn dead(m: &Module, cx: &mut Context, f: FnId, body: &mut Expr) -> RuleStats {
 }
 
 /// Whether the group can gain anything in `body`: there are two loops over arrays, or one with an
-/// index test.
+/// index test. An `Expr::Loop` counts as a loop its body runs under: its counter is what `sizes`
+/// proves, and a test in it is work even when no `ArrayMapRange` is there. Its inits run outside
+/// it, so they keep the enclosing answer.
 fn has_work(body: &Expr) -> bool {
     fn count(e: &Expr, inside: bool, loops: &mut u32, tests: &mut u32) {
         let mut inside = inside;
         match e {
+            Expr::Loop { inits, body, .. } => {
+                for init in inits {
+                    count(init, inside, loops, tests);
+                }
+                count(body, true, loops, tests);
+                return;
+            }
             Expr::Builtin {
                 op: Builtin::ArrayMapRange,
                 ..
@@ -245,17 +257,12 @@ impl Context {
         self.writers.contains(&f)
     }
 
-    /// Whether a value of `ty` may hold something whose release a program can observe: a handler,
-    /// an evidence table, a cell, a fiber scope, a value of the host, or a value whose type does
-    /// not say what it holds (`Any`, and a function, which may have captured one of these).
-    ///
-    /// [`reduce::has_finalizer`] looks at the type itself only. This looks into the fields and
-    /// elements too, because the passes of the group take records apart.
+    /// [`reduce::may_hold_finalizer`], remembered for each type.
     pub fn holds_finalizer(&mut self, m: &Module, ty: TypeId) -> bool {
         *self
             .finalizers
             .entry(ty)
-            .or_insert_with(|| may_hold_finalizer(m, ty))
+            .or_insert_with(|| reduce::may_hold_finalizer(m, ty))
     }
 
     /// Whether every variable that `e` reads or binds is of a type without a finalizer
@@ -272,47 +279,6 @@ impl Context {
         e.for_each_child(&mut |c| plain = plain && self.reads_plain_data(m, c));
         plain
     }
-}
-
-fn may_hold_finalizer(m: &Module, ty: TypeId) -> bool {
-    let mut seen = FxHashSet::default();
-    let mut open = vec![ty];
-    while let Some(ty) = open.pop() {
-        if !seen.insert(ty) {
-            continue;
-        }
-        match m.ty(ty) {
-            Type::Int
-            | Type::Int64
-            | Type::UInt8
-            | Type::UInt
-            | Type::UInt64
-            | Type::Float
-            | Type::Bool
-            | Type::String
-            | Type::Bytes
-            | Type::Unit
-            | Type::Never
-            | Type::Set(_) => {}
-            // The module is monomorphic, so this is the parameter of an enum whose fields are
-            // looked at. Its argument is looked at where the enum is applied.
-            Type::Param(_) => {}
-            Type::Array(element) | Type::List(element) => open.push(*element),
-            Type::Tuple(elements) => open.extend(elements),
-            Type::Enum(id, args) => {
-                let def = &m.enums[*id];
-                if def.external {
-                    return true;
-                }
-                open.extend(args);
-                open.extend(def.variants.iter().flat_map(|variant| &variant.tys));
-            }
-            Type::Fn(_) | Type::Handler(_) | Type::Evidence | Type::Cell(_) | Type::Any => {
-                return true;
-            }
-        }
-    }
-    false
 }
 
 /// Whether `e` itself may write an array in place, apart from what its children and the functions
@@ -376,7 +342,7 @@ fn writers(m: &Module) -> FxHashSet<FnId> {
 mod tests {
     use super::*;
     use crate::build::*;
-    use crate::ir::Local;
+    use crate::ir::{BinOp, Local, OpTy};
     use crate::opt::Rules;
     use crate::opt::fusion::Laws;
     use crate::opt::testing::{Arrays, add, eq, require};
@@ -480,6 +446,28 @@ mod tests {
         let stats = run(&mut a.m, options);
         assert_eq!((stats.array_compose, stats.in_range), (0, 4), "{stats:?}");
         assert_eq!(loops(&a.m.functions[f].body), 2);
+    }
+
+    /// A body whose only loop is an `Expr::Loop` counting up to the size of the array it reads
+    /// still has work: the test under its guard goes, with no `ArrayMapRange` in the body.
+    #[test]
+    fn a_counting_loop_body_is_not_skipped() {
+        let mut a = Arrays::new();
+        let (x, i, acc) = (a.array("x"), a.int("i"), a.number("acc"));
+        let guard = bin(BinOp::Lt, OpTy::Int, var(i), a.size(var(x)));
+        let step = bin(BinOp::Add, OpTy::Int, var(i), int(1));
+        let element = add(var(acc), a.get(x, i));
+        let body = Expr::Loop {
+            vars: vec![i, acc],
+            inits: vec![int(0), float(0.0)],
+            body: Box::new(if_(guard, Expr::Recur(vec![step, element]), var(acc))),
+        };
+        let ret = TypeId::FLOAT;
+        let f = a.define("f", vec![x], ret, body);
+        let stats = run(&mut a.m, Options::default());
+        assert_eq!((stats.in_range, stats.array_compose), (1, 0), "{stats:?}");
+        crate::ir::verify(&a.m).expect("ill-formed IR");
+        let _ = f;
     }
 
     /// A body in which nothing is gained is put back as it was, with its names and records.

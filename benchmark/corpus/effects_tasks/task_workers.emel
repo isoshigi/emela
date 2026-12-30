@@ -1,0 +1,56 @@
+# Task group with input-dependent worker and iteration counts.
+#
+# Inputs: [workers] [inner] [rounds]
+#   workers number of tasks started per round (default 4)
+#   inner   loop iterations per task (default 2000)
+#   rounds  number of task groups (default 10)
+# Output: one checksum line.
+#
+# Tasks are started through `Tasks`, joined in start order, and restarted for
+# each round; the captured work parameters come from the arguments.
+
+import Std.Console.{Console}
+import Std.Process.{Args, Process}
+import Std.Task.{Task, Tasks}
+
+fn arg_int(index: Int, fallback: Int) uses { Args } {
+  args <- Args
+  args.get(index) match {
+    Some(text) -> Int.parse(text) escape { _ -> fallback }
+    None       -> fallback
+  }
+}
+
+fn work(iterations: Int, seed: Int) -> Int {
+  loop go(i: 0, acc: seed) {
+    if i >= iterations {
+      acc
+    } else {
+      go(i + 1, acc + (i * 7 + seed) % 97)
+    }
+  }
+}
+
+fn main() -> () uses { Async } {
+  with Process() {
+    console <- Console
+    workers = arg_int(0, 4)
+    inner = arg_int(1, 2000)
+    rounds = arg_int(2, 10)
+    total = loop go(round: 0, acc: 0) {
+      if round >= rounds {
+        acc
+      } else {
+        partial = with tasks = Tasks() {
+          started = List.map(
+            List.range(0, workers),
+            |worker| tasks.start(|| work(inner, worker + round * 13)),
+          )
+          List.fold(started, from: 0, f: |s, task| s + task.join())
+        }
+        go(round + 1, acc + partial)
+      }
+    }
+    console.print_line(Int.to_string(total))
+  }
+}

@@ -1,0 +1,69 @@
+# Custom effect, handler init/release and nested `with` blocks.
+#
+# Inputs: [count] [rounds]
+#   count  work items per handler scope (default 500)
+#   rounds number of handler scopes opened (default 20)
+# Output: "<checksum> <releases>" where releases counts handler releases.
+#
+# Each round opens a handler whose operation is called in a loop; its release
+# increments an outer State handler, so the release count is observable. Both
+# the work trip count and the number of releases come from the arguments.
+
+import Std.Console.{Console}
+import Std.Process.{Args, Process}
+import Std.State.{State}
+
+fn arg_int(index: Int, fallback: Int) uses { Args } {
+  args <- Args
+  args.get(index) match {
+    Some(text) -> Int.parse(text) escape { _ -> fallback }
+    None       -> fallback
+  }
+}
+
+effect Step {
+  fn transform(x: Int) -> Int
+}
+
+handler Affine(mul: Int, add: Int): Step {
+  init(mul: Int, add: Int) { Self(mul: mul, add: add) }
+  release {
+    st <- State[Int]
+    st.update(|n| n + 1)
+  }
+  fn transform(x) { x * self.mul + self.add }
+}
+
+fn run_items(count: Int, seed: Int) -> Int uses { Step } {
+  step <- Step
+  loop go(i: 0, acc: 0) {
+    if i >= count {
+      acc
+    } else {
+      go(i + 1, acc + step.transform((i + seed) % 17))
+    }
+  }
+}
+
+fn main() {
+  with Process() {
+    console <- Console
+    count = arg_int(0, 500)
+    rounds = arg_int(1, 20)
+    (total, releases) = with State(0) {
+      total = loop go(round: 0, acc: 0) {
+        if round >= rounds {
+          acc
+        } else {
+          partial = with Affine(mul: 3 + round % 5, add: round) {
+            run_items(count, round)
+          }
+          go(round + 1, acc + partial)
+        }
+      }
+      st <- State[Int]
+      (total, st.get())
+    }
+    console.print_line("#{total} #{releases}")
+  }
+}

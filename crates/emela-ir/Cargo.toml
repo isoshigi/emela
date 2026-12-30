@@ -1,0 +1,12 @@
+[package]
+name = "emela-ir"
+description = "Fact-preserving SSA IR foundation: facts, rewrite contracts and verifier"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+emela-core.workspace = true
+la-arena.workspace = true
+rustc-hash.workspace = true
+smol_str.workspace = true
