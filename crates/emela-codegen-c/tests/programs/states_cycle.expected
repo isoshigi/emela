@@ -1,0 +1,6 @@
+exit: 0
+--- stdout
+--- stderr
+Some(Node(value: 1, next: <state>))
+Some(Node(value: 2, next: <state>))
+"done"
