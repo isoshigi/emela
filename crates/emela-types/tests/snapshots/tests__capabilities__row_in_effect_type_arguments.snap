@@ -1,0 +1,12 @@
+---
+source: crates/emela-types/tests/capabilities.rs
+expression: "run(r#\"\ntype Row(count: use State[Int])\n\nfn sum(rows: use State[List[Row]]) -> Int {\n  List.fold(rows.get(), 0, |a, r| a + r.count.get())\n}\n\ntype App(rows: use State[List[Row]])\n\nfn main() {\n  with a = State(1) {\n    with rows = State([Row(count: a)]) {\n      _ = sum(rows)\n      _ = App(rows: rows).rows.get().map(|r| r.count.get())\n      ()\n    }\n  }\n}\n\"#)"
+---
+sum: fn(use State[List[Row]]) -> Int uses { rows, rows }
+  rows: use State[List[Row]]
+  a: Int
+  r: Row
+main: fn() -> ()
+  a: use State[Int]
+  rows: use State[List[Row]]
+  r: Row

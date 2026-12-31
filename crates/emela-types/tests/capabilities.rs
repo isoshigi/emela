@@ -2077,3 +2077,74 @@ fn in_a_group(tasks: use Tasks[{}, { Files }]) -> () uses { Files } {
 "#
     )));
 }
+
+/// A self-reference inside an effect's type arguments in a field (the `Node` of
+/// `State[Option[Node]]`) takes a hidden set of its own instead of the field
+/// capability's set or a concrete empty one (#1784): a `Node` built over an
+/// existing `State` cell and stored in another cell type-checks.
+#[test]
+fn node_self_reference_in_effect_args() {
+    insta::assert_snapshot!(run(r#"
+type Node(id: Int, next: use State[Option[Node]])
+
+fn main() {
+  with a = State(None) {
+    with b = State(None) {
+      b.set(Some(Node(id: 1, next: a)))
+      _ = Option.is_some(b.get())
+      ()
+    }
+  }
+}
+"#));
+}
+
+/// A type with hidden sets written inside an effect's type arguments (`Row` in
+/// `State[List[Row]]`, in a parameter type and in a field) takes the sets of the
+/// place it is written, decided at the call or construction, not a concrete empty
+/// set (#1784): the capability in the argument does not leave its `with`.
+#[test]
+fn row_in_effect_type_arguments() {
+    insta::assert_snapshot!(run(r#"
+type Row(count: use State[Int])
+
+fn sum(rows: use State[List[Row]]) -> Int {
+  List.fold(rows.get(), 0, |a, r| a + r.count.get())
+}
+
+type App(rows: use State[List[Row]])
+
+fn main() {
+  with a = State(1) {
+    with rows = State([Row(count: a)]) {
+      _ = sum(rows)
+      _ = App(rows: rows).rows.get().map(|r| r.count.get())
+      ()
+    }
+  }
+}
+"#));
+}
+
+/// Writing through a variable whose type fixed a cell's content type cannot put a
+/// capability of an inner `with` into that content type (#1783, guarding the
+/// propagation of #1784): `inner` is reported as leaving its `with`.
+#[test]
+fn slot_mediated_write_still_leaks() {
+    insta::assert_snapshot!(run(r#"
+type Row(count: use State[Int])
+
+type Slot(st: use State[Row])
+
+fn main() {
+  with first = State(0) {
+    with a = State(Row(count: first)) {
+      slot = Slot(st: a)
+      with inner = State(41) { slot.st.set(Row(count: inner)) }
+      _ = a.get().count.get()
+      ()
+    }
+  }
+}
+"#));
+}
