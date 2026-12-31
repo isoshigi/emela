@@ -9,6 +9,8 @@ use emela_core::{
     OpTy, Sig, Type, TypeId,
 };
 
+use rustc_hash::FxHashSet;
+
 use super::{Div, Lower, R, TMP, Val, ix};
 use crate::ir::{
     Callee, Closure, Const, LabelData, LabelId, Operand, PrimOp, PrimTy, RuntimeOp, Stmt, Term,
@@ -337,6 +339,32 @@ impl<'s> Lower<'s> {
             Builtin::ShowNested => {
                 unreachable!("monomorphization replaces Rootstock.Repr.show_nested")
             }
+            // POC (`States`): a region cell of a content type that cannot cycle is a plain
+            // cell (`CellNew`, the region discarded), so existing cell optimizations apply.
+            Builtin::RegionCellNew if !self.may_cycle(ty_args[0]) => {
+                let args = self.slots(&args[1..])?;
+                let ty = self.intern(Type::Cell(ty_args[0]));
+                self.emit(ty, Value::Builtin {
+                    op: Builtin::CellNew,
+                    args,
+                })
+            }
+            Builtin::RegionBegin => {
+                let ty = self.intern(Type::Region);
+                self.emit(ty, Value::Builtin {
+                    op: Builtin::RegionBegin,
+                    args: Vec::new(),
+                })
+            }
+            Builtin::RegionCellNew | Builtin::RegionEnd => {
+                // A region cell is a container like a cell: its `()` contents keep a slot.
+                let args = self.slots(args)?;
+                let ty = match op {
+                    Builtin::RegionCellNew => self.intern(Type::Cell(ty_args[0])),
+                    _ => TypeId::UNIT,
+                };
+                self.emit(ty, Value::Builtin { op, args })
+            }
             Builtin::CellNew | Builtin::CellGet | Builtin::CellSet => {
                 // A cell is a container: its `()` contents keep a slot.
                 let args = self.slots(args)?;
@@ -367,6 +395,32 @@ impl<'s> Lower<'s> {
                 self.emit(ty, Value::Builtin { op, args: ops })
             }
         }
+    }
+
+    /// POC (`States`): whether a value of type `ty` (monomorphized) may transitively hold a
+    /// handler, a function or a cell, and so take part in a reference cycle.
+    pub(super) fn may_cycle(&mut self, ty: TypeId) -> bool {
+        fn go(l: &mut Lower<'_>, ty: TypeId, seen: &mut FxHashSet<TypeId>) -> bool {
+            if !seen.insert(ty) {
+                return false;
+            }
+            match l.ty(ty).clone() {
+                Type::Handler(..) | Type::Fn(_) | Type::Cell(_) => true,
+                Type::Tuple(ts) => ts.iter().any(|&t| go(l, t, seen)),
+                Type::List(t) | Type::Array(t) => go(l, t, seen),
+                Type::Enum(id, args) => {
+                    let fields: Vec<TypeId> = l.sh.core.enums[id]
+                        .variants
+                        .iter()
+                        .flat_map(|v| v.tys.iter().copied())
+                        .map(|t| l.sh.core.types.subst(t, &args))
+                        .collect();
+                    fields.iter().any(|&t| go(l, t, seen))
+                }
+                _ => false,
+            }
+        }
+        go(self, ty, &mut FxHashSet::default())
     }
 
     fn sig_type(&mut self, sig: Sig, ty_args: &[TypeId]) -> TypeId {
