@@ -2112,3 +2112,40 @@ fn via_param(s: use States) -> Int {
 "#
     )));
 }
+
+/// POC: a value-level `handler: E { ... }` that captures a capability from a `with`
+/// inside the same fn cannot return it out of that `with` (E4405); one that captures a
+/// `States` made cell used inside the `with` is fine.
+#[test]
+fn handler_expr_leaks() {
+    insta::assert_snapshot!(render_bodies(&format!(
+        "import Std.State.{{State, States}}\n{}",
+        r#"
+effect Counter {
+  fn inc() -> ()
+  fn value() -> Int
+}
+
+fn leak() {
+  with c = State(0) {
+    handler: Counter {
+      fn inc() { c.update(|n| n + 1) }
+      fn value() { c.get() }
+    }
+  }
+}
+
+fn used_inside() -> Int {
+  with s = States() {
+    cell = s.make(41)
+    h = handler: Counter {
+      fn inc() { cell.update(|n| n + 1) }
+      fn value() { cell.get() }
+    }
+    h.inc()
+    h.value()
+  }
+}
+"#
+    )));
+}

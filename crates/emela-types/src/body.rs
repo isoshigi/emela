@@ -749,6 +749,19 @@ impl<'a> BodyInfer<'a> {
                 let (ret, fails) = match item.sig.ret {
                     Some(ret_ref) => {
                         let mut scope = fn_params.result_scope(Omitted::Fresh(&mut self.ctx));
+                        // POC (`Std.State.States`): as in `fn_signature`, a `State` set in
+                        // the result takes the sets of the `State`/`States` parameters, or
+                        // `Tag(States)` under a written `uses { States }`.
+                        if let Some((state, states)) =
+                            crate::decl::signature::state_defs(program)
+                        {
+                            let uses_states = item.sig.uses.as_ref().is_some_and(|u| {
+                                u.items
+                                    .iter()
+                                    .any(|e| matches!(e.res, Res::Def(d) if d == states))
+                            });
+                            scope.result_states = Some((state, states, uses_states));
+                        }
                         let ret = self.ty_table.lower_in(
                             program,
                             &mut scope,
