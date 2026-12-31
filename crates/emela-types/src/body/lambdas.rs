@@ -70,6 +70,8 @@ impl BodyInfer<'_> {
                         self_ty: self.self_ty.as_ref(),
                         result_caps: None,
                         quant: None,
+                        fields_owner: None,
+                        in_effect_args: false,
                     };
                     self.ty_table
                         .lower_in(program, &mut scope, ty, true, &mut self.diags)
@@ -93,7 +95,7 @@ impl BodyInfer<'_> {
             Some(ty) => self.lower_type(ty),
             None => self.ctx.new_var(),
         };
-        let scope = Scope {
+        let mut scope = Scope {
             params: &self.type_params,
             kinds: &self.param_kinds,
             omitted: Omitted::Empty,
@@ -101,13 +103,16 @@ impl BodyInfer<'_> {
             self_ty: self.self_ty.as_ref(),
             result_caps: None,
             quant: None,
+            fields_owner: None,
+            in_effect_args: false,
         };
         let fails_declared = f.sig.ret.is_some();
         let fails = if fails_declared {
             let written = match &f.sig.fails {
-                Some(set) => self
-                    .ty_table
-                    .lower_error_set(program, &scope, set, &mut self.diags),
+                Some(set) => {
+                    self.ty_table
+                        .lower_error_set(program, &mut scope, set, &mut self.diags)
+                }
                 None => Row::empty(),
             };
             let mut declared = written.union(&hidden_fails);
@@ -125,7 +130,7 @@ impl BodyInfer<'_> {
         let uses = match &f.sig.uses {
             Some(set) => self
                 .ty_table
-                .lower_effect_set(program, &scope, set, &mut self.diags)
+                .lower_effect_set(program, &mut scope, set, &mut self.diags)
                 .union(&hidden_uses),
             None => Row::var(self.ctx.new_row_var()),
         };

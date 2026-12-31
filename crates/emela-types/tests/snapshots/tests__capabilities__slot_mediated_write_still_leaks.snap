@@ -1,0 +1,10 @@
+---
+source: crates/emela-types/tests/capabilities.rs
+expression: "run(r#\"\ntype Row(count: use State[Int])\n\ntype Slot(st: use State[Row])\n\nfn main() {\n  with first = State(0) {\n    with a = State(Row(count: first)) {\n      slot = Slot(st: a)\n      with inner = State(41) { slot.st.set(Row(count: inner)) }\n      _ = a.get().count.get()\n      ()\n    }\n  }\n}\n\"#)"
+---
+main: fn() -> () uses { inner }
+  first: use State[Int]
+  a: use State[Row]
+  slot: Slot
+  inner: use State[Int]
+`a` CapabilityLeak { cap: "inner", from: With, made_at: Some(Span { module: Idx::<ModuleData>(0), range: 596..601 }) }

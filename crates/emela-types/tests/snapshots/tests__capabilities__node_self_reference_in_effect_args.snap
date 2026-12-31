@@ -1,0 +1,7 @@
+---
+source: crates/emela-types/tests/capabilities.rs
+expression: "run(r#\"\ntype Node(id: Int, next: use State[Option[Node]])\n\nfn main() {\n  with a = State(None) {\n    with b = State(None) {\n      b.set(Some(Node(id: 1, next: a)))\n      _ = Option.is_some(b.get())\n      ()\n    }\n  }\n}\n\"#)"
+---
+main: fn() -> ()
+  a: use State[Option[Node]]
+  b: use State[Option[Node]]

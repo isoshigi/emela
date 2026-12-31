@@ -2027,7 +2027,7 @@ impl<'a> BodyInfer<'a> {
 
     /// The set written as the type argument `i` of the item of `def` (`Tasks[E, { Http }]`).
     fn lower_item_set(&mut self, def: DefId, i: usize, kind: crate::ty::SetKind, ty: TypeId) -> Ty {
-        let scope = Scope {
+        let mut scope = Scope {
             params: &self.type_params,
             kinds: &self.param_kinds,
             omitted: Omitted::Empty,
@@ -2035,9 +2035,11 @@ impl<'a> BodyInfer<'a> {
             self_ty: self.self_ty.as_ref(),
             result_caps: None,
             quant: None,
+            fields_owner: None,
+            in_effect_args: false,
         };
         self.ty_table
-            .lower_set_arg(self.program, &scope, def, i, kind, ty, &mut self.diags)
+            .lower_set_arg(self.program, &mut scope, def, i, kind, ty, &mut self.diags)
     }
 
     /// Converts a type annotation inside a body.
@@ -2053,6 +2055,8 @@ impl<'a> BodyInfer<'a> {
             self_ty: self.self_ty.as_ref(),
             result_caps: None,
             quant: None,
+            fields_owner: None,
+            in_effect_args: false,
         };
         self.ty_table
             .lower_in(self.program, &mut scope, ty, true, &mut self.diags)

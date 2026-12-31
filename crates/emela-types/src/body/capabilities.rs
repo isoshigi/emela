@@ -25,7 +25,7 @@ impl BodyInfer<'_> {
         args: &[TypeId],
         span: Span,
     ) -> Option<Tag> {
-        let scope = Scope {
+        let mut scope = Scope {
             params: &self.type_params,
             kinds: &self.param_kinds,
             omitted: Omitted::Empty,
@@ -33,10 +33,12 @@ impl BodyInfer<'_> {
             self_ty: self.self_ty.as_ref(),
             result_caps: None,
             quant: None,
+            fields_owner: None,
+            in_effect_args: false,
         };
         let tag = self.ty_table.effect_tag(
             self.program,
-            &scope,
+            &mut scope,
             effect,
             args,
             Some(span),
@@ -109,24 +111,71 @@ impl BodyInfer<'_> {
     /// elements of lists and tuples, the type arguments of named types) replaced by a fresh set
     /// variable that contains it. A variable then fits where capabilities of other `with`s are
     /// put together with it (`[x, y]`): unification takes the union of sets (`[type.rules]`).
-    /// Positions inside function types are kept as they are.
+    ///
+    /// In a writing position (inside an effect's type arguments, a function type's parameters,
+    /// or a type argument of a named type that its declaration uses in such a position) the
+    /// fresh variable is also contained in the original set: a capability written through a
+    /// variable into a cell must fit the cell's original content type, which the variable's
+    /// type fixed when the cell was made (#1783).
     pub(super) fn fresh_caps(&mut self, ty: &Ty) -> Ty {
+        self.fresh_caps_inner(ty, false)
+    }
+
+    fn fresh_caps_inner(&mut self, ty: &Ty, anchored: bool) -> Ty {
         match &*self.ctx.shallow_resolve(ty) {
             Ty::Cap(tags, caps) => {
-                let v = Row::var(self.ctx.new_row_var());
-                self.ctx
-                    .add_subset_of(SetKind::Caps, caps.clone(), v.clone(), Origin::Lambda);
+                // The tags' own type arguments keep their sets as they are: they are
+                // part of the identity of the capability (the result type `A` of a
+                // `Generator[Y, I, A, E]`), not a place a variable's type widens.
+                let v = self.fresh_row(caps, anchored);
                 Ty::Cap(tags.clone(), v)
             }
-            Ty::Set(SetKind::Caps, caps) => {
-                let v = Row::var(self.ctx.new_row_var());
-                self.ctx
-                    .add_subset_of(SetKind::Caps, caps.clone(), v.clone(), Origin::Lambda);
-                Ty::Set(SetKind::Caps, v)
+            Ty::Set(SetKind::Caps, caps) => Ty::Set(SetKind::Caps, self.fresh_row(caps, anchored)),
+            Ty::Set(..) => ty.clone(),
+            // A function type's own sets are quantified at its uses; freshening its
+            // parameters here would freeze the instantiation (see `fresh_row`).
+            Ty::Fn(_) => ty.clone(),
+            Ty::Named(id, args) => {
+                let def = self.ty_table.def(*id);
+                let caps = self.ty_table.decl_caps(def);
+                Ty::Named(
+                    *id,
+                    args.iter()
+                        .enumerate()
+                        .map(|(i, a)| {
+                            let anchored = anchored || caps.is_some_and(|c| c.arg_anchored(i));
+                            self.fresh_caps_inner(a, anchored)
+                        })
+                        .collect(),
+                )
             }
-            ty @ (Ty::Fn(_) | Ty::Set(..)) => ty.clone(),
-            ty => ty.map_children(|child| self.fresh_caps(child)),
+            ty => ty.map_children(|child| self.fresh_caps_inner(child, anchored)),
         }
+    }
+
+    /// A fresh set variable containing `caps`, and contained in it when `anchored`
+    /// ([`Self::fresh_caps`]). A ground set is kept as it is when anchored, so later
+    /// constraints are compared with it directly at their own places. A set with a
+    /// quantified, bound or skolem element is also kept as it is: it stands for a set
+    /// parameter of a function type or scheme, which each use instantiates, so containing
+    /// it would freeze the instantiation.
+    fn fresh_row(&mut self, caps: &Row, anchored: bool) -> Row {
+        if anchored
+            && (caps.elems().iter().any(|e| {
+                    matches!(e, RowElem::Bound(_))
+                        || matches!(e, RowElem::Cap(c) if matches!(c.id, CapId::Quant(_) | CapId::Skolem(_)))
+                }))
+        {
+            return caps.clone();
+        }
+        let v = Row::var(self.ctx.new_row_var());
+        self.ctx
+            .add_subset_of(SetKind::Caps, caps.clone(), v.clone(), Origin::Lambda);
+        if anchored {
+            self.ctx
+                .add_subset_of(SetKind::Caps, v.clone(), caps.clone(), Origin::Lambda);
+        }
+        v
     }
 
     /// `ty`, written where omitted clauses are empty, with each capability set given a fresh set
