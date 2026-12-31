@@ -38,7 +38,8 @@ mod items;
 
 pub use items::{
     Annotation, ConstDecl, DeriveClause, EffectDecl, EffectLabel, EnumDecl, ErrorDecl, Field,
-    FieldList, HandlerDecl, HandlerEffect, HasAttrs, ImplDecl, Import, Item, LayerDecl, MemberSig,
+    FieldList, HandlerDecl, HandlerEffect, HandlerExpr, HasAttrs, ImplDecl, Import, Item,
+    LayerDecl, MemberSig,
     OpSig, Path, ProvideExpr, Supply, TraitDecl, TypeDecl, Variant,
 };
 
@@ -437,7 +438,7 @@ impl Expr {
             PATH_EXPR | UNDERSCORE_EXPR | UNIT_EXPR | PAREN_EXPR | TUPLE_EXPR | LIST_EXPR
             | REST_EXPR | FIELD_EXPR | PREFIX_EXPR | DIVERT_EXPR | REJOIN_EXPR | USE_EXPR
             | FAIL_EXPR | ASSERT_EXPR | MATCH_EXPR | WITH_EXPR | ESCAPE_EXPR | LAMBDA_EXPR
-            | LOOP_EXPR | FOR_EXPR | BREAK_EXPR | PROVIDE_EXPR | MARKUP_ELEMENT
+            | LOOP_EXPR | FOR_EXPR | BREAK_EXPR | PROVIDE_EXPR | HANDLER_EXPR | MARKUP_ELEMENT
             | MARKUP_FRAGMENT => Expr::Other(node),
             _ => return None,
         })

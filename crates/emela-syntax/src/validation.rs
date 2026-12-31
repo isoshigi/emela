@@ -378,6 +378,30 @@ fn walk(node: &SyntaxNode, out: &mut Vec<Diagnostic>) {
             }
             missing_handler_bodies(node, out);
         }
+        // POC: a value-level `handler: E { ... }` takes only operation implementations:
+        // it captures the surrounding locals directly, and has no lifecycle.
+        HANDLER_EXPR => {
+            if let Some(list) = child_kind(node, ITEM_LIST) {
+                for item in list.children() {
+                    let (message, code) = match item.kind() {
+                        HANDLER_RELEASE => (
+                            "a value-level `handler` expression cannot have a `release`; write a `dyn handler` and use it with `with` instead",
+                            DiagnosticCode::ExpectedToken,
+                        ),
+                        HANDLER_INIT => (
+                            "a value-level `handler` expression captures the surrounding locals directly, so it cannot have an `init`",
+                            DiagnosticCode::ExpectedToken,
+                        ),
+                        HANDLER_DECL => (
+                            "a value-level `handler` expression cannot implement handler members yet",
+                            DiagnosticCode::ExpectedToken,
+                        ),
+                        _ => continue,
+                    };
+                    error(out, item.text_range(), code, message);
+                }
+            }
+        }
         LAMBDA_EXPR => {
             if let Some((_, rewritten, head)) = crate::rewrite::old_lambda(node) {
                 // A rewrite that spans lines is long; its parameter list is enough to show it.
@@ -839,7 +863,7 @@ fn fn_decl(node: &SyntaxNode, out: &mut Vec<Diagnostic>) {
         }
         // A parameter of an operation of a handler is a pattern with an optional type, which the
         // type checker checks against the effect (`[effect.handler]`).
-        Some(HANDLER_DECL | PROVIDE_EXPR) => {
+        Some(HANDLER_DECL | PROVIDE_EXPR | HANDLER_EXPR) => {
             if !has_body && !is_delegated(node) {
                 missing_body(node, out);
             }

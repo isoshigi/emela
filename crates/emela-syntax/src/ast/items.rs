@@ -551,6 +551,35 @@ impl ProvideExpr {
     }
 }
 
+ast_node!(
+    /// POC: `handler: State[S] { fn get() { … } }`, a value-level handler expression.
+    HandlerExpr,
+    HANDLER_EXPR
+);
+
+impl HandlerExpr {
+    /// The word `handler`.
+    pub fn handler_token(&self) -> Option<SyntaxToken> {
+        token(&self.0, HANDLER_KW)
+    }
+    /// The effects after `:`, joined by `+`.
+    pub fn effects(&self) -> impl Iterator<Item = HandlerEffect> {
+        self.0.children().filter_map(HandlerEffect::cast)
+    }
+    /// The ITEM_LIST of the handler body.
+    pub fn item_list(&self) -> Option<SyntaxNode> {
+        self.0.children().find(|n| n.kind() == ITEM_LIST)
+    }
+    /// The operation implementations.
+    pub fn fns(&self) -> impl Iterator<Item = FnDecl> {
+        items(&self.0)
+    }
+    /// The implementations of handler members (rejected by validation for now, POC).
+    pub fn inner_handlers(&self) -> impl Iterator<Item = HandlerDecl> {
+        items(&self.0)
+    }
+}
+
 fn has_dyn_mark(node: &SyntaxNode) -> bool {
     node.children().any(|n| n.kind() == DYN_MARK)
 }
