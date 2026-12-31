@@ -32,6 +32,7 @@ impl BodyInfer<'_> {
             sets: true,
             self_ty: self.self_ty.as_ref(),
             result_caps: None,
+            result_states: None,
             quant: None,
         };
         let tag = self.ty_table.effect_tag(

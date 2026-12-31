@@ -69,6 +69,7 @@ impl BodyInfer<'_> {
                         sets: true,
                         self_ty: self.self_ty.as_ref(),
                         result_caps: None,
+            result_states: None,
                         quant: None,
                     };
                     self.ty_table
@@ -100,6 +101,7 @@ impl BodyInfer<'_> {
             sets: true,
             self_ty: self.self_ty.as_ref(),
             result_caps: None,
+            result_states: None,
             quant: None,
         };
         let fails_declared = f.sig.ret.is_some();

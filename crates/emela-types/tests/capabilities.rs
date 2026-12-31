@@ -2077,3 +2077,38 @@ fn in_a_group(tasks: use Tasks[{}, { Files }]) -> () uses { Files } {
 "#
     )));
 }
+
+/// POC (`Std.State.States`): a state made by `States.make` cannot leave the `with` that
+/// opened `States`, named or unnamed (E4405); used inside, it is fine.
+#[test]
+fn states_make_leaks() {
+    use common::render_bodies;
+    insta::assert_snapshot!(render_bodies(&format!(
+        "import Std.State.{{States}}\n{}",
+        r#"
+fn leak_named() {
+  with s = States() { s.make(0) }
+}
+
+fn leak_unnamed() {
+  with States() {
+    st <- States
+    st.make(0)
+  }
+}
+
+fn used_inside() -> Int {
+  with s = States() {
+    c = s.make(0)
+    c.set(41)
+    c.get() + 1
+  }
+}
+
+fn via_param(s: use States) -> Int {
+  c = s.make(1)
+  c.get()
+}
+"#
+    )));
+}

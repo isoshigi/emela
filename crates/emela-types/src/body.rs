@@ -2034,6 +2034,7 @@ impl<'a> BodyInfer<'a> {
             sets: true,
             self_ty: self.self_ty.as_ref(),
             result_caps: None,
+            result_states: None,
             quant: None,
         };
         self.ty_table
@@ -2052,6 +2053,7 @@ impl<'a> BodyInfer<'a> {
             sets: true,
             self_ty: self.self_ty.as_ref(),
             result_caps: None,
+            result_states: None,
             quant: None,
         };
         self.ty_table

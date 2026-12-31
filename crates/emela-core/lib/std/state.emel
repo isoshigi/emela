@@ -29,6 +29,19 @@ pub effect State[S] {
 @intrinsic
 pub dyn handler State[S](initial: S) -> State[S]
 
+## Allocates mutable states whose lifetime is bounded by the `with` that opens `States`.
+@intrinsic
+pub effect States {
+  ## Opens a new state initialized to `initial`. The returned capability lives as long as this
+  ## `States` capability does.
+  fn make[S](initial: S) -> use State[S]
+}
+
+## Provides `States`. Discarded states are reclaimed immediately when unreferenced; any cycles
+## among states opened by this handler are severed when the `with` ends.
+@intrinsic
+pub dyn handler States() -> States
+
 ## Opens `State(initial)` without a name, runs `body`, and returns the value of `body` paired with
 ## the final state. `State[S]` is removed from the R of `body`, so the call looks pure from
 ## outside. If `body` fails, the state is dropped and only the error propagates.
