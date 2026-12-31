@@ -567,11 +567,8 @@ impl BodyInfer<'_> {
         self.expr_handler_bound_caps.insert(def, bound_caps);
         let caps = self.ctx.new_row_var();
         self.expr_handler_caps.insert(def, caps);
-        self.pending_handlers.push((
-            def,
-            self.ctx.new_row_var(),
-            self.ctx.new_row_var(),
-        ));
+        self.pending_handlers
+            .push((def, self.ctx.new_row_var(), self.ctx.new_row_var()));
         self.infer_handler(def, item);
         Ty::cap(tags, Row::var(caps))
     }

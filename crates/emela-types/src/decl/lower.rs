@@ -280,6 +280,11 @@ pub(crate) struct Scope<'a> {
     /// Inside the parameter types of a function type: how many capability sets that function
     /// type has quantified so far (`[type.rules]`). A capability type there is quantified at it.
     pub(crate) quant: Option<u32>,
+    /// The declaration whose fields are being read, when that is known without the `Fields`
+    /// context itself: inside the type arguments of an effect (`State[Option[Node]]` in the
+    /// fields of `Node`), which are read with `Omitted::Empty` but still take the owner's
+    /// own hidden sets for a reference to the owner (`hidden_args`, #1784).
+    pub(crate) fields_owner: Option<DefId>,
 }
 
 impl Scope<'_> {
@@ -590,8 +595,9 @@ impl TyTable {
                 sets: true,
                 self_ty: None,
                 result_caps: None,
-            result_states: None,
+                result_states: None,
                 quant: None,
+                fields_owner: Some(owner),
             };
             if of == ctor {
                 let lowered = self.lower_in(program, &mut scope, ty, true, diags);
@@ -766,6 +772,7 @@ impl TyTable {
             result_caps: None,
             result_states: None,
             quant: None,
+            fields_owner: None,
         };
         self.lower_in(program, &mut scope, ty, true, diags)
     }
@@ -1025,6 +1032,7 @@ impl TyTable {
             result_caps: scope.result_caps,
             result_states: scope.result_states,
             quant: None,
+            fields_owner: scope.fields_owner,
         };
         // Set type parameters of built-in effects (the `E` and `R` of `Tasks[E, R]`) take sets,
         // written like set type arguments of named types (spec 8.1, 9.2).
@@ -1214,6 +1222,11 @@ impl TyTable {
                 Omitted::Fields(FieldCaps {
                     owner: Some(owner), ..
                 }) if self.caps_order.get(def) >= self.caps_order.get(*owner) => Row::empty(),
+                // Inside an effect's type arguments the `Fields` context is dropped
+                // (`effect_tag`), but a reference to the owner still takes its own sets.
+                _ if scope.fields_owner == Some(def) => {
+                    Row::from_elems([RowElem::Bound((caps.visible + j) as u32)])
+                }
                 _ => scope.caps_row(effects),
             };
             args.push(Ty::Set(SetKind::Caps, row));

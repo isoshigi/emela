@@ -34,6 +34,7 @@ impl BodyInfer<'_> {
             result_caps: None,
             result_states: None,
             quant: None,
+            fields_owner: None,
         };
         let tag = self.ty_table.effect_tag(
             self.program,

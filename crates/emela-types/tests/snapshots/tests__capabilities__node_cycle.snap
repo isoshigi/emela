@@ -1,0 +1,9 @@
+---
+source: crates/emela-types/tests/capabilities.rs
+assertion_line: 2156
+expression: "render_bodies(&format!(\"import Std.State.{{State, States}}\\n{}\",\nr#\"\ntype Node(value: Int, next: use State[Option[Node]])\n\nfn main() {\n  with s = States() {\n    sa = s.make(None)\n    sb = s.make(None)\n    sa.set(Some(Node(value: 1, next: sb)))\n    sb.set(Some(Node(value: 2, next: sa)))\n    ()\n  }\n}\n\"#))"
+---
+main: fn() -> ()
+  s: use States
+  sa: use State[Option[Node]]
+  sb: use State[Option[Node]]

@@ -261,8 +261,9 @@ impl Signatures {
                             sets: false,
                             self_ty: None,
                             result_caps: None,
-            result_states: None,
+                            result_states: None,
                             quant: None,
+                            fields_owner: None,
                         };
                         let row = ty_table.lower_error_set(program, &scope, set, diags);
                         sigs.dyn_fails.insert(def, row);
@@ -305,8 +306,9 @@ impl Signatures {
                             sets: item.is_intrinsic,
                             self_ty: None,
                             result_caps: None,
-            result_states: None,
+                            result_states: None,
                             quant: None,
+                            fields_owner: None,
                         };
                         // The type arguments are written; they may name the handler's own type
                         // parameters (`[effect.decl]`). Omitting them is E4008.
@@ -565,8 +567,9 @@ fn label_base(
         sets: false,
         self_ty: None,
         result_caps: None,
-            result_states: None,
+        result_states: None,
         quant: None,
+        fields_owner: None,
     };
     ty_table.effect_tag(
         program,
@@ -815,14 +818,8 @@ fn check_bounds(program: &Program, ty_table: &TyTable, item: &FnItem, diags: &mu
 }
 
 /// POC: whether `effect`/`name` is `Std.State.States.make`.
-pub(crate) fn is_states_make(
-    program: &Program,
-    effect: Option<DefId>,
-    name: &SmolStr,
-) -> bool {
-    name.as_str() == "make"
-        && effect.is_some()
-        && program.std_def("State", "States") == effect
+pub(crate) fn is_states_make(program: &Program, effect: Option<DefId>, name: &SmolStr) -> bool {
+    name.as_str() == "make" && effect.is_some() && program.std_def("State", "States") == effect
 }
 
 /// POC: the `(State, States)` definitions of the bundled std, when both are read.
@@ -872,8 +869,9 @@ fn op_signature(
         sets: true,
         self_ty: None,
         result_caps: None,
-            result_states: None,
+        result_states: None,
         quant: None,
+        fields_owner: None,
     };
     // A capability set in a parameter type is decided at each call (`[effect.handler]`): a set
     // type parameter after the others, in the R of the operation as for a function
@@ -892,8 +890,9 @@ fn op_signature(
                     sets: true,
                     self_ty: None,
                     result_caps: None,
-            result_states: None,
+                    result_states: None,
                     quant: None,
+                    fields_owner: None,
                 };
                 ty_table.lower_in(program, &mut scope, ty, true, diags)
             }
@@ -1147,8 +1146,9 @@ fn member_signature(
         sets: true,
         self_ty: None,
         result_caps: None,
-            result_states: None,
+        result_states: None,
         quant: None,
+        fields_owner: None,
     };
     let owner_is_intrinsic = effect.is_some_and(|e| is_intrinsic_effect(program, e));
     let member_name = program.defs[member].name.clone();
@@ -1437,6 +1437,7 @@ impl FnParams {
             result_caps: None,
             result_states: None,
             quant: None,
+            fields_owner: None,
         }
     }
 
@@ -1476,8 +1477,9 @@ impl FnParams {
                     sets: true,
                     self_ty: self.self_ty.as_ref(),
                     result_caps: None,
-            result_states: None,
+                    result_states: None,
                     quant: None,
+                    fields_owner: None,
                 };
                 ty_table.lower_in(program, &mut scope, ty, true, diags)
             })
@@ -1576,8 +1578,9 @@ fn ctor_signature(
                 sets: true,
                 self_ty: None,
                 result_caps: None,
-            result_states: None,
+                result_states: None,
                 quant: None,
+                fields_owner: None,
             };
             Ty::func(
                 field_tys
@@ -1623,8 +1626,9 @@ fn init_params(
                     sets: kinds.contains(&ParamKind::Set),
                     self_ty: None,
                     result_caps: None,
-            result_states: None,
+                    result_states: None,
                     quant: None,
+                    fields_owner: None,
                 };
                 ty_table.lower_in(program, &mut scope, ty, true, diags)
             }
@@ -1683,8 +1687,9 @@ fn layer_params(
                     sets: false,
                     self_ty: None,
                     result_caps: None,
-            result_states: None,
+                    result_states: None,
                     quant: None,
+                    fields_owner: None,
                 };
                 ty_table.lower_in(program, &mut scope, ty, true, diags)
             }

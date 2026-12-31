@@ -2149,3 +2149,26 @@ fn used_inside() -> Int {
 "#
     )));
 }
+
+/// Mutual `Node` references through `States` cells type-check (#1784): the inner
+/// `Node` of the `next` field takes the declaration's own hidden set, so both
+/// directions record the same capability.
+#[test]
+fn node_cycle() {
+    insta::assert_snapshot!(render_bodies(&format!(
+        "import Std.State.{{State, States}}\n{}",
+        r#"
+type Node(value: Int, next: use State[Option[Node]])
+
+fn main() {
+  with s = States() {
+    sa = s.make(None)
+    sb = s.make(None)
+    sa.set(Some(Node(value: 1, next: sb)))
+    sb.set(Some(Node(value: 2, next: sa)))
+    ()
+  }
+}
+"#
+    )));
+}

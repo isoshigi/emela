@@ -757,9 +757,7 @@ impl<'a> BodyInfer<'a> {
                         // POC (`Std.State.States`): as in `fn_signature`, a `State` set in
                         // the result takes the sets of the `State`/`States` parameters, or
                         // `Tag(States)` under a written `uses { States }`.
-                        if let Some((state, states)) =
-                            crate::decl::signature::state_defs(program)
-                        {
+                        if let Some((state, states)) = crate::decl::signature::state_defs(program) {
                             let uses_states = item.sig.uses.as_ref().is_some_and(|u| {
                                 u.items
                                     .iter()
@@ -2079,6 +2077,7 @@ impl<'a> BodyInfer<'a> {
             result_caps: None,
             result_states: None,
             quant: None,
+            fields_owner: None,
         };
         self.ty_table
             .lower_set_arg(self.program, &scope, def, i, kind, ty, &mut self.diags)
@@ -2098,6 +2097,7 @@ impl<'a> BodyInfer<'a> {
             result_caps: None,
             result_states: None,
             quant: None,
+            fields_owner: None,
         };
         self.ty_table
             .lower_in(self.program, &mut scope, ty, true, &mut self.diags)
