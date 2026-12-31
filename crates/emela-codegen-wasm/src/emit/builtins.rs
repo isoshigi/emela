@@ -1117,6 +1117,42 @@ impl<'m> Builder<'m> {
                 ins.f64_convert_i32_s();
                 self.assign(cx, ins, dst, Repr::F64);
             }
+            RegionBegin => {
+                let Some(d) = dst else { return };
+                let f = self.rt("region_begin");
+                ins.call(f);
+                self.assign(cx, ins, Some(d), Repr::Ref);
+            }
+            RegionEnd => {
+                self.operand(cx, ins, &args[0]);
+                let f = self.rt("region_end");
+                ins.call(f);
+            }
+            RegionCellNew => {
+                // POC: tracked cells take a reference content (every cyclic content type is
+                // held by reference); a by-value content is left to the C/JS backends.
+                let Some(d) = dst else { return };
+                let content = Self::operand_repr(cx.f, &args[1]);
+                if content != Repr::Ref {
+                    self.internal("a tracked cell of a by-value content in WASM (POC)");
+                    return;
+                }
+                let desc = self.desc(DescKey {
+                    kind: DESC_KIND_TRACKED,
+                    tag: 0,
+                    enum_id: -1,
+                    name: "$TrackedCell".to_owned(),
+                    show: None,
+                    refs: vec![true, false, false, false],
+                    stride: 0,
+                });
+                self.operand(cx, ins, &args[0]);
+                self.operand(cx, ins, &args[1]);
+                ins.i32_const(desc as i32);
+                let f = self.rt("region_cell_new");
+                ins.call(f);
+                self.assign(cx, ins, Some(d), Repr::Ref);
+            }
             CellNew => {
                 let Some(d) = dst else { return };
                 let content = args

@@ -47,6 +47,7 @@ pub(super) mod kernel;
 mod launch;
 pub(super) mod number;
 mod protocol;
+pub(super) mod region;
 pub(super) mod text;
 pub(super) mod wasi;
 
@@ -269,6 +270,14 @@ const MODULES: &[RuntimeModule] = &[
         setup: no_setup,
         emit: text::string::emit,
         used: text::string::owned_append_used,
+    },
+    // POC (`States` region-tracked cells), appended last like the other opt-in runtimes.
+    RuntimeModule {
+        funcs: region::FUNCS,
+        locals: region::locals,
+        setup: no_setup,
+        emit: region::emit,
+        used: region::used,
     },
 ];
 
