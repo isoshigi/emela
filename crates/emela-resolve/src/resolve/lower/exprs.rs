@@ -260,6 +260,7 @@ impl Lower<'_, '_> {
             }
             WITH_EXPR => self.with(node, |cx| cx.child_expr(node, 0)),
             PROVIDE_EXPR => self.provide(node),
+            HANDLER_EXPR => self.handler_expr(node),
             LOOP_EXPR => {
                 let lp = ast::LoopExpr::cast(node.clone()).expect("LOOP_EXPR");
                 return self.loop_expr(&lp);
@@ -2052,6 +2053,7 @@ pub(super) fn is_expr(kind: SyntaxKind) -> bool {
             | LAMBDA_EXPR
             | LOOP_EXPR
             | PROVIDE_EXPR
+            | HANDLER_EXPR
             | FOR_EXPR
             | BREAK_EXPR
             | MARKUP_ELEMENT

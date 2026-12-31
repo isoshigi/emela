@@ -164,7 +164,7 @@ pub(crate) fn implement_members(resolver: &mut Resolver<'_>) {
             continue;
         };
         let new_form = match item.kind {
-            HandlerKind::Plain => false,
+            HandlerKind::Plain | HandlerKind::Expr => false,
             HandlerKind::StaticMember | HandlerKind::Provide => true,
             HandlerKind::Dyn { .. } => item.member.is_some(),
         };
@@ -1508,6 +1508,63 @@ impl Lower<'_, '_> {
         };
         self.r.insert_item(def, Item::Handler(item));
         ExprKind::Provide { handler: def }
+    }
+
+    /// POC: `handler: E { ... }`, a value-level handler expression. Like `provide`, its
+    /// operations see the locals around the expression; unlike it, the effects are written
+    /// at the expression and there is no `release`.
+    fn handler_expr(&mut self, node: &SyntaxNode) -> ExprKind {
+        let range = node.text_range();
+        let expr = ast::HandlerExpr::cast(node.clone()).expect("HANDLER_EXPR");
+        let word = expr.handler_token().map_or(range, |t| t.text_range());
+        let effects = self.handler_effects(expr.effects());
+        let name = effects
+            .first()
+            .and_then(|e| match e.res {
+                Res::Def(d) => Some(self.r.def(d).name.clone()),
+                _ => None,
+            })
+            .unwrap_or_else(|| "handler".into());
+        let parent = self.handler.map(|(d, _)| d);
+        let def = self
+            .r
+            .alloc_def(self.module, name, word, DefKind::Handler, parent);
+        self.r
+            .collect_inner_handlers(self.module, def, expr.inner_handlers());
+        let handler = self.handler.replace((def, None));
+        let positions = std::mem::take(&mut self.provide_positions);
+        let setup = std::mem::replace(&mut self.in_setup, false);
+        let no_self = std::mem::replace(&mut self.no_self, false);
+        let names = self.inner_names.len();
+        let inner = self.r.inner_handlers(def);
+        self.inner_names
+            .extend(inner.iter().map(|(d, _)| self.r.def(*d).name.clone()));
+        let ops = expr
+            .fns()
+            .filter_map(|f| self.handler_op(def, Some(&effects), &f))
+            .collect();
+        let inner = self.inner_handlers(def, &effects, expr.inner_handlers());
+        self.inner_names.truncate(names);
+        self.no_self = no_self;
+        self.provide_positions = positions;
+        self.in_setup = setup;
+        self.handler = handler;
+        let item = HandlerItem {
+            kind: HandlerKind::Expr,
+            type_params: Vec::new(),
+            effects,
+            fields: Vec::new(),
+            ctor: None,
+            init: None,
+            init_params: Vec::new(),
+            release: None,
+            ops,
+            inner,
+            member: None,
+            is_intrinsic: false,
+        };
+        self.r.insert_item(def, Item::Handler(item));
+        ExprKind::Handler { handler: def }
     }
 
     /// The body of an fn written `by e`: a call of e whose arguments
