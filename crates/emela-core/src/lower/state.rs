@@ -143,6 +143,7 @@ impl Lowerer<'_> {
         cell_expr: Expr,
     ) -> Option<Expr> {
         // On the right of `by`, `effect` is the label (`Hits by State(0)`, `[effect.label]`).
+        let effect = self.module.handler_effect(effect);
         let ops = self.module.effects[effect].ops.clone();
         let state = ops.iter().find(|o| o.name == "get")?.ret;
         let cell_ty = self.module.cell(state);
