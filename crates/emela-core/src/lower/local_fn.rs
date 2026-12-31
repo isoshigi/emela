@@ -263,7 +263,8 @@ impl Lowerer<'_> {
         for child in hir.child_exprs(expr) {
             self.captures(child, out, seen);
         }
-        if let ExprKind::Provide { handler } = hir.exprs[expr].kind
+        if let ExprKind::Provide { handler } | ExprKind::Handler { handler } =
+            hir.exprs[expr].kind
             && let Some(Item::Handler(h)) = hir.item(handler)
         {
             for &inner in &h.inner {

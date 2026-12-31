@@ -82,7 +82,18 @@ impl<'a> Lowerer<'a> {
     /// of a handler of several effects (`[effect.handler]`), and the type of its value. `None` if
     /// its effects are not known.
     pub(super) fn handler_tables(&mut self, def: DefId) -> Option<(Vec<(Tag, EffectId)>, TypeId)> {
-        let effects = self.types.sigs.handler_effects(def).iter().cloned();
+        // POC: a value-level `handler: E { ... }` has its effects in the enclosing scope's
+        // tables (`ProgramTypes::expr_handler_effects`), not in its declared signature.
+        let sig_effects = self.types.sigs.handler_effects(def);
+        let effects: Vec<Tag> = if sig_effects.is_empty() {
+            self.types
+                .expr_handler_effects
+                .get(def)
+                .cloned()
+                .unwrap_or_default()
+        } else {
+            sig_effects.iter().cloned().collect()
+        };
         let tags = match Ty::cap(effects, Row::empty()) {
             Ty::Cap(tags, _) if !tags.is_empty() => tags,
             _ => return None,

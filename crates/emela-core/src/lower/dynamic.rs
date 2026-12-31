@@ -301,6 +301,14 @@ impl Lowerer<'_> {
         }
     }
 
+    /// POC: `handler: E { ... }`: the handler value built by the lifted function of
+    /// [`Self::captured_handler`], as a `provide` builds its value, but evaluated to a
+    /// capability value where it is written (no release, no rest).
+    pub(super) fn handler_expr(&mut self, def: DefId, span: Span) -> Expr {
+        self.captured_handler(def)
+            .unwrap_or_else(|| self.unsupported("handler expression with missing operations", span))
+    }
+
     /// `l` bound to `value`, the handler value or the tuple of handler values of a handler, with
     /// its release. Each handler of a tuple is marked released where it is taken from the tuple.
     fn release_bind(&self, l: Local, value: Expr, name: &str, release: Expr) -> WithBind {

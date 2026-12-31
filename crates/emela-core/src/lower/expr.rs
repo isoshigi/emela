@@ -415,6 +415,7 @@ impl<'a> Lowerer<'a> {
             ExprKind::Use { .. } => self.use_(id, e.span),
             ExprKind::With { handlers, body } => self.with(id, handlers, *body, e.span),
             ExprKind::Provide { handler } => self.provide(*handler, e.span),
+            ExprKind::Handler { handler } => self.handler_expr(*handler, e.span),
         }
     }
 
