@@ -248,7 +248,7 @@ impl Signatures {
                     {
                         let defs = type_param_defs(program, def);
                         let kinds = ty_table.param_kinds(def, defs.len());
-                        let scope = Scope {
+                        let mut scope = Scope {
                             params: &defs,
                             kinds: &kinds,
                             omitted: Omitted::Empty,
@@ -256,8 +256,10 @@ impl Signatures {
                             self_ty: None,
                             result_caps: None,
                             quant: None,
+                            fields_owner: None,
+                            in_effect_args: false,
                         };
-                        let row = ty_table.lower_error_set(program, &scope, set, diags);
+                        let row = ty_table.lower_error_set(program, &mut scope, set, diags);
                         sigs.dyn_fails.insert(def, row);
                     }
                     let defs = type_param_defs(program, def);
@@ -291,7 +293,7 @@ impl Signatures {
                             continue;
                         }
                         let kinds = ty_table.param_kinds(def, defs.len());
-                        let scope = Scope {
+                        let mut scope = Scope {
                             params: &defs,
                             kinds: &kinds,
                             omitted: Omitted::Empty,
@@ -299,6 +301,8 @@ impl Signatures {
                             self_ty: None,
                             result_caps: None,
                             quant: None,
+                            fields_owner: None,
+                            in_effect_args: false,
                         };
                         // The type arguments are written; they may name the handler's own type
                         // parameters (`[effect.decl]`). Omitting them is E4008.
@@ -306,7 +310,7 @@ impl Signatures {
                         let name = program.defs[def].name.clone();
                         let Some(tag) = ty_table.effect_tag(
                             program,
-                            &scope,
+                            &mut scope,
                             effect,
                             &effect_ref.args,
                             span,
@@ -550,7 +554,7 @@ fn label_base(
         });
         return None;
     }
-    let scope = Scope {
+    let mut scope = Scope {
         params: &[],
         kinds: &[],
         omitted: Omitted::Empty,
@@ -558,10 +562,12 @@ fn label_base(
         self_ty: None,
         result_caps: None,
         quant: None,
+        fields_owner: None,
+        in_effect_args: false,
     };
     ty_table.effect_tag(
         program,
-        &scope,
+        &mut scope,
         base,
         &label.args,
         Some(label.span),
@@ -836,6 +842,8 @@ fn op_signature(
         self_ty: None,
         result_caps: None,
         quant: None,
+        fields_owner: None,
+        in_effect_args: false,
     };
     // A capability set in a parameter type is decided at each call (`[effect.handler]`): a set
     // type parameter after the others, in the R of the operation as for a function
@@ -855,6 +863,8 @@ fn op_signature(
                     self_ty: None,
                     result_caps: None,
                     quant: None,
+                    fields_owner: None,
+                    in_effect_args: false,
                 };
                 ty_table.lower_in(program, &mut scope, ty, true, diags)
             }
@@ -891,7 +901,7 @@ fn op_signature(
     };
     scope.result_caps = None;
     let fails = match &sig.fails {
-        Some(set) => ty_table.lower_error_set(program, &scope, set, diags),
+        Some(set) => ty_table.lower_error_set(program, &mut scope, set, diags),
         None => Row::empty(),
     };
     // An operation's `uses` clause is E1211 in the syntax stage (spec 8.1); not read here.
@@ -900,7 +910,7 @@ fn op_signature(
         .zip(&kinds)
         .map(|(p, &kind)| TyParam { kind, ..p })
         .collect();
-    for (tags, name) in param_caps {
+    for (tags, name, _) in param_caps {
         let mut p = TyParam::set(name);
         p.caps = Some(tags);
         ty_params.push(p);
@@ -1090,7 +1100,7 @@ fn member_signature(
     let kinds = effect
         .map(|e| ty_table.effect_param_kinds(program, e))
         .unwrap_or_default();
-    let scope = Scope {
+    let mut scope = Scope {
         params: &defs,
         kinds: &kinds,
         omitted: Omitted::Empty,
@@ -1098,6 +1108,8 @@ fn member_signature(
         self_ty: None,
         result_caps: None,
         quant: None,
+        fields_owner: None,
+        in_effect_args: false,
     };
     let owner_is_intrinsic = effect.is_some_and(|e| is_intrinsic_effect(program, e));
     let member_name = program.defs[member].name.clone();
@@ -1157,7 +1169,7 @@ fn member_signature(
         }
         let Some(tag) = ty_table.effect_tag(
             program,
-            &scope,
+            &mut scope,
             f,
             &effect_ref.args,
             Some(effect_ref.span),
@@ -1385,6 +1397,8 @@ impl FnParams {
             self_ty: self.self_ty.as_ref(),
             result_caps: None,
             quant: None,
+            fields_owner: None,
+            in_effect_args: false,
         }
     }
 
@@ -1425,6 +1439,8 @@ impl FnParams {
                     self_ty: self.self_ty.as_ref(),
                     result_caps: None,
                     quant: None,
+                    fields_owner: None,
+                    in_effect_args: false,
                 };
                 ty_table.lower_in(program, &mut scope, ty, true, diags)
             })
@@ -1442,7 +1458,9 @@ impl FnParams {
         diags: &mut Vec<Diagnostic>,
     ) -> Row {
         let written = match &sig.fails {
-            Some(set) => ty_table.lower_error_set(program, &self.scope(Omitted::Empty), set, diags),
+            Some(set) => {
+                ty_table.lower_error_set(program, &mut self.scope(Omitted::Empty), set, diags)
+            }
             None => Row::empty(),
         };
         self.hidden.declared_fails(written)
@@ -1461,9 +1479,12 @@ impl FnParams {
         // A capability type in the type arguments of an effect takes its set from the
         // parameters, as in the result type (`[type.rules]`).
         let written = match &sig.uses {
-            Some(set) => {
-                ty_table.lower_effect_set(program, &self.result_scope(Omitted::Empty), set, diags)
-            }
+            Some(set) => ty_table.lower_effect_set(
+                program,
+                &mut self.result_scope(Omitted::Empty),
+                set,
+                diags,
+            ),
             None => Row::empty(),
         };
         self.hidden.declared_uses(written)
@@ -1499,10 +1520,19 @@ fn ctor_signature(
     };
     // Omitted `fails` and `uses` in fields' function types mean empty (spec 9.2). The kinds of
     // type parameters (whether sets) are as the type table decided (`type Handler[E, R]`).
-    let params: Vec<TyParam> = match ty_table.con(owner) {
+    let mut params: Vec<TyParam> = match ty_table.con(owner) {
         Some(id) => ty_table.cons[id].params.clone(),
         None => ty_params(program, &defs),
     };
+    // #1784: a self-reference inside an effect's type arguments in a field takes a
+    // further hidden set parameter of the constructor (`DeclCaps::tag_self`).
+    if ty_table.decl_caps(owner).is_some_and(|c| c.tag_self) {
+        let mut p = TyParam::set("C(tag)");
+        if let Some(caps) = ty_table.decl_caps(owner) {
+            p.caps = Some(caps.effects.iter().flatten().cloned().collect());
+        }
+        params.push(p);
+    }
     // The capability sets in the fields are the hidden set type parameters of the type
     // (`[type.rules]`).
     let ty = match fields {
@@ -1524,6 +1554,8 @@ fn ctor_signature(
                 self_ty: None,
                 result_caps: None,
                 quant: None,
+                fields_owner: None,
+                in_effect_args: false,
             };
             Ty::func(
                 field_tys
@@ -1570,6 +1602,8 @@ fn init_params(
                     self_ty: None,
                     result_caps: None,
                     quant: None,
+                    fields_owner: None,
+                    in_effect_args: false,
                 };
                 ty_table.lower_in(program, &mut scope, ty, true, diags)
             }
@@ -1591,17 +1625,17 @@ fn init_params(
         tys,
         labels: param_labels(program, params),
         caps: found.len(),
-        cap_effects: found.iter().map(|(tags, _)| tags.clone()).collect(),
+        cap_effects: found.iter().map(|(tags, _, _)| tags.clone()).collect(),
         cap_names: cap_param_names(found),
     }
 }
 
 /// Strips the `C(...)` wrapper that `FieldCaps` puts around field capability names so hover
 /// displays layer and init capability parameters by their parameter names (`[lsp.hover]`).
-fn cap_param_names(found: Vec<(Vec<Tag>, SmolStr)>) -> Vec<SmolStr> {
+fn cap_param_names(found: Vec<(Vec<Tag>, SmolStr, bool)>) -> Vec<SmolStr> {
     found
         .into_iter()
-        .map(|(_, name)| crate::ty::cap_param_name(&name).into())
+        .map(|(_, name, _)| crate::ty::cap_param_name(&name).into())
         .collect()
 }
 
@@ -1629,6 +1663,8 @@ fn layer_params(
                     self_ty: None,
                     result_caps: None,
                     quant: None,
+                    fields_owner: None,
+                    in_effect_args: false,
                 };
                 ty_table.lower_in(program, &mut scope, ty, true, diags)
             }
@@ -1650,7 +1686,7 @@ fn layer_params(
         tys,
         labels: param_labels(program, params),
         caps: found.len(),
-        cap_effects: found.iter().map(|(tags, _)| tags.clone()).collect(),
+        cap_effects: found.iter().map(|(tags, _, _)| tags.clone()).collect(),
         cap_names: cap_param_names(found),
     }
 }
