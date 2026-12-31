@@ -169,6 +169,11 @@ pub struct DeclCaps {
     pub(crate) bound: Option<DefId>,
     /// The effects of each hidden set.
     pub(crate) effects: Vec<Vec<Tag>>,
+    /// Whether a field type mentions this declaration inside an effect's type arguments
+    /// (`use State[Option[Node]]` in `Node`): there it takes a further hidden set
+    /// parameter of the constructor, after `effects`, rather than the owner's own
+    /// (`hidden_args`, #1784).
+    pub(crate) tag_self: bool,
 }
 
 impl DeclCaps {
@@ -548,6 +553,9 @@ impl TyTable {
                 params.push(p);
                 effects.push(tags);
             }
+            let tag_self = decl_fields(program, def)
+                .iter()
+                .any(|(_, _, ty)| self_ref_in_cap_args(program, def, *ty, false));
             let mut kinds = self.sets.get(def).cloned().unwrap_or_default();
             kinds.resize(visible, None);
             kinds.extend(params.iter().map(|_| Some(SetKind::Caps)));
@@ -559,6 +567,7 @@ impl TyTable {
                     visible,
                     bound,
                     effects,
+                    tag_self,
                 },
             );
         }
@@ -1223,9 +1232,11 @@ impl TyTable {
                     owner: Some(owner), ..
                 }) if self.caps_order.get(def) >= self.caps_order.get(*owner) => Row::empty(),
                 // Inside an effect's type arguments the `Fields` context is dropped
-                // (`effect_tag`), but a reference to the owner still takes its own sets.
-                _ if scope.fields_owner == Some(def) => {
-                    Row::from_elems([RowElem::Bound((caps.visible + j) as u32)])
+                // (`effect_tag`): a reference to the owner there takes the further hidden
+                // set parameter reserved for it (`DeclCaps::tag_self`), not the owner's
+                // own set of the capability that carries it.
+                _ if scope.fields_owner == Some(def) && caps.tag_self => {
+                    Row::from_elems([RowElem::Bound((caps.visible + caps.effects.len()) as u32)])
                 }
                 _ => scope.caps_row(effects),
             };
@@ -2086,6 +2097,31 @@ fn type_refs(program: &Program, ty: TypeId, out: &mut Vec<DefId>) {
 
 /// The fields of the constructors of a type, enum or error, with their constructor (the error
 /// itself for an error) and their names (the index for an unnamed one).
+/// Whether the type `ty` mentions `def` inside an effect's type arguments
+/// (`State[Option[Node]]` in `Node`'s own field, #1784).
+fn self_ref_in_cap_args(program: &Program, def: DefId, ty: TypeId, in_args: bool) -> bool {
+    match &program.types[ty].kind {
+        TypeKind::Path { res, args } => {
+            (in_args && matches!(res, Res::Def(d) if *d == def))
+                || args
+                    .iter()
+                    .any(|a| self_ref_in_cap_args(program, def, *a, in_args))
+        }
+        TypeKind::Cap(effects) => effects
+            .iter()
+            .flat_map(|e| e.args.iter())
+            .any(|a| self_ref_in_cap_args(program, def, *a, true)),
+        TypeKind::Tuple(elems) => elems
+            .iter()
+            .any(|t| self_ref_in_cap_args(program, def, *t, in_args)),
+        TypeKind::Fn { params, ret, .. } => params
+            .iter()
+            .chain(ret.iter())
+            .any(|t| self_ref_in_cap_args(program, def, *t, in_args)),
+        _ => false,
+    }
+}
+
 pub(crate) fn decl_fields(program: &Program, def: DefId) -> Vec<(DefId, SmolStr, TypeId)> {
     let fields = |ctor: DefId, f: &Fields| -> Vec<(DefId, SmolStr, TypeId)> {
         match f {

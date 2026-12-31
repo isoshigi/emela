@@ -1554,10 +1554,19 @@ fn ctor_signature(
     };
     // Omitted `fails` and `uses` in fields' function types mean empty (spec 9.2). The kinds of
     // type parameters (whether sets) are as the type table decided (`type Handler[E, R]`).
-    let params: Vec<TyParam> = match ty_table.con(owner) {
+    let mut params: Vec<TyParam> = match ty_table.con(owner) {
         Some(id) => ty_table.cons[id].params.clone(),
         None => ty_params(program, &defs),
     };
+    // #1784: a self-reference inside an effect's type arguments in a field takes a
+    // further hidden set parameter of the constructor (`DeclCaps::tag_self`).
+    if ty_table.decl_caps(owner).is_some_and(|c| c.tag_self) {
+        let mut p = TyParam::set("C(tag)");
+        if let Some(caps) = ty_table.decl_caps(owner) {
+            p.caps = Some(caps.effects.iter().flatten().cloned().collect());
+        }
+        params.push(p);
+    }
     // The capability sets in the fields are the hidden set type parameters of the type
     // (`[type.rules]`).
     let ty = match fields {
