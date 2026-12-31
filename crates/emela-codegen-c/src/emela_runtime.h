@@ -382,6 +382,12 @@ extern const em_desc em_desc_box_val;
 extern const em_desc em_desc_box_ref;
 extern const em_desc em_desc_cell_val;
 extern const em_desc em_desc_cell_ref;
+/* POC (`States`, trial): tracked cells and their region. */
+extern const em_desc em_desc_tracked_cell_ref;
+extern const em_desc em_desc_tracked_cell_val;
+em_ref em_region_begin(void);
+em_ref em_region_cell_new(em_ref reg, em_word init, const em_desc *desc);
+void em_region_end(em_ref reg);
 
 static inline em_ref em_cons_in(em_ref cell, em_word head, bool ref, em_ref tail) {
   em_ref c = em_alloc_in(cell, ref ? &em_desc_cons_ref : &em_desc_cons_val, 2);

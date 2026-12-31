@@ -502,6 +502,28 @@ impl Emitter<'_> {
             Builtin::FloatCeil => named("em_float_ceil"),
             Builtin::FloatRound => named("em_float_round"),
             Builtin::FloatTruncate => named("em_float_truncate"),
+            Builtin::RegionBegin => named("em_region_begin"),
+            Builtin::RegionEnd => named("em_region_end"),
+            Builtin::RegionCellNew => {
+                let Some(d) = dst else { return };
+                let content = args
+                    .get(1)
+                    .map_or(Repr::Void, |o| Self::operand_repr(f, o));
+                let w = match args.get(1) {
+                    Some(o) => self.word(f, o),
+                    None => "(em_word){.l = 0}".to_owned(),
+                };
+                let desc = if content == Repr::Ref {
+                    "&em_desc_tracked_cell_ref"
+                } else {
+                    "&em_desc_tracked_cell_val"
+                };
+                cx.w.assign(
+                    &var(d),
+                    &call("em_region_cell_new", [a[0].as_str(), w.as_str(), desc]),
+                );
+                return;
+            }
             Builtin::CellNew => {
                 let Some(d) = dst else { return };
                 let content = args
