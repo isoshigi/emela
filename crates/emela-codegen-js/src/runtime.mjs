@@ -811,6 +811,17 @@ export function $cellNew(value) {
   return { value };
 }
 
+// POC (`States`): the region is a no-op under the host GC; cycles are collected by it.
+export function $regionBegin() {
+  return null;
+}
+
+export function $regionCellNew(_reg, value) {
+  return { value };
+}
+
+export function $regionEnd(_reg) {}
+
 export function $cellGet(cell) {
   return cell.value;
 }

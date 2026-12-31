@@ -128,6 +128,9 @@ pub(crate) fn runtime_name(op: Builtin) -> &'static str {
         Builtin::Todo => "$todo",
         Builtin::Dbg => "$dbg",
         Builtin::Inspect => "$inspect",
+        Builtin::RegionBegin => "$regionBegin",
+        Builtin::RegionCellNew => "$regionCellNew",
+        Builtin::RegionEnd => "$regionEnd",
         Builtin::CellNew => "$cellNew",
         Builtin::CellGet => "$cellGet",
         Builtin::CellSet => "$cellSet",
@@ -152,6 +155,9 @@ mod tests {
     #[test]
     fn runtime_implements_every_builtin() {
         let internal = [
+            Builtin::RegionBegin,
+            Builtin::RegionCellNew,
+            Builtin::RegionEnd,
             Builtin::CellNew,
             Builtin::CellGet,
             Builtin::CellSet,

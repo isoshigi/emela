@@ -939,7 +939,7 @@ impl Emitter<'_> {
                 Some(text) => format!("(() => {})", js_string(text)),
                 None => panic!("invalid IR: capability values cannot be shown (`[effect.use]`)"),
             },
-            Type::Evidence | Type::Cell(_) | Type::Any => {
+            Type::Evidence | Type::Cell(_) | Type::Region | Type::Any => {
                 panic!("invalid IR: {t:?} values cannot be shown")
             }
         }
