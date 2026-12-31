@@ -1,0 +1,57 @@
+import Std.State.{State, States}
+
+effect Counter {
+  fn inc() -> ()
+  fn value() -> Int
+}
+
+effect Scale {
+  fn scale(factor: Int) -> ()
+}
+
+fn make_counter() uses { States } {
+  states <- States
+  c = states.make(0)
+  handler: Counter {
+    fn inc() { c.update(|n| n + 1) }
+    fn value() { c.get() }
+  }
+}
+
+fn make_both() uses { States } {
+  states <- States
+  c = states.make(1)
+  handler: Counter + Scale {
+    fn inc() { c.update(|n| n + 1) }
+    fn value() { c.get() }
+    fn scale(factor) { c.update(|n| n * factor) }
+  }
+}
+
+fn forward[S](cell: use State[S]) -> use State[S] {
+  handler: State[S] {
+    fn get() { cell.get() }
+    fn set(value) { cell.set(value) }
+    fn update(f) { cell.update(f) }
+  }
+}
+
+fn main() {
+  with States() {
+    k = make_counter()
+    k.inc()
+    k.inc()
+    dbg(k.value())
+    both = make_both()
+    both.inc()
+    both.scale(10)
+    dbg(both.value())
+    with c = State(41) {
+      fwd = forward(c)
+      fwd.update(|n| n + 1)
+      dbg(fwd.get())
+    }
+    ()
+  }
+  ()
+}

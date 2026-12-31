@@ -69,7 +69,9 @@ impl BodyInfer<'_> {
                         sets: true,
                         self_ty: self.self_ty.as_ref(),
                         result_caps: None,
+                        result_states: None,
                         quant: None,
+                        fields_owner: None,
                     };
                     self.ty_table
                         .lower_in(program, &mut scope, ty, true, &mut self.diags)
@@ -100,7 +102,9 @@ impl BodyInfer<'_> {
             sets: true,
             self_ty: self.self_ty.as_ref(),
             result_caps: None,
+            result_states: None,
             quant: None,
+            fields_owner: None,
         };
         let fails_declared = f.sig.ret.is_some();
         let fails = if fails_declared {

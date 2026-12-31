@@ -271,6 +271,9 @@ pub fn builtin_may_defect(op: Builtin) -> bool {
         | Builtin::Dbg
         | Builtin::Inspect
         | Builtin::CellNew
+        | Builtin::RegionBegin
+        | Builtin::RegionCellNew
+        | Builtin::RegionEnd
         | Builtin::CellGet
         | Builtin::CellSet
         | Builtin::FieldGet(_)

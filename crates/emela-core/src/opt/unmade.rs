@@ -390,6 +390,7 @@ impl<'a> Live<'a> {
             | Type::Set(_)
             | Type::Fn(_)
             | Type::Handler(..)
+            | Type::Region
             | Type::Evidence => false,
             Type::Int
             | Type::Int64

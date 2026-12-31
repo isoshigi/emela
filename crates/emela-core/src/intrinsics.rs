@@ -240,6 +240,12 @@ pub enum Builtin {
     // Internal builtins used only by lowering. Not in `ALL`, so sources cannot call them.
     /// Makes a cell holding one value (the state of a State, `[effect.state]`).
     CellNew,
+    /// POC: begins a `States` region, returning its opaque handle (`Type::Region`).
+    RegionBegin,
+    /// POC: makes a cell holding `initial` in the region `reg` (borrowed); takes `initial`.
+    RegionCellNew,
+    /// POC: severs every tracked cell still in the region `reg` (borrowed).
+    RegionEnd,
     CellGet,
     /// Replaces the cell's contents. The value is `()`.
     CellSet,
@@ -689,6 +695,21 @@ impl Builtin {
                 pure: false,
                 ty_params: 1,
                 ..info(Some("$Cell"), "new", &[Param(0)], Param(0))
+            },
+            // POC region builtins: `Sig` cannot write `Region`, so the region parameters stand
+            // in as `Unit`; `ir::typing` gives them their real types.
+            Builtin::RegionBegin => BuiltinInfo {
+                pure: false,
+                ..info(Some("$Region"), "begin", &[], Unit)
+            },
+            Builtin::RegionCellNew => BuiltinInfo {
+                pure: false,
+                ty_params: 1,
+                ..info(Some("$Region"), "cell_new", &[Unit, Param(0)], Param(0))
+            },
+            Builtin::RegionEnd => BuiltinInfo {
+                pure: false,
+                ..info(Some("$Region"), "end", &[Unit], Unit)
             },
             Builtin::CellGet => BuiltinInfo {
                 pure: false,

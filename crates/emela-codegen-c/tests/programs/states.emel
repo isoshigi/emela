@@ -1,0 +1,79 @@
+import Std.State.{State, States}
+
+type Row(name: String, cell: use State[Int])
+
+fn bump(c: use State[Int]) {
+  c.update(|n| n + 1)
+}
+
+fn new_row(s: use States, name: String) -> Row {
+  Row(name: name, cell: s.make(0))
+}
+
+fn new_row_unnamed(name: String) -> Row uses { States } {
+  states <- States
+  Row(name: name, cell: states.make(7))
+}
+
+error Boom
+
+fn fail_in_region() -> Int {
+  with s = States() {
+    cb = s.make(|| 0)
+    cb.set(|| cb.get()() + 1)
+    fail Boom
+  } escape {
+    Boom -> 9
+  }
+}
+
+fn discard_many() -> Int {
+  with s = States() {
+    total = loop go(acc: 0) {
+      if acc >= 10000 { acc } else {
+        c = s.make(|| acc)
+        _ = c.get()()
+        go(acc + 1)
+      }
+    }
+    total
+  }
+}
+
+fn main() {
+  with s = States() {
+    a = s.make(40)
+    bump(a)
+    bump(a)
+    dbg(a.get())
+    text = s.make("x")
+    text.set("hello")
+    dbg(text.get())
+    items = s.make([1, 2])
+    items.set([3, ..items.get()])
+    dbg(items.get())
+    r1 = new_row(s, "r1")
+    bump(r1.cell)
+    dbg((r1.name, r1.cell.get()))
+    with inner = States() {
+      deep = inner.make(1)
+      deep.set(2)
+      dbg(deep.get())
+    }
+    dbg(a.get())
+    cb = s.make(|| 0)
+    cb.set(|| cb.get()() + 1)
+    dbg("cycle made")
+  }
+  with States() {
+    r2 = new_row_unnamed("r2")
+    dbg((r2.name, r2.cell.get()))
+    st <- States
+    x = st.make(1)
+    x.set(2)
+    dbg(x.get())
+  }
+  dbg(fail_in_region())
+  dbg(discard_many())
+  ()
+}

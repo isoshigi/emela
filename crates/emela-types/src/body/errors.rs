@@ -409,6 +409,12 @@ impl BodyInfer<'_> {
                 self.provide_errors(*handler);
                 Row::empty()
             }
+            // POC: a value-level `handler` expression has an empty E where it is written;
+            // its operations' E is checked against their declared sets.
+            ExprKind::Handler { handler } => {
+                self.handler_body_errors(*handler);
+                Row::empty()
+            }
             // The E of `with` is the body's E plus the init E of the listed handlers and the E of
             // the arguments of their inits (spec 9.4). The arguments of a handler a later item
             // overrides are not evaluated (`[effect.with]`).
@@ -1968,6 +1974,7 @@ impl BodyInfer<'_> {
             | ExprKind::Unit
             | ExprKind::Use { .. }
             | ExprKind::Provide { .. }
+            | ExprKind::Handler { .. }
             | ExprKind::Lambda { .. } => {}
             ExprKind::Interpolated(parts) => {
                 for part in parts {

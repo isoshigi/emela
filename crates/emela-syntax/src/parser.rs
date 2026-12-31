@@ -245,7 +245,11 @@ impl<'t> Parser<'t> {
             return true;
         }
         let line_start = self.tokens.get(self.pos).is_some_and(|t| t.line_start);
-        line_start && DECL_START.contains(&kind) && !(kind == FN_KW && self.nth(1) == L_PAREN)
+        line_start
+            && DECL_START.contains(&kind)
+            && !(kind == FN_KW && self.nth(1) == L_PAREN)
+            // POC: `handler: E { ... }` is an expression, not a declaration.
+            && !(kind == HANDLER_KW && self.nth(1) == COLON)
     }
 
     /// At `pure fn` or `pure suspend fn`: elsewhere `pure` is a name (`[kw.contextual]`).

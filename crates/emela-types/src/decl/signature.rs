@@ -237,6 +237,12 @@ impl Signatures {
                     None
                 }
                 Some(Item::Handler(item)) => {
+                    // POC: a value-level `handler: E { ... }` takes its effects from the
+                    // scope that writes it, lowered during body inference and recorded in
+                    // `ProgramTypes::expr_handler_effects`, not here.
+                    if item.kind == HandlerKind::Expr {
+                        continue;
+                    }
                     check_handler_params(program, ty_table, def, item, diags);
                     if takes_member_types(item) {
                         implementations.push(def);
@@ -255,7 +261,9 @@ impl Signatures {
                             sets: false,
                             self_ty: None,
                             result_caps: None,
+                            result_states: None,
                             quant: None,
+                            fields_owner: None,
                         };
                         let row = ty_table.lower_error_set(program, &scope, set, diags);
                         sigs.dyn_fails.insert(def, row);
@@ -298,7 +306,9 @@ impl Signatures {
                             sets: item.is_intrinsic,
                             self_ty: None,
                             result_caps: None,
+                            result_states: None,
                             quant: None,
+                            fields_owner: None,
                         };
                         // The type arguments are written; they may name the handler's own type
                         // parameters (`[effect.decl]`). Omitting them is E4008.
@@ -456,7 +466,7 @@ impl Signatures {
 /// member that it implements a part of, instead of written in its head (`[effect.dyn-handler]`).
 fn takes_member_types(item: &HandlerItem) -> bool {
     match item.kind {
-        HandlerKind::Plain => false,
+        HandlerKind::Plain | HandlerKind::Expr => false,
         HandlerKind::StaticMember | HandlerKind::Provide => true,
         HandlerKind::Dyn { .. } => item.member.is_some(),
     }
@@ -557,7 +567,9 @@ fn label_base(
         sets: false,
         self_ty: None,
         result_caps: None,
+        result_states: None,
         quant: None,
+        fields_owner: None,
     };
     ty_table.effect_tag(
         program,
@@ -601,6 +613,15 @@ fn fn_signature(
     let arg_tys = params.lower_params(program, ty_table, &item.sig.params, diags);
     let labels = param_labels(program, &item.sig.params);
     let mut scope = params.result_scope(Omitted::Empty);
+    // POC (`Std.State.States`): read the written `uses` clause before lowering the result.
+    if let Some((state, states)) = state_defs(program) {
+        let uses_states = item.sig.uses.as_ref().is_some_and(|u| {
+            u.items
+                .iter()
+                .any(|e| matches!(e.res, Res::Def(d) if d == states))
+        });
+        scope.result_states = Some((state, states, uses_states));
+    }
     let ret_ty = ty_table.lower_in(program, &mut scope, ret, true, diags);
     let fails = params.declared_fails(program, ty_table, &item.sig, diags);
     let mut uses = params.declared_uses(program, ty_table, &item.sig, diags);
@@ -796,6 +817,19 @@ fn check_bounds(program: &Program, ty_table: &TyTable, item: &FnItem, diags: &mu
     }
 }
 
+/// POC: whether `effect`/`name` is `Std.State.States.make`.
+pub(crate) fn is_states_make(program: &Program, effect: Option<DefId>, name: &SmolStr) -> bool {
+    name.as_str() == "make" && effect.is_some() && program.std_def("State", "States") == effect
+}
+
+/// POC: the `(State, States)` definitions of the bundled std, when both are read.
+pub(crate) fn state_defs(program: &Program) -> Option<(DefId, DefId)> {
+    Some((
+        program.std_def("State", "State")?,
+        program.std_def("State", "States")?,
+    ))
+}
+
 /// The type and labels of an effect operation (spec 8.1). Being inside a declaration, omitted
 /// `fails` and `uses` in function-typed parameters mean empty (spec 9.2). The operation's `fails`
 /// clause is its E. The operation type's R is empty; calls through a capability value add the
@@ -835,7 +869,9 @@ fn op_signature(
         sets: true,
         self_ty: None,
         result_caps: None,
+        result_states: None,
         quant: None,
+        fields_owner: None,
     };
     // A capability set in a parameter type is decided at each call (`[effect.handler]`): a set
     // type parameter after the others, in the R of the operation as for a function
@@ -854,7 +890,9 @@ fn op_signature(
                     sets: true,
                     self_ty: None,
                     result_caps: None,
+                    result_states: None,
                     quant: None,
+                    fields_owner: None,
                 };
                 ty_table.lower_in(program, &mut scope, ty, true, diags)
             }
@@ -868,15 +906,26 @@ fn op_signature(
     // (`[effect.handler]`): a set type parameter after the others, which a call fills with the
     // set of the capability it is called on, and a handler with its `self`.
     let receiver = (defs.len() + param_caps.len()) as u32;
-    let receiver_caps: Vec<(Vec<DefId>, Row)> = effect
-        .map(|e| (vec![e], Row::from_elems([RowElem::Bound(receiver)])))
-        .into_iter()
-        .collect();
+    // POC: `States.make` returns `use State[S]` in the receiver's set, not its own effect's.
+    let states_make = is_states_make(program, effect, name);
+    let receiver_caps: Vec<(Vec<DefId>, Row)> = if states_make {
+        match program.std_def("State", "State") {
+            Some(state) => vec![(vec![state], Row::from_elems([RowElem::Bound(receiver)]))],
+            None => Vec::new(),
+        }
+    } else {
+        effect
+            .map(|e| (vec![e], Row::from_elems([RowElem::Bound(receiver)])))
+            .into_iter()
+            .collect()
+    };
     scope.result_caps = Some(&receiver_caps);
     let ret = match sig.ret {
         Some(ret) => {
             let ty = ty_table.lower_in(program, &mut scope, ret, true, diags);
-            if let Some(found) = caps_in_op_result(program, ty_table, effect, ret, &ty) {
+            if !states_make
+                && let Some(found) = caps_in_op_result(program, ty_table, effect, ret, &ty)
+            {
                 diags.push(Diagnostic {
                     span: program.types[ret].span,
                     kind: DiagnosticKind::CapabilityInOpResult {
@@ -1097,7 +1146,9 @@ fn member_signature(
         sets: true,
         self_ty: None,
         result_caps: None,
+        result_states: None,
         quant: None,
+        fields_owner: None,
     };
     let owner_is_intrinsic = effect.is_some_and(|e| is_intrinsic_effect(program, e));
     let member_name = program.defs[member].name.clone();
@@ -1384,7 +1435,9 @@ impl FnParams {
             sets: true,
             self_ty: self.self_ty.as_ref(),
             result_caps: None,
+            result_states: None,
             quant: None,
+            fields_owner: None,
         }
     }
 
@@ -1424,7 +1477,9 @@ impl FnParams {
                     sets: true,
                     self_ty: self.self_ty.as_ref(),
                     result_caps: None,
+                    result_states: None,
                     quant: None,
+                    fields_owner: None,
                 };
                 ty_table.lower_in(program, &mut scope, ty, true, diags)
             })
@@ -1499,10 +1554,19 @@ fn ctor_signature(
     };
     // Omitted `fails` and `uses` in fields' function types mean empty (spec 9.2). The kinds of
     // type parameters (whether sets) are as the type table decided (`type Handler[E, R]`).
-    let params: Vec<TyParam> = match ty_table.con(owner) {
+    let mut params: Vec<TyParam> = match ty_table.con(owner) {
         Some(id) => ty_table.cons[id].params.clone(),
         None => ty_params(program, &defs),
     };
+    // #1784: a self-reference inside an effect's type arguments in a field takes a
+    // further hidden set parameter of the constructor (`DeclCaps::tag_self`).
+    if ty_table.decl_caps(owner).is_some_and(|c| c.tag_self) {
+        let mut p = TyParam::set("C(tag)");
+        if let Some(caps) = ty_table.decl_caps(owner) {
+            p.caps = Some(caps.effects.iter().flatten().cloned().collect());
+        }
+        params.push(p);
+    }
     // The capability sets in the fields are the hidden set type parameters of the type
     // (`[type.rules]`).
     let ty = match fields {
@@ -1523,7 +1587,9 @@ fn ctor_signature(
                 sets: true,
                 self_ty: None,
                 result_caps: None,
+                result_states: None,
                 quant: None,
+                fields_owner: None,
             };
             Ty::func(
                 field_tys
@@ -1569,7 +1635,9 @@ fn init_params(
                     sets: kinds.contains(&ParamKind::Set),
                     self_ty: None,
                     result_caps: None,
+                    result_states: None,
                     quant: None,
+                    fields_owner: None,
                 };
                 ty_table.lower_in(program, &mut scope, ty, true, diags)
             }
@@ -1628,7 +1696,9 @@ fn layer_params(
                     sets: false,
                     self_ty: None,
                     result_caps: None,
+                    result_states: None,
                     quant: None,
+                    fields_owner: None,
                 };
                 ty_table.lower_in(program, &mut scope, ty, true, diags)
             }

@@ -713,6 +713,7 @@ pub(crate) fn type_name(m: &Module, types: &TypeTable, ty: TypeId) -> String {
         }
         Type::Evidence => "evidence".into(),
         Type::Cell(t) => format!("cell {}", type_name(m, types, *t)),
+        Type::Region => "region".into(),
         Type::Any => "any".into(),
     }
 }

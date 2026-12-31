@@ -237,9 +237,21 @@ impl BodyInfer<'_> {
             }
             // Effect type parameters are replaced with the types written in the handler head
             // for the effect that declares the operation (spec 8.1).
+            // POC: a value-level `handler` expression's effects were lowered in its
+            // enclosing scope (`infer_handler_expr`), not at declaration collection.
             let effect_args = op
-                .and_then(|op| self.sigs.handler_effect_of(program, def, op))
-                .map(|t| t.args.clone())
+                .and_then(|op| {
+                    let effect = program.defs[op].parent?;
+                    self.expr_handler_effects
+                        .get(&def)
+                        .and_then(|tags| tags.iter().find(|t| t.def == effect))
+                        .map(|t| t.args.clone())
+                        .or_else(|| {
+                            self.sigs
+                                .handler_effect_of(program, def, op)
+                                .map(|t| t.args.clone())
+                        })
+                })
                 .unwrap_or_default();
             // A capability-bound type of the effect in the result records the handler's
             // `self` (`[effect.handler]`).
@@ -490,6 +502,75 @@ impl BodyInfer<'_> {
         for &inner in &item.inner {
             self.infer_in_provide(inner);
         }
+    }
+
+    /// POC: a value-level `handler: E { ... }` expression. Its effects are lowered in the
+    /// scope that writes it (its type arguments may name the enclosing fn's type
+    /// parameters), its operations are checked like a handler's, and its type is the
+    /// capability of those effects in a fresh capability set, which the effects of the
+    /// operations and the capabilities it captures constrain (`body/effects.rs`).
+    pub(super) fn infer_handler_expr(&mut self, def: DefId) -> Ty {
+        let program = self.program;
+        let Some(Item::Handler(item)) = program.item(def) else {
+            return Ty::Error;
+        };
+        let mut tags: Vec<Tag> = Vec::new();
+        for e in &item.effects {
+            let Res::Def(effect) = e.res else {
+                continue;
+            };
+            if crate::decl::signature::is_label(program, effect) {
+                let base = self
+                    .sigs
+                    .label_base(effect)
+                    .map_or_else(|| "?".into(), |t| program.defs[t.def].name.clone());
+                self.diags.push(Diagnostic {
+                    span: program.defs[def].span,
+                    kind: DiagnosticKind::HandlerOfLabel {
+                        handler: program.defs[def].name.clone(),
+                        item: program.defs[def].name.clone(),
+                        label: program.defs[effect].name.clone(),
+                        base,
+                        owner: None,
+                    },
+                });
+                continue;
+            }
+            let Some(tag) = self.effect_tag_written(effect, &e.args, e.span) else {
+                continue;
+            };
+            if !tags.contains(&tag) {
+                tags.push(tag);
+            }
+        }
+        self.expr_handler_effects.insert(def, tags.clone());
+        // POC: snapshot the enclosing fn's set parameters (see the field).
+        let bound_caps: Vec<Vec<Tag>> = match self.current.and_then(|cur| self.sigs.get(cur)) {
+            Some(sig) => sig
+                .scheme
+                .params
+                .iter()
+                .map(|p| p.caps.clone().unwrap_or_default())
+                .collect(),
+            None => self
+                .pending
+                .iter()
+                .find(|(d, _, _)| Some(*d) == self.current)
+                .map(|(_, _, params)| {
+                    params
+                        .iter()
+                        .map(|p| p.caps.clone().unwrap_or_default())
+                        .collect()
+                })
+                .unwrap_or_default(),
+        };
+        self.expr_handler_bound_caps.insert(def, bound_caps);
+        let caps = self.ctx.new_row_var();
+        self.expr_handler_caps.insert(def, caps);
+        self.pending_handlers
+            .push((def, self.ctx.new_row_var(), self.ctx.new_row_var()));
+        self.infer_handler(def, item);
+        Ty::cap(tags, Row::var(caps))
     }
 
     /// E4019: a provide position of a `dyn handler` that is neither `provide` nor of type Never

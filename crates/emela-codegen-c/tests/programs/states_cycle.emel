@@ -1,0 +1,28 @@
+# Mutual `Node` references through `States` cells (#1784): the cycle is severed at
+# the end of the `with` (the harness checks for leaked allocations).
+import Std.State.{State, States}
+
+type Node(value: Int, next: use State[Option[Node]])
+
+fn main() {
+  with s = States() {
+    sa = s.make(None)
+    sb = s.make(None)
+    sa.set(Some(Node(value: 1, next: sb)))
+    sb.set(Some(Node(value: 2, next: sa)))
+    dbg(sa.get())
+    sa.get() match {
+      Some(n) -> {
+        dbg(n.next.get())
+        ()
+      }
+      None -> {
+        dbg("missing")
+        ()
+      }
+    }
+    ()
+  }
+  dbg("done")
+  ()
+}

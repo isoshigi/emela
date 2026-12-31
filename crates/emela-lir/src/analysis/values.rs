@@ -682,7 +682,7 @@ fn excluded_c_operands(m: &Module, f: &Function, value: &Value, out: &mut FxHash
     let args: &[Operand] = match value {
         Value::Fiber { args, .. } | Value::Runtime { args, .. } => args,
         Value::Builtin {
-            op: Builtin::CellNew | Builtin::CellSet | Builtin::FieldSet(_),
+            op: Builtin::CellNew | Builtin::RegionCellNew | Builtin::CellSet | Builtin::FieldSet(_),
             args,
         } => args,
         Value::Call {

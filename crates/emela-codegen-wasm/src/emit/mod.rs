@@ -245,6 +245,10 @@ const DESC_SIZE: u32 = 32;
 const DESC_STRIDE: u32 = 32;
 /// The descriptor kind of an array.
 const DESC_KIND_ARRAY: u32 = 2;
+/// POC (`States`): the descriptor kinds of a region-tracked cell and of a region
+/// (`runtime/region.rs`); `alloc::free` unlinks a tracked cell by this kind.
+pub(crate) const DESC_KIND_TRACKED: u32 = 3;
+pub(crate) const DESC_KIND_REGION: u32 = 4;
 
 /// Compile-time constant slot value inside a promoted static WASM heap object (`rc == 0`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -490,6 +494,16 @@ impl<'m> Builder<'m> {
 
     /// Whether reachable code uses an Array builtin. A program without arrays keeps the same bytes:
     /// the functions of `runtime::array` are left out, and so is the branch of `drop` for arrays.
+    /// POC (`States`): whether reachable code uses a region builtin.
+    pub(crate) fn uses_regions(&self) -> bool {
+        self.reaches_builtin(|op| {
+            matches!(
+                op,
+                Builtin::RegionBegin | Builtin::RegionCellNew | Builtin::RegionEnd
+            )
+        })
+    }
+
     pub(crate) fn uses_arrays(&self) -> bool {
         self.reaches_builtin(|op| {
             matches!(

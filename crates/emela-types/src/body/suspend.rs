@@ -361,6 +361,22 @@ impl<'a> BodyInfer<'a> {
             .map(|r| self.ctx.resolve_row(&r));
         row.is_some_and(|r| {
             r.elems().iter().all(|e| {
+                // POC: in a value-level `handler` operation, a `Bound` set is one of the
+                // enclosing fn's set parameters (a captured capability), not a field set.
+                if let (Some(SetsOf::Fields(handler)), RowElem::Bound(i)) = (sets, e)
+                    && matches!(
+                        self.program.item(handler),
+                        Some(Item::Handler(h)) if h.kind == HandlerKind::Expr
+                    )
+                    && let Some(tags) = self
+                        .expr_handler_bound_caps
+                        .get(&handler)
+                        .and_then(|sets| sets.get(*i as usize))
+                {
+                    return tags
+                        .iter()
+                        .all(|effect| is_immediate_effect(self.program, effect.def));
+                }
                 self.deciding_effects(sets, e)
                     .iter()
                     .all(|effect| is_immediate_effect(self.program, effect.def))

@@ -237,7 +237,7 @@ fn skip_to_decl(p: &mut Parser<'_>) {
 /// `effect_ref { "+" effect_ref }` after the `:` of a handler or a handler member, with
 /// `effect_ref = type_ref [ "[" type { "," type } "]" ]` (`[grammar.decl]`). Each effect is a
 /// HANDLER_EFFECT.
-fn handler_effects(p: &mut Parser<'_>) {
+pub(super) fn handler_effects(p: &mut Parser<'_>) {
     loop {
         if p.at(TYPE_NAME) {
             let c = p.start();
@@ -773,6 +773,9 @@ pub(super) enum HandlerItems {
     Provide,
     /// The implementation of a static `handler` member, which has no init and no release.
     StaticMember,
+    /// POC: a value-level `handler: E { ... }` expression; validation rejects `init`,
+    /// `release`, fields and member implementations.
+    Expr,
 }
 
 /// `"dyn"` before `handler`, as a node of its own, so that the name of the handler is still the
@@ -875,7 +878,7 @@ pub(super) fn handler_items(p: &mut Parser<'_>, place: HandlerItems) {
         let init = p.at_contextual_kw("init") && matches!(p.nth(1), L_BRACE | L_PAREN);
         let release = p.at_contextual_kw("release") && p.nth(1) == L_BRACE;
         let kind = if init {
-            if place != HandlerItems::Handler {
+            if place != HandlerItems::Handler && place != HandlerItems::Expr {
                 let message = "`init` can only be written in a `handler` with `:`";
                 p.error(DiagnosticCode::ExpectedToken, message);
             }
@@ -930,6 +933,7 @@ pub(super) fn handler_items(p: &mut Parser<'_>, place: HandlerItems) {
                 HandlerItems::StaticMember => {
                     "expected operation (`fn`) or member (`handler`, `dyn handler`)"
                 }
+                HandlerItems::Expr => "expected operation (`fn`)"
             };
             item_error(p, m, expected);
             return;

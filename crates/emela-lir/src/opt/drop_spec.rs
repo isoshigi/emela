@@ -134,6 +134,7 @@ pub fn has_reference(core: &CoreModule, ty: TypeId) -> bool {
         | Type::Handler(..)
         | Type::Evidence
         | Type::Cell(_)
+        | Type::Region
         | Type::Any
         | Type::Param(_)
         | Type::Set(_) => true,
@@ -147,7 +148,7 @@ pub fn has_reference(core: &CoreModule, ty: TypeId) -> bool {
 /// this need not look inside one.
 pub fn has_finalizer(core: &CoreModule, ty: TypeId) -> bool {
     match core.ty(ty) {
-        Type::Handler(..) | Type::Evidence | Type::Cell(_) | Type::Any => true,
+        Type::Handler(..) | Type::Evidence | Type::Cell(_) | Type::Region | Type::Any => true,
         // An `@external type` is a host handle, whose release the host decides.
         Type::Enum(id, _) => core.enums[*id].external,
         _ => false,

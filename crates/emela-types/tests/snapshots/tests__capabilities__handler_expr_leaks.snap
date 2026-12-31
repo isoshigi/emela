@@ -1,0 +1,21 @@
+---
+source: crates/emela-types/tests/capabilities.rs
+assertion_line: 2121
+expression: "render_bodies(&format!(\"import Std.State.{{State, States}}\\n{}\",\nr#\"\neffect Counter {\n  fn inc() -> ()\n  fn value() -> Int\n}\n\nfn leak() {\n  with c = State(0) {\n    handler: Counter {\n      fn inc() { c.update(|n| n + 1) }\n      fn value() { c.get() }\n    }\n  }\n}\n\nfn used_inside() -> Int {\n  with s = States() {\n    cell = s.make(41)\n    h = handler: Counter {\n      fn inc() { cell.update(|n| n + 1) }\n      fn value() { cell.get() }\n    }\n    h.inc()\n    h.value()\n  }\n}\n\"#))"
+---
+leak: fn() -> use Counter
+  c: use State[Int]
+  self: Counter
+  n: Int
+  self: Counter
+used_inside: fn() -> Int
+  s: use States
+  cell: use State[Int]
+  self: Counter
+  n: Int
+  self: Counter
+  h: use Counter
+`handler: Counter {
+      fn inc() { c.update(|n| n + 1) }
+      fn value() { c.get() }
+    }` CapabilityLeak { cap: "c", from: With, made_at: Some(Span { module: Idx::<ModuleData>(0), range: 114..119 }) }

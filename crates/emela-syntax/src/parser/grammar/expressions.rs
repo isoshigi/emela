@@ -375,6 +375,15 @@ fn provide_expr(p: &mut Parser<'_>) {
     handler_items(p, HandlerItems::Provide);
 }
 
+/// POC: `"handler" ":" effect { "+" effect } "{" { handler_item NL } "}"`, a value-level
+/// handler expression.
+fn handler_expr(p: &mut Parser<'_>) {
+    p.bump();
+    p.expect(COLON);
+    super::items::handler_effects(p);
+    handler_items(p, HandlerItems::Expr);
+}
+
 /// `provide { ... }` where `provide` is a name, because the module does not enable the feature
 /// `dyn-handler`. No statement, no body of an arm and no
 /// expression in parentheses starts with a name followed by `{`, so this
@@ -791,6 +800,10 @@ fn primary(p: &mut Parser<'_>) -> Option<CompletedMarker> {
         PROVIDE_KW => {
             provide_expr(p);
             PROVIDE_EXPR
+        }
+        HANDLER_KW if p.nth(1) == COLON => {
+            handler_expr(p);
+            HANDLER_EXPR
         }
         LOOP_KW => {
             loop_expr(p);

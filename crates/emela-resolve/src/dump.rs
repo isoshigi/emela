@@ -293,6 +293,7 @@ impl Dumper<'_> {
                     HandlerKind::StaticMember => "static handler",
                     HandlerKind::Dyn { .. } => "dyn handler",
                     HandlerKind::Provide => "provide",
+                    HandlerKind::Expr => "handler expr",
                 };
                 self.line(0, format!("{form} {name}{flags}: {effects}"));
                 self.type_params(1, &h.type_params);
@@ -736,7 +737,7 @@ impl Dumper<'_> {
                 let args = self.ty_args(args);
                 self.line(depth, format!("use {effect}{args}"));
             }
-            ExprKind::Provide { handler } => {
+            ExprKind::Provide { handler } | ExprKind::Handler { handler } => {
                 self.indent += depth;
                 self.item(*handler);
                 self.indent -= depth;

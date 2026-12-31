@@ -366,6 +366,82 @@ const em_desc em_desc_box_val = {EM_KIND_FIELDS, 1, 0, -1, "box", NULL, em_refs_
 const em_desc em_desc_box_ref = {EM_KIND_FIELDS, 1, 0, -1, "box", NULL, em_refs_one};
 const em_desc em_desc_cell_val = {EM_KIND_FIELDS, 1, 0, -1, "cell", NULL, em_refs_none};
 const em_desc em_desc_cell_ref = {EM_KIND_FIELDS, 1, 0, -1, "cell", NULL, em_refs_one};
+
+/* POC (`Std.State.States`, trial): intrusive tracked cells. A tracked cell is an
+ * EM_KIND_RUNTIME block of 4 slots: [0] the cell value (the same slot a plain cell uses, so
+ * CellGet/CellSet need no change), [1] the previous cell in its region, [2] the next,
+ * [3] the owning region (a non-owning back-pointer: the region list never keeps a cell
+ * alive). A region is an EM_KIND_RUNTIME block of 1 slot: the list head. */
+static void em_tracked_cell_fin(em_ref cell);
+static void em_tracked_cell_fin_val(em_ref cell);
+static void em_region_fin(em_ref reg);
+const em_desc em_desc_tracked_cell_ref = {EM_KIND_RUNTIME, 4, 0, -1, "tracked_cell", NULL,
+                                          em_refs_none, 0, em_tracked_cell_fin};
+const em_desc em_desc_tracked_cell_val = {EM_KIND_RUNTIME, 4, 0, -1, "tracked_cell", NULL,
+                                          em_refs_none, 0, em_tracked_cell_fin_val};
+static const em_desc em_desc_region = {EM_KIND_RUNTIME, 1, 0, -1, "region", NULL, em_refs_none,
+                                       0, em_region_fin};
+
+static void em_tracked_cell_unlink(em_ref cell) {
+  em_ref reg = (em_ref)cell->slots[3].h;
+  if (reg == NULL) return;
+  em_ref prev = (em_ref)cell->slots[1].h;
+  em_ref next = (em_ref)cell->slots[2].h;
+  if (prev != NULL) {
+    prev->slots[2].h = next;
+  } else {
+    reg->slots[0].h = next;
+  }
+  if (next != NULL) {
+    next->slots[1].h = prev;
+  }
+  cell->slots[1].h = NULL;
+  cell->slots[2].h = NULL;
+  cell->slots[3].h = NULL;
+}
+
+static void em_tracked_cell_fin(em_ref cell) {
+  em_tracked_cell_unlink(cell);
+  em_ref old = cell->slots[0].p;
+  cell->slots[0].p = NULL;
+  if (old != NULL) em_drop(old);
+}
+
+static void em_tracked_cell_fin_val(em_ref cell) {
+  em_tracked_cell_unlink(cell);
+  cell->slots[0].p = NULL;
+}
+
+em_ref em_region_begin(void) {
+  em_ref reg = em_alloc(&em_desc_region, 1);
+  reg->slots[0].h = NULL;
+  return reg;
+}
+
+em_ref em_region_cell_new(em_ref reg, em_word init, const em_desc *desc) {
+  em_ref cell = em_alloc(desc, 4);
+  em_ref head = (em_ref)reg->slots[0].h;
+  cell->slots[0] = init;
+  cell->slots[1].h = NULL;
+  cell->slots[2].h = head;
+  cell->slots[3].h = reg;
+  if (head != NULL) head->slots[1].h = cell;
+  reg->slots[0].h = cell;
+  return cell;
+}
+
+void em_region_end(em_ref reg) {
+  while (reg->slots[0].h != NULL) {
+    em_ref cell = (em_ref)reg->slots[0].h;
+    bool is_ref = cell->hdr.desc == &em_desc_tracked_cell_ref;
+    em_tracked_cell_unlink(cell);
+    em_ref old = cell->slots[0].p;
+    cell->slots[0].p = NULL;
+    if (is_ref && old != NULL) em_drop(old);
+  }
+}
+
+static void em_region_fin(em_ref reg) { em_region_end(reg); }
 static const em_desc em_desc_evidence = {EM_KIND_EVIDENCE, 0, 0, -1, "evidence", NULL,
                                          em_refs_none};
 static const em_desc em_desc_host = {EM_KIND_HOST, 1, 0, -1, "host", NULL, em_refs_none};

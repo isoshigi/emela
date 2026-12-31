@@ -89,6 +89,10 @@ pub struct ProgramTypes {
     /// A handler's dependencies, requires(H) (`[type.rules]`): what it needs provided to run, which
     /// lowering passes it. Only for inferred handlers.
     pub handler_uses: ArenaMap<DefId, Row>,
+    /// POC: value-level `handler: E { ... }` expressions → the effects they implement,
+    /// lowered in the scope that writes them. Lowering reads this instead of
+    /// `sigs.handler_effects` for such handlers.
+    pub expr_handler_effects: ArenaMap<DefId, Vec<Tag>>,
     /// The handlers whose init (`false`) or release (`true`) may suspend (`[effect.decl]`).
     /// Lowering marks these and no others as suspending, since E4303 lets the body of an fn
     /// operation open every other handler.

@@ -600,6 +600,23 @@ fn free(b: &Builder, ins: &mut InstructionSink) {
     ins.local_get(Q);
     ins.i32_load(mem(SIZE_AT, 4));
     ins.local_set(SIZE);
+    // POC (`States`): a tracked cell unlinks from its region as it is freed, and a region
+    // severs its remaining cells (a safety net; the `with` end calls `region_end` itself).
+    if b.uses_regions() {
+        ins.local_get(KIND);
+        ins.i32_const(DESC_KIND_TRACKED as i32);
+        ins.i32_eq();
+        ins.if_(BlockType::Empty);
+        super::region::unlink(ins, Q, C, CRC, SLOT);
+        ins.end();
+        ins.local_get(KIND);
+        ins.i32_const(DESC_KIND_REGION as i32);
+        ins.i32_eq();
+        ins.if_(BlockType::Empty);
+        ins.local_get(Q);
+        ins.call(rt(b, "region_end"));
+        ins.end();
+    }
     // An array (`array.rs`) holds references in slots 1 to its length when its descriptor's
     // `refs[0]` says so. Only a program with arrays has this branch, so the others keep their
     // bytes.

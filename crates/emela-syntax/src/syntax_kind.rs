@@ -453,6 +453,10 @@ pub enum SyntaxKind {
     /// `provide { fn now() { at }⏎ release { () } }` (/// `[effect.dyn-handler]`). Its ITEM_LIST has the items of a handler body: FN_DECL,
     /// HANDLER_DECL and HANDLER_RELEASE.
     PROVIDE_EXPR,
+    /// POC: `handler: E { ... }`, a value-level handler expression. Its ITEM_LIST has the
+    /// items of a handler body (FN_DECL, HANDLER_DECL, HANDLER_INIT, HANDLER_RELEASE), of
+    /// which validation accepts only the operations.
+    HANDLER_EXPR,
     /// An item of `with` that plugs a provider into a label. `AuditLog by HandlerA`
     WITH_BY,
     /// A handler with the arguments of its init, as an item of `with` or `layer` or the right

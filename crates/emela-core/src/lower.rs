@@ -1012,6 +1012,12 @@ impl<'a> Lowerer<'a> {
             .into_iter()
             .map(|op| self.op_def(owner, op, &op_args))
             .collect();
+        // POC: the `States` effect's IR operations are the single `_region` operation its
+        // handler value carries; `make` calls are lowered to it directly (`lower/state.rs`).
+        if self.is_states(def) {
+            let region = self.module.region();
+            ops = vec![OpDef::new("_region", Vec::new(), region)];
+        }
         // Handler members follow the operations (`lower/member.rs`).
         let members = self.hir.effect_members(def).to_vec();
         if !members.is_empty() {

@@ -15,6 +15,41 @@ impl<'a> Lowerer<'a> {
     /// (`ProgramTypes::calls`).
     pub(super) fn call(&mut self, id: ExprId, callee: ExprId, written: Vec<ExprId>) -> Expr {
         let span = self.hir.exprs[id].span;
+        // POC: `States.make(initial)` on a capability is lowered directly to a tracked cell
+        // in the handler's region (`lower/state.rs`), as `Tasks.start` is to a fiber call.
+        if let ExprKind::Field { base, .. } = &self.hir.exprs[callee].kind
+            && let Some(&op) = self.types.ops.get(callee)
+            && self
+                .hir
+                .defs[op]
+                .parent
+                .is_some_and(|e| self.is_states_make(e, op))
+            && written.len() == 1
+        {
+            let (base, arg) = (*base, written[0]);
+            let Some(Ty::Cap(tags, _)) = self.types.exprs.get(base).cloned() else {
+                return self.unsupported("States.make", span);
+            };
+            let Some(tag) = self.op_tag(&tags, op) else {
+                return self.unsupported("States.make", span);
+            };
+            let states_effect = self.effect_id(&self.key_here(&tag));
+            let value = self.expr(base);
+            let Some((handler, _)) = self.cap_table(value, &tags, op) else {
+                return self.unsupported("States.make", span);
+            };
+            let Ty::Cap(ret_tags, _) = self.expr_ty(id).clone() else {
+                return self.unsupported("States.make", span);
+            };
+            let Some(state_tag) = ret_tags.first() else {
+                return self.unsupported("States.make", span);
+            };
+            let state_effect = self.effect_id(&self.key_here(state_tag));
+            let initial = self.expr(arg);
+            return self
+                .states_make_expr(handler, states_effect, state_effect, initial)
+                .unwrap_or_else(|| self.unsupported("States.make", span));
+        }
         let slots = &self.types.calls[id];
         let positions: Vec<usize> = written
             .iter()

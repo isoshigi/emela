@@ -914,6 +914,23 @@ impl Checker<'_> {
                 on_fail,
             } => self.call(callee, args, *suspends, on_fail),
             Value::Builtin { op, args } => {
+                // POC (`States`): the region builtins' `Sig` placeholders cannot write the
+                // region type, so their shapes are checked directly.
+                match op {
+                    emela_core::Builtin::RegionBegin => {
+                        self.args(args, &[], "builtin $Region.begin");
+                        return Expect::Exactly(Repr::Ref);
+                    }
+                    emela_core::Builtin::RegionCellNew => {
+                        self.args(args, &[Some(Repr::Ref), None], "builtin $Region.cell_new");
+                        return Expect::Exactly(Repr::Ref);
+                    }
+                    emela_core::Builtin::RegionEnd => {
+                        self.args(args, &[Some(Repr::Ref)], "builtin $Region.end");
+                        return Expect::Exactly(Repr::Void);
+                    }
+                    _ => {}
+                }
                 let info = op.info();
                 let params: Vec<Option<Repr>> = info.params.iter().map(|&s| sig_repr(s)).collect();
                 let generic = params.iter().filter(|p| p.is_none()).count();

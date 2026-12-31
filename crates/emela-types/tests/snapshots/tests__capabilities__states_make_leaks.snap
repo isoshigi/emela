@@ -1,0 +1,16 @@
+---
+source: crates/emela-types/tests/capabilities.rs
+assertion_line: 2086
+expression: "render_bodies(&format!(\"import Std.State.{{States}}\\n{}\",\nr#\"\nfn leak_named() {\n  with s = States() { s.make(0) }\n}\n\nfn leak_unnamed() {\n  with States() {\n    st <- States\n    st.make(0)\n  }\n}\n\nfn used_inside() -> Int {\n  with s = States() {\n    c = s.make(0)\n    c.set(41)\n    c.get() + 1\n  }\n}\n\nfn via_param(s: use States) -> Int {\n  c = s.make(1)\n  c.get()\n}\n\"#))"
+---
+leak_named: fn() -> use State[Int]
+  s: use States
+leak_unnamed: fn() -> use State[Int]
+used_inside: fn() -> Int
+  s: use States
+  c: use State[Int]
+via_param: fn(use States) -> Int uses { s }
+  s: use States
+  c: use State[Int]
+`s.make(0)` CapabilityLeak { cap: "s", from: With, made_at: Some(Span { module: Idx::<ModuleData>(0), range: 56..62 }) }
+`st.make(0)` CapabilityLeak { cap: "States", from: With, made_at: Some(Span { module: Idx::<ModuleData>(0), range: 109..115 }) }

@@ -169,6 +169,11 @@ pub struct DeclCaps {
     pub(crate) bound: Option<DefId>,
     /// The effects of each hidden set.
     pub(crate) effects: Vec<Vec<Tag>>,
+    /// Whether a field type mentions this declaration inside an effect's type arguments
+    /// (`use State[Option[Node]]` in `Node`): there it takes a further hidden set
+    /// parameter of the constructor, after `effects`, rather than the owner's own
+    /// (`hidden_args`, #1784).
+    pub(crate) tag_self: bool,
 }
 
 impl DeclCaps {
@@ -273,9 +278,18 @@ pub(crate) struct Scope<'a> {
     /// ([`Hidden::caps`]). A capability type there records the union of the sets of the same
     /// effects, or the name of the effect when there is none (`[type.rules]`).
     pub(crate) result_caps: Option<&'a [(Vec<DefId>, Row)]>,
+    /// POC (`Std.State.States`): in a function result type, a capability set of `State`
+    /// takes the sets of its `State`/`States` parameters, or `Tag(States)` when the function
+    /// uses `States` and has no such parameter. `(State, States, uses has States)`.
+    pub(crate) result_states: Option<(DefId, DefId, bool)>,
     /// Inside the parameter types of a function type: how many capability sets that function
     /// type has quantified so far (`[type.rules]`). A capability type there is quantified at it.
     pub(crate) quant: Option<u32>,
+    /// The declaration whose fields are being read, when that is known without the `Fields`
+    /// context itself: inside the type arguments of an effect (`State[Option[Node]]` in the
+    /// fields of `Node`), which are read with `Omitted::Empty` but still take the owner's
+    /// own hidden sets for a reference to the owner (`hidden_args`, #1784).
+    pub(crate) fields_owner: Option<DefId>,
 }
 
 impl Scope<'_> {
@@ -285,6 +299,25 @@ impl Scope<'_> {
             let i = *n;
             *n += 1;
             return Row::from_elems([quant_elem(i, effects)]);
+        }
+        // POC (`Std.State.States`): a `State` set in a result takes the sets of the
+        // function's `State` and `States` parameters, or `Tag(States)` under `uses { States }`.
+        if let (Some(params), Some((state, states, uses_states))) =
+            (self.result_caps, self.result_states)
+            && effects.iter().any(|t| t.def == state)
+        {
+            let mut row = Row::empty();
+            for (defs, set) in params {
+                if defs.contains(&state) || defs.contains(&states) {
+                    row.extend(set);
+                }
+            }
+            if !row.is_empty() {
+                return row;
+            }
+            if uses_states {
+                return Row::from_elems([RowElem::Tag(Tag::new(states))]);
+            }
         }
         if let Some(params) = self.result_caps {
             let mut row = Row::empty();
@@ -520,6 +553,9 @@ impl TyTable {
                 params.push(p);
                 effects.push(tags);
             }
+            let tag_self = decl_fields(program, def)
+                .iter()
+                .any(|(_, _, ty)| self_ref_in_cap_args(program, def, *ty, false));
             let mut kinds = self.sets.get(def).cloned().unwrap_or_default();
             kinds.resize(visible, None);
             kinds.extend(params.iter().map(|_| Some(SetKind::Caps)));
@@ -531,6 +567,7 @@ impl TyTable {
                     visible,
                     bound,
                     effects,
+                    tag_self,
                 },
             );
         }
@@ -567,7 +604,9 @@ impl TyTable {
                 sets: true,
                 self_ty: None,
                 result_caps: None,
+                result_states: None,
                 quant: None,
+                fields_owner: Some(owner),
             };
             if of == ctor {
                 let lowered = self.lower_in(program, &mut scope, ty, true, diags);
@@ -740,7 +779,9 @@ impl TyTable {
             sets,
             self_ty: None,
             result_caps: None,
+            result_states: None,
             quant: None,
+            fields_owner: None,
         };
         self.lower_in(program, &mut scope, ty, true, diags)
     }
@@ -998,7 +1039,9 @@ impl TyTable {
             sets: scope.sets,
             self_ty: scope.self_ty,
             result_caps: scope.result_caps,
+            result_states: scope.result_states,
             quant: None,
+            fields_owner: scope.fields_owner,
         };
         // Set type parameters of built-in effects (the `E` and `R` of `Tasks[E, R]`) take sets,
         // written like set type arguments of named types (spec 8.1, 9.2).
@@ -1188,6 +1231,13 @@ impl TyTable {
                 Omitted::Fields(FieldCaps {
                     owner: Some(owner), ..
                 }) if self.caps_order.get(def) >= self.caps_order.get(*owner) => Row::empty(),
+                // Inside an effect's type arguments the `Fields` context is dropped
+                // (`effect_tag`): a reference to the owner there takes the further hidden
+                // set parameter reserved for it (`DeclCaps::tag_self`), not the owner's
+                // own set of the capability that carries it.
+                _ if scope.fields_owner == Some(def) && caps.tag_self => {
+                    Row::from_elems([RowElem::Bound((caps.visible + caps.effects.len()) as u32)])
+                }
                 _ => scope.caps_row(effects),
             };
             args.push(Ty::Set(SetKind::Caps, row));
@@ -2047,6 +2097,31 @@ fn type_refs(program: &Program, ty: TypeId, out: &mut Vec<DefId>) {
 
 /// The fields of the constructors of a type, enum or error, with their constructor (the error
 /// itself for an error) and their names (the index for an unnamed one).
+/// Whether the type `ty` mentions `def` inside an effect's type arguments
+/// (`State[Option[Node]]` in `Node`'s own field, #1784).
+fn self_ref_in_cap_args(program: &Program, def: DefId, ty: TypeId, in_args: bool) -> bool {
+    match &program.types[ty].kind {
+        TypeKind::Path { res, args } => {
+            (in_args && matches!(res, Res::Def(d) if *d == def))
+                || args
+                    .iter()
+                    .any(|a| self_ref_in_cap_args(program, def, *a, in_args))
+        }
+        TypeKind::Cap(effects) => effects
+            .iter()
+            .flat_map(|e| e.args.iter())
+            .any(|a| self_ref_in_cap_args(program, def, *a, true)),
+        TypeKind::Tuple(elems) => elems
+            .iter()
+            .any(|t| self_ref_in_cap_args(program, def, *t, in_args)),
+        TypeKind::Fn { params, ret, .. } => params
+            .iter()
+            .chain(ret.iter())
+            .any(|t| self_ref_in_cap_args(program, def, *t, in_args)),
+        _ => false,
+    }
+}
+
 pub(crate) fn decl_fields(program: &Program, def: DefId) -> Vec<(DefId, SmolStr, TypeId)> {
     let fields = |ctor: DefId, f: &Fields| -> Vec<(DefId, SmolStr, TypeId)> {
         match f {

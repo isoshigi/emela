@@ -95,6 +95,9 @@ pub(crate) struct BodyTypes {
     /// Dependencies of the group's handlers (the union of the R of init, release and the
     /// operation bodies).
     pub(crate) handler_uses: Vec<(DefId, Row)>,
+    /// POC: the effects of the group's value-level `handler: E { ... }` expressions,
+    /// lowered in their enclosing scope during body inference.
+    pub(crate) expr_handler_effects: Vec<(DefId, Vec<Tag>)>,
     /// The init E of the group's handlers.
     pub(crate) handler_fails: Vec<(DefId, Row)>,
     /// `with` expressions → handlers in initialization order (layers expanded, later handlers
@@ -244,6 +247,14 @@ pub(crate) struct BodyInfer<'a> {
     local_fns: SparseMap<LocalId, LocalFnInfo>,
     /// Set variables for the dependencies and the init E of the group's handlers.
     pending_handlers: Vec<(DefId, RowVar, RowVar)>,
+    /// POC: value-level `handler: E { ... }` expressions → their lowered effects, and →
+    /// the set variable of the capability set of their type (`Ty::Cap`).
+    expr_handler_effects: FxHashMap<DefId, Vec<Tag>>,
+    expr_handler_caps: FxHashMap<DefId, RowVar>,
+    /// POC: a value-level `handler` → the capability effects of each set parameter of the
+    /// fn that writes it, by `Bound` index, for the Immediate test of its operations
+    /// (`body/suspend.rs`): a captured capability parameter's set is not a field set.
+    expr_handler_bound_caps: FxHashMap<DefId, Vec<Vec<Tag>>>,
     handler_bodies: Vec<HandlerBody>,
     handler_parts: Vec<HandlerPart>,
     waiting_parts: Vec<WaitingPart>,
@@ -577,6 +588,9 @@ impl<'a> BodyInfer<'a> {
             delegated: FxHashMap::default(),
             local_fns: SparseMap::new(),
             pending_handlers: Vec::new(),
+            expr_handler_effects: FxHashMap::default(),
+            expr_handler_caps: FxHashMap::default(),
+            expr_handler_bound_caps: FxHashMap::default(),
             handler_bodies: Vec::new(),
             handler_parts: Vec::new(),
             waiting_parts: Vec::new(),
@@ -740,6 +754,17 @@ impl<'a> BodyInfer<'a> {
                 let (ret, fails) = match item.sig.ret {
                     Some(ret_ref) => {
                         let mut scope = fn_params.result_scope(Omitted::Fresh(&mut self.ctx));
+                        // POC (`Std.State.States`): as in `fn_signature`, a `State` set in
+                        // the result takes the sets of the `State`/`States` parameters, or
+                        // `Tag(States)` under a written `uses { States }`.
+                        if let Some((state, states)) = crate::decl::signature::state_defs(program) {
+                            let uses_states = item.sig.uses.as_ref().is_some_and(|u| {
+                                u.items
+                                    .iter()
+                                    .any(|e| matches!(e.res, Res::Def(d) if d == states))
+                            });
+                            scope.result_states = Some((state, states, uses_states));
+                        }
                         let ret = self.ty_table.lower_in(
                             program,
                             &mut scope,
@@ -1236,7 +1261,19 @@ impl<'a> BodyInfer<'a> {
         for row in self.type_rows.values_mut().flatten() {
             self.ctx.resolve_row_in_place(row);
         }
+        let expr_handler_effects = std::mem::take(&mut self.expr_handler_effects)
+            .into_iter()
+            .map(|(d, tags)| {
+                (
+                    d,
+                    tags.iter()
+                        .map(|t| t.map_args(|a| self.ctx.resolve(&a)))
+                        .collect(),
+                )
+            })
+            .collect::<Vec<_>>();
         BodyTypes {
+            expr_handler_effects,
             exprs: self.exprs,
             pats: self.pats,
             locals: self.locals,
@@ -1465,6 +1502,10 @@ impl<'a> BodyInfer<'a> {
                 self.name_providers.pop();
                 Ty::Never
             }
+            // POC: unlike a `provide`, the operations of a value-level `handler` may use
+            // effects by name from the `with`s around it; those capabilities end up in the
+            // capability set of its type, so it cannot leave such a `with` (E4405).
+            ExprKind::Handler { handler } => self.infer_handler_expr(*handler),
             ExprKind::With { handlers, body } => {
                 self.infer_with_args(expr, handlers);
                 let insts = self.item_insts(expr, handlers);
@@ -2034,7 +2075,9 @@ impl<'a> BodyInfer<'a> {
             sets: true,
             self_ty: self.self_ty.as_ref(),
             result_caps: None,
+            result_states: None,
             quant: None,
+            fields_owner: None,
         };
         self.ty_table
             .lower_set_arg(self.program, &scope, def, i, kind, ty, &mut self.diags)
@@ -2052,7 +2095,9 @@ impl<'a> BodyInfer<'a> {
             sets: true,
             self_ty: self.self_ty.as_ref(),
             result_caps: None,
+            result_states: None,
             quant: None,
+            fields_owner: None,
         };
         self.ty_table
             .lower_in(self.program, &mut scope, ty, true, &mut self.diags)

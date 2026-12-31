@@ -2077,3 +2077,98 @@ fn in_a_group(tasks: use Tasks[{}, { Files }]) -> () uses { Files } {
 "#
     )));
 }
+
+/// POC (`Std.State.States`): a state made by `States.make` cannot leave the `with` that
+/// opened `States`, named or unnamed (E4405); used inside, it is fine.
+#[test]
+fn states_make_leaks() {
+    use common::render_bodies;
+    insta::assert_snapshot!(render_bodies(&format!(
+        "import Std.State.{{States}}\n{}",
+        r#"
+fn leak_named() {
+  with s = States() { s.make(0) }
+}
+
+fn leak_unnamed() {
+  with States() {
+    st <- States
+    st.make(0)
+  }
+}
+
+fn used_inside() -> Int {
+  with s = States() {
+    c = s.make(0)
+    c.set(41)
+    c.get() + 1
+  }
+}
+
+fn via_param(s: use States) -> Int {
+  c = s.make(1)
+  c.get()
+}
+"#
+    )));
+}
+
+/// POC: a value-level `handler: E { ... }` that captures a capability from a `with`
+/// inside the same fn cannot return it out of that `with` (E4405); one that captures a
+/// `States` made cell used inside the `with` is fine.
+#[test]
+fn handler_expr_leaks() {
+    insta::assert_snapshot!(render_bodies(&format!(
+        "import Std.State.{{State, States}}\n{}",
+        r#"
+effect Counter {
+  fn inc() -> ()
+  fn value() -> Int
+}
+
+fn leak() {
+  with c = State(0) {
+    handler: Counter {
+      fn inc() { c.update(|n| n + 1) }
+      fn value() { c.get() }
+    }
+  }
+}
+
+fn used_inside() -> Int {
+  with s = States() {
+    cell = s.make(41)
+    h = handler: Counter {
+      fn inc() { cell.update(|n| n + 1) }
+      fn value() { cell.get() }
+    }
+    h.inc()
+    h.value()
+  }
+}
+"#
+    )));
+}
+
+/// Mutual `Node` references through `States` cells type-check (#1784): the inner
+/// `Node` of the `next` field takes the declaration's own hidden set, so both
+/// directions record the same capability.
+#[test]
+fn node_cycle() {
+    insta::assert_snapshot!(render_bodies(&format!(
+        "import Std.State.{{State, States}}\n{}",
+        r#"
+type Node(value: Int, next: use State[Option[Node]])
+
+fn main() {
+  with s = States() {
+    sa = s.make(None)
+    sb = s.make(None)
+    sa.set(Some(Node(value: 1, next: sb)))
+    sb.set(Some(Node(value: 2, next: sa)))
+    ()
+  }
+}
+"#
+    )));
+}

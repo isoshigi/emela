@@ -477,6 +477,12 @@ pub enum ExprKind {
     Provide {
         handler: DefId,
     },
+    /// POC: `handler: E { ... }`, a value-level handler expression. Its operations, of
+    /// [`HandlerKind::Expr`], capture the locals around the expression and evaluate to a
+    /// capability value of the written effects.
+    Handler {
+        handler: DefId,
+    },
 }
 
 /// An item listed in `with`. `res` is a handler, a layer or a handler member, or, for a named item,
@@ -924,6 +930,9 @@ pub enum HandlerKind {
     },
     /// `provide { ... }`, with the effects of the `dyn handler` around it.
     Provide,
+    /// POC: a value-level `handler: E { ... }` expression: no `init`, no `release`, captures
+    /// the surrounding locals, and evaluates to `use E`.
+    Expr,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1420,7 +1429,7 @@ impl Program {
                 out.push(*body);
             }
             ExprKind::Lambda { body, .. } => out.push(*body),
-            ExprKind::Provide { handler } => {
+            ExprKind::Provide { handler } | ExprKind::Handler { handler } => {
                 if let Some(Item::Handler(h)) = self.item(*handler) {
                     out.extend(h.ops.iter().filter_map(|op| op.body));
                     out.extend(h.release.map(|(_, body)| body));

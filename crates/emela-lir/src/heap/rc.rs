@@ -248,6 +248,14 @@ pub(crate) fn value_uses(m: &Module, f: &Function, v: &Value, use_: &mut dyn FnM
             op: Builtin::CellNew,
             args,
         } => each(args, Mode::Consume, use_),
+        // POC (`States`): the region is borrowed, the initial value is taken by the cell.
+        Value::Builtin {
+            op: Builtin::RegionCellNew,
+            args,
+        } => {
+            each(&args[..1], Mode::Borrow, use_);
+            each(&args[1..], Mode::Consume, use_);
+        }
         Value::Builtin {
             op: Builtin::CellSet | Builtin::FieldSet(_),
             args,
