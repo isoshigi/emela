@@ -251,6 +251,10 @@ pub(crate) struct BodyInfer<'a> {
     /// the set variable of the capability set of their type (`Ty::Cap`).
     expr_handler_effects: FxHashMap<DefId, Vec<Tag>>,
     expr_handler_caps: FxHashMap<DefId, RowVar>,
+    /// POC: a value-level `handler` → the capability effects of each set parameter of the
+    /// fn that writes it, by `Bound` index, for the Immediate test of its operations
+    /// (`body/suspend.rs`): a captured capability parameter's set is not a field set.
+    expr_handler_bound_caps: FxHashMap<DefId, Vec<Vec<Tag>>>,
     handler_bodies: Vec<HandlerBody>,
     handler_parts: Vec<HandlerPart>,
     waiting_parts: Vec<WaitingPart>,
@@ -586,6 +590,7 @@ impl<'a> BodyInfer<'a> {
             pending_handlers: Vec::new(),
             expr_handler_effects: FxHashMap::default(),
             expr_handler_caps: FxHashMap::default(),
+            expr_handler_bound_caps: FxHashMap::default(),
             handler_bodies: Vec::new(),
             handler_parts: Vec::new(),
             waiting_parts: Vec::new(),

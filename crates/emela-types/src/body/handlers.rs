@@ -544,6 +544,27 @@ impl BodyInfer<'_> {
             }
         }
         self.expr_handler_effects.insert(def, tags.clone());
+        // POC: snapshot the enclosing fn's set parameters (see the field).
+        let bound_caps: Vec<Vec<Tag>> = match self.current.and_then(|cur| self.sigs.get(cur)) {
+            Some(sig) => sig
+                .scheme
+                .params
+                .iter()
+                .map(|p| p.caps.clone().unwrap_or_default())
+                .collect(),
+            None => self
+                .pending
+                .iter()
+                .find(|(d, _, _)| Some(*d) == self.current)
+                .map(|(_, _, params)| {
+                    params
+                        .iter()
+                        .map(|p| p.caps.clone().unwrap_or_default())
+                        .collect()
+                })
+                .unwrap_or_default(),
+        };
+        self.expr_handler_bound_caps.insert(def, bound_caps);
         let caps = self.ctx.new_row_var();
         self.expr_handler_caps.insert(def, caps);
         self.pending_handlers.push((
