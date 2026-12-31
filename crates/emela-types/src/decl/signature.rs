@@ -237,6 +237,12 @@ impl Signatures {
                     None
                 }
                 Some(Item::Handler(item)) => {
+                    // POC: a value-level `handler: E { ... }` takes its effects from the
+                    // scope that writes it, lowered during body inference and recorded in
+                    // `ProgramTypes::expr_handler_effects`, not here.
+                    if item.kind == HandlerKind::Expr {
+                        continue;
+                    }
                     check_handler_params(program, ty_table, def, item, diags);
                     if takes_member_types(item) {
                         implementations.push(def);
@@ -458,7 +464,7 @@ impl Signatures {
 /// member that it implements a part of, instead of written in its head (`[effect.dyn-handler]`).
 fn takes_member_types(item: &HandlerItem) -> bool {
     match item.kind {
-        HandlerKind::Plain => false,
+        HandlerKind::Plain | HandlerKind::Expr => false,
         HandlerKind::StaticMember | HandlerKind::Provide => true,
         HandlerKind::Dyn { .. } => item.member.is_some(),
     }

@@ -321,6 +321,45 @@ impl BodyInfer<'_> {
                 }
                 released
             }
+            // POC: a value-level `handler: E { ... }` evaluates to a capability value at
+            // once (its own R is empty, like a closure's); the effects its operations use
+            // and the capabilities they capture are in the capability set of its type.
+            ExprKind::Handler { handler } => {
+                self.handler_body_effects(*handler);
+                let deps = self.handler_deps(*handler);
+                let bodies: Vec<ExprId> = self
+                    .handler_bodies
+                    .iter()
+                    .filter(|b| b.handler == *handler)
+                    .map(|b| b.body)
+                    .collect();
+                let mut captured = Row::empty();
+                for body in bodies {
+                    captured.extend(&self.captured_caps(body));
+                }
+                let captured = self.end_self(&captured, *handler, false, Vec::new());
+                if let Some(&v) = self.expr_handler_caps.get(handler) {
+                    self.ctx.add_subset_of(
+                        SetKind::Caps,
+                        deps,
+                        Row::var(v),
+                        Origin::HandlerOp {
+                            handler: *handler,
+                            index: 0,
+                        },
+                    );
+                    self.ctx.add_subset_of(
+                        SetKind::Caps,
+                        captured,
+                        Row::var(v),
+                        Origin::HandlerOp {
+                            handler: *handler,
+                            index: 0,
+                        },
+                    );
+                }
+                Row::empty()
+            }
             // `x.op` without a call, through an effect alias: a function value that resolves
             // E when it is called (`[effect.use]`). E is in the R of its type, not in
             // the R of the function that makes it.
@@ -688,6 +727,12 @@ impl BodyInfer<'_> {
             stack.extend(self.sub_exprs(e));
             match &program.exprs[e].kind {
                 ExprKind::Lambda { body, .. } => stack.push(*body),
+                // POC: a nested value-level `handler` captures through its operations.
+                ExprKind::Handler { handler } => {
+                    if let Some(Item::Handler(item)) = program.item(*handler) {
+                        stack.extend(item.ops.iter().filter_map(|op| op.body));
+                    }
+                }
                 ExprKind::Block(block) => {
                     for stmt in &block.stmts {
                         if let Stmt::LocalFn(f) = stmt {

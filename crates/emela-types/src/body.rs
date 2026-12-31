@@ -95,6 +95,9 @@ pub(crate) struct BodyTypes {
     /// Dependencies of the group's handlers (the union of the R of init, release and the
     /// operation bodies).
     pub(crate) handler_uses: Vec<(DefId, Row)>,
+    /// POC: the effects of the group's value-level `handler: E { ... }` expressions,
+    /// lowered in their enclosing scope during body inference.
+    pub(crate) expr_handler_effects: Vec<(DefId, Vec<Tag>)>,
     /// The init E of the group's handlers.
     pub(crate) handler_fails: Vec<(DefId, Row)>,
     /// `with` expressions → handlers in initialization order (layers expanded, later handlers
@@ -244,6 +247,10 @@ pub(crate) struct BodyInfer<'a> {
     local_fns: SparseMap<LocalId, LocalFnInfo>,
     /// Set variables for the dependencies and the init E of the group's handlers.
     pending_handlers: Vec<(DefId, RowVar, RowVar)>,
+    /// POC: value-level `handler: E { ... }` expressions → their lowered effects, and →
+    /// the set variable of the capability set of their type (`Ty::Cap`).
+    expr_handler_effects: FxHashMap<DefId, Vec<Tag>>,
+    expr_handler_caps: FxHashMap<DefId, RowVar>,
     handler_bodies: Vec<HandlerBody>,
     handler_parts: Vec<HandlerPart>,
     waiting_parts: Vec<WaitingPart>,
@@ -577,6 +584,8 @@ impl<'a> BodyInfer<'a> {
             delegated: FxHashMap::default(),
             local_fns: SparseMap::new(),
             pending_handlers: Vec::new(),
+            expr_handler_effects: FxHashMap::default(),
+            expr_handler_caps: FxHashMap::default(),
             handler_bodies: Vec::new(),
             handler_parts: Vec::new(),
             waiting_parts: Vec::new(),
@@ -1236,7 +1245,19 @@ impl<'a> BodyInfer<'a> {
         for row in self.type_rows.values_mut().flatten() {
             self.ctx.resolve_row_in_place(row);
         }
+        let expr_handler_effects = std::mem::take(&mut self.expr_handler_effects)
+            .into_iter()
+            .map(|(d, tags)| {
+                (
+                    d,
+                    tags.iter()
+                        .map(|t| t.map_args(|a| self.ctx.resolve(&a)))
+                        .collect(),
+                )
+            })
+            .collect::<Vec<_>>();
         BodyTypes {
+            expr_handler_effects,
             exprs: self.exprs,
             pats: self.pats,
             locals: self.locals,
@@ -1465,6 +1486,10 @@ impl<'a> BodyInfer<'a> {
                 self.name_providers.pop();
                 Ty::Never
             }
+            // POC: unlike a `provide`, the operations of a value-level `handler` may use
+            // effects by name from the `with`s around it; those capabilities end up in the
+            // capability set of its type, so it cannot leave such a `with` (E4405).
+            ExprKind::Handler { handler } => self.infer_handler_expr(*handler),
             ExprKind::With { handlers, body } => {
                 self.infer_with_args(expr, handlers);
                 let insts = self.item_insts(expr, handlers);

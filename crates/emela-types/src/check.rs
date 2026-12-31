@@ -136,6 +136,7 @@ fn check(program: &Program, options: &CheckOptions, known: Option<&KnownTypes>) 
         members: ArenaMap::default(),
         methods: ArenaMap::default(),
         handler_uses: ArenaMap::default(),
+        expr_handler_effects: ArenaMap::default(),
         waiting_parts: Default::default(),
         by_name: Vec::new(),
         handler_fails: ArenaMap::default(),
@@ -193,6 +194,7 @@ fn check(program: &Program, options: &CheckOptions, known: Option<&KnownTypes>) 
         types.member_open_withs.extend(body.member_open_withs);
         types.methods.extend(body.methods);
         types.handler_uses.extend(body.handler_uses);
+        types.expr_handler_effects.extend(body.expr_handler_effects);
         types.handler_fails.extend(body.handler_fails);
         types.with_handlers.extend(body.with_handlers);
         types.with_args.extend(body.with_args);
@@ -316,8 +318,12 @@ fn groups(program: &Program, sigs: &Signatures, core: bool) -> Vec<Vec<DefId>> {
             Some(Item::Fn(item)) => item.body.is_some(),
             Some(Item::TraitFn(item)) => item.body.is_some() && sigs.get(def).is_some(),
             Some(Item::Const(_)) => true,
-            // What is in a `provide` is inferred with the `dyn handler` around it.
-            Some(Item::Handler(_)) => !crate::body::in_provide(program, def),
+            // What is in a `provide` is inferred with the `dyn handler` around it, and a
+            // value-level `handler: E { ... }` with the scope that writes it.
+            Some(Item::Handler(item)) => {
+                item.kind != emela_resolve::hir::HandlerKind::Expr
+                    && !crate::body::in_provide(program, def)
+            }
             // The arguments of a layer's items are inferred, as the value of a const. Every
             // layer is, since an item without arguments may need them (E4104).
             Some(Item::Layer(_)) => true,
@@ -559,7 +565,7 @@ fn collect_expr_refs(program: &Program, expr: ExprId, out: &mut Refs) {
             go(*body, out);
         }
         ExprKind::Lambda { body, .. } => go(*body, out),
-        ExprKind::Provide { handler } => {
+        ExprKind::Provide { handler } | ExprKind::Handler { handler } => {
             let mut handlers = vec![*handler];
             while let Some(handler) = handlers.pop() {
                 if let Some(Item::Handler(item)) = program.item(handler) {
