@@ -37,12 +37,112 @@ impl Lowerer<'_> {
                 if self.module_names[m] == "Std.State")
     }
 
+    /// Whether `def` is the effect or built-in handler `States` of the bundled std (POC).
+    pub(super) fn is_states(&self, def: DefId) -> bool {
+        let data = &self.hir.defs[def];
+        data.name == "States"
+            && matches!(data.module, DefModule::Source(m)
+                if self.module_names[m] == "Std.State")
+    }
+
+    /// Whether `op` is `make` of the effect `effect` (`Std.State.States.make`, POC).
+    pub(super) fn is_states_make(&self, effect: DefId, op: DefId) -> bool {
+        self.hir.defs[op].name == "make"
+            && self.hir.defs[op].parent == Some(effect)
+            && self.is_states(effect)
+    }
+
+    /// POC: the parts of a `States` handler value: the region local it is bound from, the
+    /// handler value expression (`States { _region: fn() -> Region { reg } }`), and the
+    /// release expression (`$regionEnd(reg)`).
+    pub(super) fn states_parts(
+        &mut self,
+        effect: EffectId,
+    ) -> Option<(Local, Expr, Expr)> {
+        let effect = self.module.handler_effect(effect);
+        let reg_ty = self.module.region();
+        let reg = self.module.local("region", reg_ty);
+        let lambda = self.op_lambda(false, Vec::new(), reg_ty, Expr::Var(reg));
+        let handler = Expr::Handler {
+            name: "States".to_owned(),
+            effect,
+            ops: vec![lambda],
+        };
+        let release = Expr::Builtin {
+            op: Builtin::RegionEnd,
+            ty_args: Vec::new(),
+            args: vec![Expr::Var(reg)],
+        };
+        Some((reg, handler, release))
+    }
+
+    /// POC: `handler.make(initial)` lowered directly: fetch the region through the
+    /// handler's `_region` operation, make a tracked cell in it, and wrap it as a `State`
+    /// handler value (`state_effect` is the `State[S]` effect).
+    pub(super) fn states_make_expr(
+        &mut self,
+        handler: Expr,
+        states_effect: EffectId,
+        state_effect: EffectId,
+        initial: Expr,
+    ) -> Option<Expr> {
+        let states_effect = self.module.handler_effect(states_effect);
+        let state_effect = self.module.handler_effect(state_effect);
+        let index = self.module.effects[states_effect]
+            .ops
+            .iter()
+            .position(|o| o.name == "_region")?;
+        let content = self.module.effects[state_effect].args.first().copied()?;
+        let reg_ty = self.module.region();
+        let reg = self.module.local("region", reg_ty);
+        let region = Expr::Call {
+            callee: Callee::Op {
+                handler: Box::new(handler),
+                effect: states_effect,
+                op: index,
+                ty_args: Vec::new(),
+            },
+            args: Vec::new(),
+            fails: false,
+            suspends: false,
+        };
+        let cell = Expr::Builtin {
+            op: Builtin::RegionCellNew,
+            ty_args: vec![content],
+            args: vec![Expr::Var(reg), initial],
+        };
+        let handler = self.state_handler_from_cell(state_effect, cell)?;
+        Some(Expr::Let {
+            var: reg,
+            value: Box::new(region),
+            body: Box::new(handler),
+        })
+    }
+
     /// The handler value of a new state for an item that provides `effect` (`State[S]` or a label
     /// of it), whose initial value is the argument in `args`.
     pub(super) fn state_handler(&mut self, effect: EffectId, args: Vec<Expr>) -> Option<Expr> {
         let [initial]: [Expr; 1] = args.try_into().ok()?;
+        // The content type is the `get` result of the resolved effect (`state_handler_from_cell`
+        // resolves a label itself); read it here for the plain cell.
+        let resolved = self.module.handler_effect(effect);
+        let ops = self.module.effects[resolved].ops.clone();
+        let state = ops.iter().find(|o| o.name == "get")?.ret;
+        let cell = Expr::Builtin {
+            op: Builtin::CellNew,
+            ty_args: vec![state],
+            args: vec![initial],
+        };
+        self.state_handler_from_cell(effect, cell)
+    }
+
+    /// The handler value of a state whose cell is the already-made expression `cell_expr`.
+    pub(super) fn state_handler_from_cell(
+        &mut self,
+        effect: EffectId,
+        cell_expr: Expr,
+    ) -> Option<Expr> {
         // On the right of `by`, `effect` is the label (`Hits by State(0)`, `[effect.label]`).
-        let effect = self.module.handler_effect(effect);
         let ops = self.module.effects[effect].ops.clone();
         let state = ops.iter().find(|o| o.name == "get")?.ret;
         let cell_ty = self.module.cell(state);
@@ -74,11 +174,7 @@ impl Lowerer<'_> {
         }
         Some(Expr::Let {
             var: cell,
-            value: Box::new(Expr::Builtin {
-                op: Builtin::CellNew,
-                ty_args: vec![state],
-                args: vec![initial],
-            }),
+            value: Box::new(cell_expr),
             body: Box::new(Expr::Handler {
                 name: "State".to_owned(),
                 effect,

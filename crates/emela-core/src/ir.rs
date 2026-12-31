@@ -207,6 +207,11 @@ impl Module {
         self.types.cell(content)
     }
 
+    /// POC: the opaque region handle type (`States`, trial).
+    pub fn region(&mut self) -> TypeId {
+        self.types.region()
+    }
+
     pub fn type_param(&mut self, i: usize) -> TypeId {
         self.types.type_param(i)
     }
@@ -843,6 +848,9 @@ pub enum Type {
     Evidence,
     /// A mutable cell holding a value of the type (the state of a State, `Builtin::CellNew`).
     Cell(TypeId),
+    /// POC: the region handle of a `Std.State.States` handler (`[effect.state]` trial):
+    /// an opaque runtime object tracking the cells made in it, severed at the region's end.
+    Region,
     /// A value whose type differs per use and is not tracked: inside the handler of a group, the
     /// task function that start receives (the `A` of `start[A]`, `[task.group]`) and what it
     /// returns. Only built-in effects have generic
@@ -1053,6 +1061,11 @@ impl TypeTable {
 
     pub fn cell(&mut self, content: TypeId) -> TypeId {
         self.intern(Type::Cell(content))
+    }
+
+    /// POC: the opaque region handle type (`States`, trial).
+    pub fn region(&mut self) -> TypeId {
+        self.intern(Type::Region)
     }
 
     pub fn type_param(&mut self, i: usize) -> TypeId {

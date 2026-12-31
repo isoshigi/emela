@@ -177,6 +177,33 @@ impl<'a> Lowerer<'a> {
             };
             return bind(lambda, handler);
         }
+        // POC: `States.make` as a value wraps the direct tracked-cell lowering.
+        if self.is_states_make(tag.def, op) {
+            let Ty::Fn(f) = self.expr_ty(id).clone() else {
+                return self.unsupported("States.make", span);
+            };
+            let Ty::Cap(ret_tags, _) = f.ret.clone() else {
+                return self.unsupported("States.make", span);
+            };
+            let Some(state_tag) = ret_tags.first().cloned() else {
+                return self.unsupported("States.make", span);
+            };
+            let state_effect = self.effect_id(&self.key_here(&state_tag));
+            let x_ty = param_tys.first().copied().unwrap_or(TypeId::UNIT);
+            let x = self.module.local("x", x_ty);
+            let mut params = vec![x];
+            params.extend(ev);
+            let Some(body) = self.states_make_expr(Expr::Var(h), effect_id, state_effect, Expr::Var(x)) else {
+                return self.unsupported("States.make", span);
+            };
+            let lambda = Expr::Lambda {
+                params,
+                ty,
+                body: Box::new(body),
+                suspends: false,
+            };
+            return bind(lambda, handler);
+        }
         let mut params: Vec<Local> = param_tys
             .into_iter()
             .map(|t| self.module.local("x", t))

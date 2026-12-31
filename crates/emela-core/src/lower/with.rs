@@ -82,7 +82,7 @@ impl<'a> Lowerer<'a> {
         if hs
             .iter()
             .any(|(s, _)| {
-                matches!(s, Supplier::Handler(h) if self.is_builtin_handler(*h) && !self.is_state(*h))
+                matches!(s, Supplier::Handler(h) if self.is_builtin_handler(*h) && !self.is_state(*h) && !self.is_states(*h))
             })
         {
             let begin = self.scheduler_call("with_begin", Vec::new(), Vec::new());
@@ -399,6 +399,25 @@ impl<'a> Lowerer<'a> {
             // A built-in handler: its value binds the runtime object it makes, and its release
             // does nothing (`lower/builtin_handler.rs`).
             if self.is_builtin_handler(h) {
+                // POC: `States` begins a region, and its handler value is bound with the
+                // region's end as its release, so every exit path severs its cycles.
+                if self.is_states(h) {
+                    let Some((reg, value, release)) = self.states_parts(own_id) else {
+                        return self.unsupported("States", span);
+                    };
+                    binds.push(WithBind::new(
+                        reg,
+                        Expr::Builtin {
+                            op: crate::intrinsics::Builtin::RegionBegin,
+                            ty_args: Vec::new(),
+                            args: Vec::new(),
+                        },
+                    ));
+                    let l = self.module.local("h", handler_ty);
+                    locals.push(l);
+                    binds.push(WithBind::managed(l, value, "States", release));
+                    continue;
+                }
                 let args = self.bind_init_args(id, &info.binds[i], &written_args, &layer_item_args);
                 // A group or a background: the rest of the with runs in its run-time scope
                 // (`lower/fiber.rs`).

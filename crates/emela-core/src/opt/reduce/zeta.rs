@@ -376,7 +376,7 @@ impl Walk<'_> {
 pub(in crate::opt) fn has_finalizer(m: &Module, ty: TypeId) -> bool {
     matches!(
         m.ty(ty),
-        Type::Handler(..) | Type::Evidence | Type::Cell(_) | Type::Any
+        Type::Handler(..) | Type::Evidence | Type::Cell(_) | Type::Region | Type::Any
     )
 }
 
@@ -426,6 +426,7 @@ pub fn may_hold_finalizer(m: &Module, ty: TypeId) -> bool {
             | Type::Handler(..)
             | Type::Evidence
             | Type::Cell(_)
+            | Type::Region
             | Type::Any => return true,
         }
     }
