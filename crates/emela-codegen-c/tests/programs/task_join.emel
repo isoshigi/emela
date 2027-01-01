@@ -1,9 +1,9 @@
-## join as a function of Std.Task, called by its qualified name, by
-## an imported name, with `|>` and as a value (`[task.group]`).
+## `join` is an operation of a `Task[A]` capability, called through the capability
+## and as a value (`[task.group]`).
 
 import Std.Clock.{Clock, SystemClock}
 import Std.Task
-import Std.Task.{Task, Tasks, join}
+import Std.Task.{Task, Tasks}
 
 @external(js, "console.log")
 @external(c, "./print.c", "emela_test_print")
@@ -13,12 +13,13 @@ fn forms(n: Int) -> Int uses {} {
   with first = Tasks() {
     a = first.start(|| n)
     with second = Tasks() {
-      b = second.start(|| join(a) + 1)
+      b = second.start(|| a.join() + 1)
       with third = Tasks() {
-        c = third.start(|| b |> join)
-        Task.join(a)
-          + [a, b, c].map(join).fold(0, |x, y| x + y)
-          + [c].map(Task.join).fold(0, |x, y| x + y)
+        c = third.start(|| b.join())
+        f = a.join
+        f()
+          + [a, b, c].map(|t| t.join()).fold(0, |x, y| x + y)
+          + [c].map(|t| t.join()).fold(0, |x, y| x + y)
       }
     }
   }
@@ -31,7 +32,7 @@ fn waiting(n: Int) -> Int uses { Clock } {
       clock.sleep(1)
       n
     })
-    join(a) + [a].map(Task.join).fold(0, |x, y| x + y)
+    a.join() + [a].map(|t| t.join()).fold(0, |x, y| x + y)
   }
 }
 

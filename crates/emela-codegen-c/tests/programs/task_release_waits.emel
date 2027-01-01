@@ -7,8 +7,8 @@ effect Total {
   fn total() -> Int
 }
 
-handler AtRelease(task: Task[Int]): Total {
-  init(task: Task[Int]) { Self(task:) }
+handler AtRelease(task: use Task[Int]): Total {
+  init(task: use Task[Int]) { Self(task:) }
   release { dbg("released with #{self.task.join()}") }
   fn total() { 1 }
 }

@@ -8,6 +8,8 @@ use crate::ir::{
     CtorRef, EnumDef, EnumId, FnSets, FnType, SetSummary, Type, TypeId, VariantDef, VariantFields,
 };
 
+use crate::opt::suspension::SCHEDULER;
+
 use super::{Lowerer, is_stateful, match_bound};
 
 impl<'a> Lowerer<'a> {
@@ -169,6 +171,16 @@ impl<'a> Lowerer<'a> {
             // A label's capability is a handler of its base (`EffectDef::label_of`). A capability
             // of several effects is the tuple of their handlers, in the order of `Ty::Cap`.
             Ty::Cap(tags, _) => {
+                // POC (`Std.Task.Task`): a task capability is the runtime's task value
+                // (`Scheduler.Child[A]`), not a handler table; its `join` is lowered as a call
+                // of `Scheduler.join` (`lower/call.rs`).
+                if let [tag] = tags.as_slice()
+                    && self.is_task_effect(tag.def)
+                    && let Some((_, child)) = self.bundled_type(SCHEDULER, "Child")
+                {
+                    let arg = tag.args.first().map_or(TypeId::UNIT, |t| self.ty(t));
+                    return self.module.enum_type(child, vec![arg]);
+                }
                 let mut elems: Vec<TypeId> = tags
                     .iter()
                     .map(|tag| {

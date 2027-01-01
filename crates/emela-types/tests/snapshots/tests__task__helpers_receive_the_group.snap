@@ -1,18 +1,18 @@
 ---
 source: crates/emela-types/tests/task.rs
-expression: "render(r#\"\nimport Std.Task.{Task, Tasks}\n\nerror Boom\nerror Bust\n\neffect Log {\n  fn info(msg: String) -> ()\n}\n\nfn boom() -> Int fails Boom { fail Boom }\n\nfn bust() -> Int fails Bust { fail Bust }\n\nfn crawl[E, R](tasks: use Tasks[E, { Log, R }], url: String) -> () {\n  tasks.start(|| (use Log).info(url))\n  ()\n}\n\nfn spawn_boom[E, R](tasks: use Tasks[E | Boom, R]) -> Task[Int] {\n  tasks.start(|| boom())\n}\n\nfn declared() -> Task[Int] uses { Tasks[Bust, {}] } {\n  tasks <- Tasks\n  tasks.start(|| bust())\n}\n\nfn both_helpers() -> Int uses { Log, Async } {\n  with tasks = Tasks {\n    a = spawn_boom(tasks)\n    crawl(tasks, \"a\")\n    a.join()\n  } escape {\n    Boom -> 0\n  }\n}\n\nfn omitted(tasks: use Tasks) -> () {\n  ()\n}\n\nfn omitted_uses() -> () uses { Tasks } {\n  ()\n}\n\"#)"
+expression: "render(r#\"\nimport Std.Task.{Task, Tasks}\n\nerror Boom\nerror Bust\n\neffect Log {\n  fn info(msg: String) -> ()\n}\n\nfn boom() -> Int fails Boom { fail Boom }\n\nfn bust() -> Int fails Bust { fail Bust }\n\nfn crawl[E, R](tasks: use Tasks[E, { Log, R }], url: String) -> () {\n  log <- Log\n  tasks.start(|| log.info(url))\n  ()\n}\n\nfn spawn_boom[E, R](tasks: use Tasks[E | Boom, R]) -> use Task[Int] {\n  tasks.start(|| boom())\n}\n\nfn declared() -> use Task[Int] uses { Tasks[Bust, {}] } {\n  tasks <- Tasks\n  tasks.start(|| bust())\n}\n\nfn both_helpers() -> Int uses { Log, Async } {\n  with tasks = Tasks() {\n    a = spawn_boom(tasks)\n    crawl(tasks, \"a\")\n    a.join()\n  } escape {\n    Boom -> 0\n  }\n}\n\nfn omitted(tasks: use Tasks) -> () {\n  ()\n}\n\nfn omitted_uses() -> () uses { Tasks } {\n  ()\n}\n\"#)"
 ---
 boom: fn() -> Int fails Boom
 bust: fn() -> Int fails Bust
 crawl: ∀ E, R. fn(use Tasks[E, { Log, R }], String) -> () uses { tasks }
   tasks: use Tasks['0, { Log, '1 }]
   url: String
-spawn_boom: ∀ E, R. fn(use Tasks[Boom | E, R]) -> Task[Int] uses { tasks }
+spawn_boom: ∀ E, R. fn(use Tasks[Boom | E, R]) -> use Task[Int] uses { tasks }
   tasks: use Tasks[Boom | '0, '1]
-declared: fn() -> Task[Int] uses { Tasks[Bust, {}] }
+declared: fn() -> use Task[Int] uses { Tasks[Bust, {}] }
 both_helpers: fn() -> Int uses { Async, Log }
   tasks: use Tasks[Boom, Log]
-  a: Task[Int]
+  a: use Task[Int]
 omitted: fn(use Tasks[{unknown}, {unknown}]) -> ()
   tasks: use Tasks[{unknown}, {unknown}]
 omitted_uses: fn() -> () uses { Tasks[{unknown}, {unknown}] }

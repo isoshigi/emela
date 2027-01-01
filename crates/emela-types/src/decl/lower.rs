@@ -278,10 +278,14 @@ pub(crate) struct Scope<'a> {
     /// ([`Hidden::caps`]). A capability type there records the union of the sets of the same
     /// effects, or the name of the effect when there is none (`[type.rules]`).
     pub(crate) result_caps: Option<&'a [(Vec<DefId>, Row)]>,
-    /// POC (`Std.State.States`): in a function result type, a capability set of `State`
-    /// takes the sets of its `State`/`States` parameters, or `Tag(States)` when the function
-    /// uses `States` and has no such parameter. `(State, States, uses has States)`.
-    pub(crate) result_states: Option<(DefId, DefId, bool)>,
+    /// POC (`Std.State.States`, `Std.Task.Task`): in a function result type, a capability set of
+    /// a child effect takes the sets of its child/parent parameters (`State`/`States` or
+    /// `Task`/`Tasks`), or `Tag(parent)` when the function uses the parent by name and has no such
+    /// parameter. Each entry is `(child, parent, uses the parent)`.
+    pub(crate) result_children: Option<&'a [(DefId, DefId, bool)]>,
+    /// POC (`emela-lang/spec#195`): in the result type of a function with a body, a capability
+    /// set is a fresh set variable decided by the body, not by the parameter types.
+    pub(crate) result_body_caps: bool,
     /// Inside the parameter types of a function type: how many capability sets that function
     /// type has quantified so far (`[type.rules]`). A capability type there is quantified at it.
     pub(crate) quant: Option<u32>,
@@ -300,23 +304,40 @@ impl Scope<'_> {
             *n += 1;
             return Row::from_elems([quant_elem(i, effects)]);
         }
-        // POC (`Std.State.States`): a `State` set in a result takes the sets of the
-        // function's `State` and `States` parameters, or `Tag(States)` under `uses { States }`.
-        if let (Some(params), Some((state, states, uses_states))) =
-            (self.result_caps, self.result_states)
-            && effects.iter().any(|t| t.def == state)
+        // POC (`emela-lang/spec#195`): in a written function result, the set of a capability whose
+        // effect has capability parameters is inferred from the body (`Omitted::Fresh` is the body
+        // inference's set context), so a returned capability need not include all parameters of
+        // that effect. Without such a parameter the signature rule stays (`Tag(effect)`).
+        if self.result_body_caps
+            && let Omitted::Fresh(ctx) = &mut self.omitted
+            && self.result_caps.is_some_and(|params| {
+                params.iter().any(|(defs, _)| {
+                    effects.iter().any(|t| defs.contains(&t.def))
+                })
+            })
         {
-            let mut row = Row::empty();
-            for (defs, set) in params {
-                if defs.contains(&state) || defs.contains(&states) {
-                    row.extend(set);
+            return Row::var(ctx.new_row_var());
+        }
+        // POC (`Std.State.States`, `Std.Task.Task`): a child effect set in a result takes the
+        // sets of the function's child and parent parameters, or `Tag(parent)` under a written
+        // `uses { Parent }`.
+        if let (Some(params), Some(children)) = (self.result_caps, self.result_children) {
+            for &(child, parent, uses_parent) in children {
+                if !effects.iter().any(|t| t.def == child) {
+                    continue;
                 }
-            }
-            if !row.is_empty() {
-                return row;
-            }
-            if uses_states {
-                return Row::from_elems([RowElem::Tag(Tag::new(states))]);
+                let mut row = Row::empty();
+                for (defs, set) in params {
+                    if defs.contains(&child) || defs.contains(&parent) {
+                        row.extend(set);
+                    }
+                }
+                if !row.is_empty() {
+                    return row;
+                }
+                if uses_parent {
+                    return Row::from_elems([RowElem::Tag(Tag::new(parent))]);
+                }
             }
         }
         if let Some(params) = self.result_caps {
@@ -604,7 +625,8 @@ impl TyTable {
                 sets: true,
                 self_ty: None,
                 result_caps: None,
-                result_states: None,
+                result_children: None,
+                result_body_caps: false,
                 quant: None,
                 fields_owner: Some(owner),
             };
@@ -779,7 +801,8 @@ impl TyTable {
             sets,
             self_ty: None,
             result_caps: None,
-            result_states: None,
+            result_children: None,
+            result_body_caps: false,
             quant: None,
             fields_owner: None,
         };
@@ -1039,7 +1062,8 @@ impl TyTable {
             sets: scope.sets,
             self_ty: scope.self_ty,
             result_caps: scope.result_caps,
-            result_states: scope.result_states,
+            result_children: scope.result_children,
+            result_body_caps: scope.result_body_caps,
             quant: None,
             fields_owner: scope.fields_owner,
         };
@@ -1601,6 +1625,11 @@ pub(crate) fn is_intrinsic_effect(program: &Program, effect: DefId) -> bool {
 /// same function.
 pub fn is_immediate_effect(program: &Program, effect: DefId) -> bool {
     if program.prelude_def("Async") == Some(effect) {
+        return false;
+    }
+    // POC (`Std.Task.Task`): the group release waits for its tasks (`[task.group]`), so Tasks
+    // stays non-Immediate even though `join` is now an operation of `Task` rather than `Tasks`.
+    if program.std_def("Task", "Tasks") == Some(effect) {
         return false;
     }
     // A label is Immediate when its base is (issue #255). A suspend handler member may suspend

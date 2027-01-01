@@ -1,7 +1,7 @@
 //! Field access, capability operations and handler members, and updates of constructors.
 
 use emela_resolve::hir::{
-    Arg, DefId, ExprId, ExprKind, Item, Label, LocalKind, MemberKind, Res, Span, TypeKind,
+    Arg, DefId, ExprId, ExprKind, Item, Label, LocalKind, MemberKind, Res, Span,
 };
 use smol_str::SmolStr;
 
@@ -127,18 +127,6 @@ impl BodyInfer<'_> {
                 },
             );
         };
-        // `tasks.join(t)`: the task and the capability would be two independent sets, so the
-        // operation is called only through the function `join` of the task, which records its
-        // capability (`[task.group]`).
-        if let Some(bound) = self.bound_receiver(op) {
-            return self.field_error(
-                name,
-                DiagnosticKind::BoundOpThroughCapability {
-                    op: name.name.clone(),
-                    ty: program.defs[bound].name.clone(),
-                },
-            );
-        }
         self.ops.insert(expr, op);
         // The effect's type parameters come first in the operation's scheme, followed by the
         // operation's own (`start[A]`, spec 8.1), which are instantiated per reference. Through a
@@ -193,27 +181,6 @@ impl BodyInfer<'_> {
             }
             _ => Ty::Error,
         }
-    }
-
-    /// The capability-bound type through whose function the operation `op` of a built-in effect is
-    /// called: the type of its first parameter, bound to that effect (`join(task: Task[A])` of
-    /// Tasks, `[task.group]`). `None` for an operation called through a capability.
-    pub(super) fn bound_receiver(&self, op: DefId) -> Option<DefId> {
-        let program = self.program;
-        let effect = program.defs[op].parent?;
-        if !is_intrinsic_effect(program, effect) {
-            return None;
-        }
-        let Some(Item::Op(item)) = program.item(op) else {
-            return None;
-        };
-        let TypeKind::Path {
-            res: Res::Def(ty), ..
-        } = program.types[item.sig.params.first()?.ty?].kind
-        else {
-            return None;
-        };
-        (self.ty_table.bound_effect(ty) == Some(effect)).then_some(ty)
     }
 
     /// The name of the effect that declares the handler member `member`.

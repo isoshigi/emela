@@ -26,8 +26,8 @@ effect Mark {
 }
 
 ## Joins `task` in its release.
-handler Joins(task: Task[Int]): Mark {
-  init(task: Task[Int]) { Self(task:) }
+handler Joins(task: use Task[Int]): Mark {
+  init(task: use Task[Int]) { Self(task:) }
   fn mark() { () }
   release {
     print("joins")

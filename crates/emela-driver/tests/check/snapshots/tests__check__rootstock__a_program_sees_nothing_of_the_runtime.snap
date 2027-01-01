@@ -177,7 +177,7 @@ error[E2101]: cannot find type `Child` in this scope
 
 ## members
 
-error[E3107]: type `Task[Int]` has no field or function `fiber`
+error[E4401]: effect `Task` has no operation `fiber`
     ╭─[ src/main.emel:12:8 ]
     │
  12 │   task.fiber
@@ -185,7 +185,7 @@ error[E3107]: type `Task[Int]` has no field or function `fiber`
     │          ╰──── 
 ────╯
 
-error[E3107]: type `Task[Int]` has no field or function `value`
+error[E4401]: effect `Task` has no operation `value`
     ╭─[ src/main.emel:13:8 ]
     │
  13 │   task.value
@@ -193,7 +193,7 @@ error[E3107]: type `Task[Int]` has no field or function `value`
     │          ╰──── 
 ────╯
 
-error[E3107]: type `Task[Int]` has no field or function `cell`
+error[E4401]: effect `Task` has no operation `cell`
     ╭─[ src/main.emel:14:8 ]
     │
  14 │   task.cell
@@ -201,7 +201,7 @@ error[E3107]: type `Task[Int]` has no field or function `cell`
     │          ╰─── 
 ────╯
 
-error[E3107]: type `Task[Int]` has no field or function `items`
+error[E4401]: effect `Task` has no operation `items`
     ╭─[ src/main.emel:15:8 ]
     │
  15 │   task.items
@@ -209,7 +209,7 @@ error[E3107]: type `Task[Int]` has no field or function `items`
     │          ╰──── 
 ────╯
 
-error[E3107]: type `Task[Int]` has no field or function `free`
+error[E4401]: effect `Task` has no operation `free`
     ╭─[ src/main.emel:16:8 ]
     │
  16 │   task.free
@@ -217,7 +217,7 @@ error[E3107]: type `Task[Int]` has no field or function `free`
     │          ╰─── 
 ────╯
 
-error[E3107]: type `Task[Int]` has no field or function `fork`
+error[E4401]: effect `Task` has no operation `fork`
     ╭─[ src/main.emel:17:8 ]
     │
  17 │   task.fork(1)
@@ -225,7 +225,7 @@ error[E3107]: type `Task[Int]` has no field or function `fork`
     │          ╰─── 
 ────╯
 
-error[E3107]: type `Task[Int]` has no field or function `wake`
+error[E4401]: effect `Task` has no operation `wake`
     ╭─[ src/main.emel:18:8 ]
     │
  18 │   task.wake()
@@ -233,7 +233,7 @@ error[E3107]: type `Task[Int]` has no field or function `wake`
     │          ╰─── 
 ────╯
 
-error[E3107]: type `Task[Int]` has no field or function `close_queue`
+error[E4401]: effect `Task` has no operation `close_queue`
     ╭─[ src/main.emel:19:8 ]
     │
  19 │   task.close_queue()
@@ -245,7 +245,7 @@ error[E3107]: type `Task[Int]` has no field or function `close_queue`
 
 ## another type
 
-error[E3001]: type mismatch: expected `String`, found `Task[Int]`
+error[E3001]: type mismatch: expected `String`, found `use Task[Int]`
     ╭─[ src/main.emel:12:15 ]
     │
  12 │   x: String = task

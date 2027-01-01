@@ -21,25 +21,22 @@ import Std.Exit
 import Std.Exit.{Exit, Failure, Success}
 import Std.Queue.{Queue, QueueClosed}
 
+## A task started by Tasks. The capability lives only while the group's capability does
+## (`[task.group]`).
+@intrinsic
+pub effect Task[A] {
+  ## Waits for the task to end and returns its value.
+  suspend fn join() -> A
+}
+
 ## The capability to start tasks whose results are awaited, and to wait for them. `E` and `R` are
 ## the `fails` and `uses` of the tasks. Only the handler `Tasks` provides it (`[task.group]`).
 @intrinsic
 pub effect Tasks[E, R] {
   ## Starts `f` as a task. The task starts running the next time the starting task suspends. `f`
   ## cannot use the capability itself: the body starts and joins the tasks.
-  fn start[A](f: fn() -> A fails E uses { R }) -> Task[A]
-  ## Waits for `task` to end and returns its value. Called only through the function `join`.
-  suspend fn join[A](task: Task[A]) -> A
+  fn start[A](f: fn() -> A fails E uses { R }) -> use Task[A]
 }
-
-## A task started by Tasks. It lives only while the capability does (`[type.rules]`).
-@intrinsic
-pub type Task[A] uses Tasks
-
-## Waits for `task` to end and returns its value: calls the operation `join` of the capability that
-## started the task. Also written `task.join()`.
-@intrinsic
-pub fn join[A](task: Task[A]) -> A
 
 ## Provides Tasks. When the body ends, closes the tasks left and waits until they have unwound. A
 ## failure of a task interrupts its siblings and fails the with.

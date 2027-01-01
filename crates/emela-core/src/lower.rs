@@ -637,6 +637,14 @@ enum Target {
     },
     /// `tasks.start(f)` (`[task.group]`, `[task.background]`).
     Start(Box<StartCall>),
+    /// `task.join()` on a `Task` capability (`[task.group]`, POC).
+    TaskJoin {
+        f: FnId,
+        ty_arg: TypeId,
+        task: Expr,
+        ev: Option<Expr>,
+        call: Call,
+    },
     /// `Exit.attempt(f)`（11.5）．
     Runtime(Box<RuntimeCall>),
 }
@@ -717,6 +725,21 @@ impl Target {
                 }],
             },
             Target::Start(start) => start.apply(args),
+            Target::TaskJoin {
+                f,
+                ty_arg,
+                task,
+                ev,
+                call,
+            } => Expr::Call {
+                callee: Callee::Direct {
+                    f,
+                    ty_args: vec![ty_arg],
+                },
+                args: std::iter::once(task).chain(ev).collect(),
+                fails: call.fails,
+                suspends: call.suspends,
+            },
             Target::Runtime(call) => call.apply(args),
         }
     }
@@ -1004,11 +1027,6 @@ impl<'a> Lowerer<'a> {
             .hir
             .effect_ops(def)
             .to_vec()
-            .into_iter()
-            // `join` of Tasks is a runtime operation on the task (`Scheduler.join`), so the handler
-            // value does not carry it. It is declared after `start`, so no index changes.
-            .filter(|&op| !self.is_join_op(op))
-            .collect::<Vec<_>>()
             .into_iter()
             .map(|op| self.op_def(owner, op, &op_args))
             .collect();

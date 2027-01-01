@@ -419,6 +419,28 @@ impl<'a> Lowerer<'a> {
                     continue;
                 }
                 let args = self.bind_init_args(id, &info.binds[i], &written_args, &layer_item_args);
+                // POC: a `State` item begins its own region and binds the handler with the
+                // region's end as its release, like `States()`.
+                if self.is_state(h) {
+                    let Some(initial) = args.into_iter().next() else {
+                        return self.unsupported("State", span);
+                    };
+                    let Some((reg, value, release)) = self.state_parts(own_id, initial) else {
+                        return self.unsupported("State", span);
+                    };
+                    binds.push(WithBind::new(
+                        reg,
+                        Expr::Builtin {
+                            op: crate::intrinsics::Builtin::RegionBegin,
+                            ty_args: Vec::new(),
+                            args: Vec::new(),
+                        },
+                    ));
+                    let l = self.module.local("h", handler_ty);
+                    locals.push(l);
+                    binds.push(WithBind::managed(l, value, "State", release));
+                    continue;
+                }
                 // A group or a background: the rest of the with runs in its run-time scope
                 // (`lower/fiber.rs`).
                 let generator = self.is_generator(own_id);

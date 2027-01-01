@@ -43,9 +43,9 @@
 //! left out above), as every with that a built-in handler is an item of has: a with is what is exhausted,
 //! not a group.
 //!
-//! Waiting for a task is the operation join of its group, called only through the function `join` of `Std.Task`. The task itself is all the runtime
-//! needs, so the call is `Scheduler.join` and the handler value has no slot for join
-//! ([`Lowerer::is_join_op`]).
+//! Waiting for a task is the operation `join` of the `Task[A]` effect: `t.join()` on a task
+//! capability is lowered to `Scheduler.join` on the task value the capability holds
+//! ([`Lowerer::is_task_join`], [`Lowerer::task_join_target`]).
 
 use emela_resolve::hir::{DefId, DefModule, ExprId, Span};
 use emela_types::{FnTy, Tag, Ty};
@@ -97,11 +97,7 @@ fn kernel_op(name: &str) -> Option<KernelOp> {
 
 /// The intrinsics of std, each with its module, that are functions of `Rootstock.Scheduler`. Those
 /// have the same names and the same type parameters.
-const SCHEDULED: [(&str, &str); 3] = [
-    ("Std.Task", "join"),
-    ("Std.Exit", "attempt"),
-    ("Std.Clock", "sleep_until"),
-];
+const SCHEDULED: [(&str, &str); 2] = [("Std.Exit", "attempt"), ("Std.Clock", "sleep_until")];
 
 /// Whether lowering a program that has the module `module`, whose source is `text`, may use
 /// `Rootstock.Scheduler` or `Rootstock.Runtime`. Lowering calls their functions by name, so the
@@ -411,17 +407,12 @@ impl Lowerer<'_> {
         sleep.is_some_and(|&sleep| calls(e, sleep))
     }
 
-    /// `Std.Task.Task`, which std only names, is a type of the scheduler. Called before the constructors are defined.
+    /// POC: `Std.Task.Task` is an effect now, so its capabilities are values of the scheduler's
+    /// `Child` enum. Mark that enum external so programs construct it only through the runtime.
     pub(super) fn scheduler_types(&mut self) {
-        let named = self.bundled_type("Std.Task", "Task");
-        let own = self.bundled_type(SCHEDULER, "Child");
-        let (Some((def, old)), Some((_, id))) = (named, own) else {
-            return;
-        };
-        // A program sees a value without constructors, under the name it knows.
-        self.module.enums[id].name = self.module.enums[old].name.clone();
-        self.module.enums[id].external = true;
-        self.enums.insert(def, id);
+        if let Some((_, id)) = self.bundled_type(SCHEDULER, "Child") {
+            self.module.enums[id].external = true;
+        }
     }
 
     /// The type `name` of `Rootstock.Scheduler`, which has no type parameters.
@@ -890,17 +881,60 @@ impl Lowerer<'_> {
         }
     }
 
-    /// Whether `op` is the operation join of Tasks (`[task.group]`).
-    pub(super) fn is_join_op(&self, op: DefId) -> bool {
-        let data = &self.hir.defs[op];
-        data.name == "join"
-            && data
-                .parent
-                .is_some_and(|effect| self.is_intrinsic_effect(effect))
+    /// Whether `def` is the effect `Std.Task.Task`, whose capabilities are the runtime's tasks.
+    pub(super) fn is_task_effect(&self, def: DefId) -> bool {
+        let data = &self.hir.defs[def];
+        data.name == "Task"
+            && matches!(data.module, DefModule::Source(m)
+                if self.module_names[m] == "Std.Task")
+    }
+
+    /// Whether `op` is the operation `join` of `Std.Task.Task`.
+    pub(super) fn is_task_join(&self, effect: DefId, op: DefId) -> bool {
+        self.is_task_effect(effect) && self.hir.defs[op].name == "join"
     }
 
     /// Whether operation `op` on a capability value is start of Tasks or Spawn.
     pub(super) fn is_start_op(&self, effect: DefId, op: DefId) -> bool {
         self.is_intrinsic_effect(effect) && self.hir.defs[op].name == "start"
+    }
+
+    /// Lowers `task.join()` on a `Task[A]` capability to `Scheduler.join[A](task)`, the value of
+    /// the capability being the runtime's task.
+    pub(super) fn task_join_target(&mut self, task: Expr, ty_arg: TypeId, call: Call) -> Target {
+        let def = self.scheduler_def("join");
+        let f = self.fn_id(def, 0);
+        let ev = self.takes_ev(def).then(|| self.ev_arg());
+        let call = self.direct_call(f, call);
+        Target::TaskJoin {
+            f,
+            ty_arg,
+            task,
+            ev,
+            call,
+        }
+    }
+
+    /// `Scheduler.join[A](task)` as an expression, for `task.join` used as a function value.
+    pub(super) fn task_join_expr(&mut self, task: Expr, ty_arg: TypeId, fails: bool) -> Expr {
+        let def = self.scheduler_def("join");
+        let f = self.fn_id(def, 0);
+        let ev = self.takes_ev(def).then(|| self.ev_arg());
+        let call = self.direct_call(
+            f,
+            Call {
+                fails,
+                suspends: false,
+            },
+        );
+        Expr::Call {
+            callee: Callee::Direct {
+                f,
+                ty_args: vec![ty_arg],
+            },
+            args: std::iter::once(task).chain(ev).collect(),
+            fails: call.fails,
+            suspends: call.suspends,
+        }
     }
 }

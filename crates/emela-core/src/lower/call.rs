@@ -19,9 +19,7 @@ impl<'a> Lowerer<'a> {
         // in the handler's region (`lower/state.rs`), as `Tasks.start` is to a fiber call.
         if let ExprKind::Field { base, .. } = &self.hir.exprs[callee].kind
             && let Some(&op) = self.types.ops.get(callee)
-            && self
-                .hir
-                .defs[op]
+            && self.hir.defs[op]
                 .parent
                 .is_some_and(|e| self.is_states_make(e, op))
             && written.len() == 1
@@ -257,10 +255,16 @@ impl<'a> Lowerer<'a> {
             && let Some(tag) = self.op_tag(&tags, op)
             && let Some(index) = self.op_index(tag.def, op)
         {
+            let value = self.expr(*base);
+            // POC (`Std.Task.Task`): `task.join()` calls `Scheduler.join` on the task value that
+            // the capability holds.
+            if self.is_task_join(tag.def, op) {
+                let ty_arg = tag.args.first().map_or(TypeId::UNIT, |t| self.ty(t));
+                return Ok(self.task_join_target(value, ty_arg, call));
+            }
             let effect = self.effect_id(&self.key_here(&tag));
             // Through a label, the operation is the base's (`EffectDef::label_of`).
             let effect = self.module.handler_effect(effect);
-            let value = self.expr(*base);
             let (handler, _) = self
                 .cap_table(value, &tags, op)
                 .expect("the operation's effect is one of the capability's");

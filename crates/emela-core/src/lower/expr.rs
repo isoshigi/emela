@@ -104,6 +104,36 @@ impl<'a> Lowerer<'a> {
         let Some(index) = self.op_index(tag.def, op) else {
             return self.unsupported("effect operation", span);
         };
+        // POC (`Std.Task.Task`): `task.join` as a value is a lambda calling `Scheduler.join` on
+        // the task the capability holds.
+        if self.is_task_join(tag.def, op) {
+            let fails = self.callee_fails(id);
+            let (param_tys, ev) = match self.expr_ty(id) {
+                Ty::Fn(f) => (f.params.clone(), self.row_needs_ev(&f.uses)),
+                _ => unreachable!("an operation reference has a function type"),
+            };
+            if !param_tys.is_empty() {
+                return self.unsupported("Task.join", span);
+            }
+            let ty = self.ty(self.expr_ty(id));
+            let ty_arg = tag.args.first().map_or(TypeId::UNIT, |t| self.ty(t));
+            let task_ty = self.ty(&Ty::Cap(vec![tag.clone()], Row::empty()));
+            let ev = ev.then(|| self.ev_local());
+            let value = self.expr(base);
+            let task = self.module.local("task", task_ty);
+            let body = self.task_join_expr(Expr::Var(task), ty_arg, fails);
+            let lambda = Expr::Lambda {
+                params: ev.into_iter().collect(),
+                ty,
+                body: Box::new(body),
+                suspends: true,
+            };
+            return Expr::Let {
+                var: task,
+                value: Box::new(value),
+                body: Box::new(lambda),
+            };
+        }
         let effect_id = self.effect_id(&self.key_here(&tag));
         let effect_id = self.module.handler_effect(effect_id);
         let fails = self.callee_fails(id);
@@ -193,7 +223,9 @@ impl<'a> Lowerer<'a> {
             let x = self.module.local("x", x_ty);
             let mut params = vec![x];
             params.extend(ev);
-            let Some(body) = self.states_make_expr(Expr::Var(h), effect_id, state_effect, Expr::Var(x)) else {
+            let Some(body) =
+                self.states_make_expr(Expr::Var(h), effect_id, state_effect, Expr::Var(x))
+            else {
                 return self.unsupported("States.make", span);
             };
             let lambda = Expr::Lambda {

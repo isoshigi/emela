@@ -69,7 +69,8 @@ impl BodyInfer<'_> {
                         sets: true,
                         self_ty: self.self_ty.as_ref(),
                         result_caps: None,
-                        result_states: None,
+                        result_children: None,
+                        result_body_caps: false,
                         quant: None,
                         fields_owner: None,
                     };
@@ -102,7 +103,8 @@ impl BodyInfer<'_> {
             sets: true,
             self_ty: self.self_ty.as_ref(),
             result_caps: None,
-            result_states: None,
+            result_children: None,
+            result_body_caps: false,
             quant: None,
             fields_owner: None,
         };

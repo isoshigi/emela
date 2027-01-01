@@ -55,10 +55,7 @@ impl Lowerer<'_> {
     /// POC: the parts of a `States` handler value: the region local it is bound from, the
     /// handler value expression (`States { _region: fn() -> Region { reg } }`), and the
     /// release expression (`$regionEnd(reg)`).
-    pub(super) fn states_parts(
-        &mut self,
-        effect: EffectId,
-    ) -> Option<(Local, Expr, Expr)> {
+    pub(super) fn states_parts(&mut self, effect: EffectId) -> Option<(Local, Expr, Expr)> {
         let effect = self.module.handler_effect(effect);
         let reg_ty = self.module.region();
         let reg = self.module.local("region", reg_ty);
@@ -117,6 +114,36 @@ impl Lowerer<'_> {
             value: Box::new(region),
             body: Box::new(handler),
         })
+    }
+
+    /// POC: a `State` item in a with begins its own region and allocates the cell in it, so that
+    /// cyclic state values are tracked like `States` cells and severed at the end of the with.
+    /// Returns the region local, the handler value and the region-end release.
+    pub(super) fn state_parts(
+        &mut self,
+        effect: EffectId,
+        initial: Expr,
+    ) -> Option<(Local, Expr, Expr)> {
+        let resolved = self.module.handler_effect(effect);
+        let state = self.module.effects[resolved]
+            .ops
+            .iter()
+            .find(|o| o.name == "get")?
+            .ret;
+        let reg_ty = self.module.region();
+        let reg = self.module.local("region", reg_ty);
+        let cell = Expr::Builtin {
+            op: Builtin::RegionCellNew,
+            ty_args: vec![state],
+            args: vec![Expr::Var(reg), initial],
+        };
+        let value = self.state_handler_from_cell(effect, cell)?;
+        let release = Expr::Builtin {
+            op: Builtin::RegionEnd,
+            ty_args: Vec::new(),
+            args: vec![Expr::Var(reg)],
+        };
+        Some((reg, value, release))
     }
 
     /// The handler value of a new state for an item that provides `effect` (`State[S]` or a label

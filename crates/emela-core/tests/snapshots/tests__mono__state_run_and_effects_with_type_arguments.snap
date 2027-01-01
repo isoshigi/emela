@@ -33,48 +33,54 @@ export fn main() -> (Int, Int) {
 fn Std.State.run[Int, (String, String), {}, {}](initial%0: Int, body%1: fn() -> (String, String) ev) -> ((String, String), Int) {
   with {
     let arg%2: Int = initial%0
-    let h%3: handler Std.State.State[Int] = {
-      let cell%4: cell Int = @$Cell.new[Int](arg%2)
+    let region%3: region = @$Region.begin()
+    let h%4: handler Std.State.State[Int] = {
+      let cell%5: cell Int = @$Region.cell_new[Int](region%3, arg%2)
       handler State: Std.State.State[Int] {
         get: fn() -> Int {
-          @$Cell.get[Int](cell%4)
+          @$Cell.get[Int](cell%5)
         }
-        set: fn(x%5: Int) -> () {
-          @$Cell.set[Int](cell%4, x%5)
+        set: fn(x%6: Int) -> () {
+          @$Cell.set[Int](cell%5, x%6)
         }
-        update: fn(x%6: fn(Int) -> Int ev) -> () {
-          @$Cell.set[Int](cell%4, (x%6)(@$Cell.get[Int](cell%4), provide(;)))
+        update: fn(x%7: fn(Int) -> Int ev) -> () {
+          @$Cell.set[Int](cell%5, (x%7)(@$Cell.get[Int](cell%5), provide(;)))
         }
       }
+    } release State {
+      @$Region.end(region%3)
     }
-    let ev%7: evidence = provide(; Std.State.State[Int] = h%3)
+    let ev%8: evidence = provide(; Std.State.State[Int] = h%4)
   } {
-    let value%8: (String, String) = (body%1)(ev%7)
-    (value%8, h%3.Std.State.State[Int]#get())
+    let value%9: (String, String) = (body%1)(ev%8)
+    (value%9, h%4.Std.State.State[Int]#get())
   }
 }
 
 fn Std.State.run[String, String, {}, {ev}](initial%0: String, body%1: fn() -> String ev, ev%2: evidence) -> (String, String) {
   with {
     let arg%3: String = initial%0
-    let h%4: handler Std.State.State[String] = {
-      let cell%5: cell String = @$Cell.new[String](arg%3)
+    let region%4: region = @$Region.begin()
+    let h%5: handler Std.State.State[String] = {
+      let cell%6: cell String = @$Region.cell_new[String](region%4, arg%3)
       handler State: Std.State.State[String] {
         get: fn() -> String {
-          @$Cell.get[String](cell%5)
+          @$Cell.get[String](cell%6)
         }
-        set: fn(x%6: String) -> () {
-          @$Cell.set[String](cell%5, x%6)
+        set: fn(x%7: String) -> () {
+          @$Cell.set[String](cell%6, x%7)
         }
-        update: fn(x%7: fn(String) -> String ev) -> () {
-          @$Cell.set[String](cell%5, (x%7)(@$Cell.get[String](cell%5), provide(;)))
+        update: fn(x%8: fn(String) -> String ev) -> () {
+          @$Cell.set[String](cell%6, (x%8)(@$Cell.get[String](cell%6), provide(;)))
         }
       }
+    } release State {
+      @$Region.end(region%4)
     }
-    let ev%8: evidence = provide(ev%2; Std.State.State[String] = h%4)
+    let ev%9: evidence = provide(ev%2; Std.State.State[String] = h%5)
   } {
-    let value%9: String = (body%1)(ev%8)
-    (value%9, h%4.Std.State.State[String]#get())
+    let value%10: String = (body%1)(ev%9)
+    (value%10, h%5.Std.State.State[String]#get())
   }
 }
 
@@ -96,24 +102,27 @@ fn modify[Int](f%0: fn(Int) -> Int ev, ev%1: evidence) -> Int {
 fn Std.State.run[Int, Int, {}, {}](initial%0: Int, body%1: fn() -> Int ev) -> (Int, Int) {
   with {
     let arg%2: Int = initial%0
-    let h%3: handler Std.State.State[Int] = {
-      let cell%4: cell Int = @$Cell.new[Int](arg%2)
+    let region%3: region = @$Region.begin()
+    let h%4: handler Std.State.State[Int] = {
+      let cell%5: cell Int = @$Region.cell_new[Int](region%3, arg%2)
       handler State: Std.State.State[Int] {
         get: fn() -> Int {
-          @$Cell.get[Int](cell%4)
+          @$Cell.get[Int](cell%5)
         }
-        set: fn(x%5: Int) -> () {
-          @$Cell.set[Int](cell%4, x%5)
+        set: fn(x%6: Int) -> () {
+          @$Cell.set[Int](cell%5, x%6)
         }
-        update: fn(x%6: fn(Int) -> Int ev) -> () {
-          @$Cell.set[Int](cell%4, (x%6)(@$Cell.get[Int](cell%4), provide(;)))
+        update: fn(x%7: fn(Int) -> Int ev) -> () {
+          @$Cell.set[Int](cell%5, (x%7)(@$Cell.get[Int](cell%5), provide(;)))
         }
       }
+    } release State {
+      @$Region.end(region%3)
     }
-    let ev%7: evidence = provide(; Std.State.State[Int] = h%3)
+    let ev%8: evidence = provide(; Std.State.State[Int] = h%4)
   } {
-    let value%8: Int = (body%1)(ev%7)
-    (value%8, h%3.Std.State.State[Int]#get())
+    let value%9: Int = (body%1)(ev%8)
+    (value%9, h%4.Std.State.State[Int]#get())
   }
 }
 

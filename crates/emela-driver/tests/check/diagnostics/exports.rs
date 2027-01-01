@@ -754,16 +754,16 @@ fn main() {}
         r#"import Std.Task.{Task, Tasks}
 
 @external(js, "./h.mjs", "hold")
-fn hold(t: Task[Int]) -> ()
+fn hold(t: use Task[Int]) -> ()
 
 @external(js, "./h.mjs", "give")
-fn give() -> Task[Int]
+fn give() -> use Task[Int]
 
 @external(js, "./h.mjs", "stash")
 fn stash[A](x: A) -> ()
 
 @export(js, "later")
-pub fn later(t: Task[Int]) -> Int { 0 }
+pub fn later(t: use Task[Int]) -> Int { 0 }
 
 effect Keep {
   fn keep() -> ()
