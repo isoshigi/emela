@@ -14,7 +14,7 @@ bound_group_by_name: fn() -> () uses { Tasks[Boom, {}] }
   tasks: use Tasks[{}, {}]
 joins_sibling: fn() -> Int
   tasks: use Tasks[{}, tasks]
-  a: Task[Int]
+  a: use Task[Int]
 by_name: fn() -> Int uses { Console }
 two: ∀ E, R. fn(Bool) -> Int uses { inner }
   c: Bool

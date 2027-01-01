@@ -97,7 +97,7 @@ fn task_sources_typecheck() {
             .unwrap()
     };
     let modules = [
-        module_of("join", "Std.Task"),
+        module_of("all", "Std.Task"),
         module_of("attempt", "Std.Exit"),
         module_of("raise", "Std.Cause"),
         module_of("with_permits", "Std.Semaphore"),
@@ -107,11 +107,12 @@ fn task_sources_typecheck() {
         .iter()
         .filter(|(_, d)| {
             d.kind == DefKind::Effect
-                && ["Tasks", "Spawn", "Queue", "Semaphore", "Permit"].contains(&d.name.as_str())
+                && ["Task", "Tasks", "Spawn", "Queue", "Semaphore", "Permit"]
+                    .contains(&d.name.as_str())
         })
         .map(|(def, _)| def)
         .collect();
-    assert_eq!(effects.len(), 5, "the built-in effects exist");
+    assert_eq!(effects.len(), 6, "the built-in effects exist");
     let mut out = String::new();
     for (def, data) in program.defs.iter() {
         let listed = (modules.contains(&data.module) && data.kind == DefKind::Fn)
@@ -332,11 +333,11 @@ fn crawl[E, R](tasks: use Tasks[E, { Log, R }], url: String) -> () {
   ()
 }
 
-fn spawn_boom[E, R](tasks: use Tasks[E | Boom, R]) -> Task[Int] {
+fn spawn_boom[E, R](tasks: use Tasks[E | Boom, R]) -> use Task[Int] {
   tasks.start(|| boom())
 }
 
-fn declared() -> Task[Int] uses { Tasks[Bust, {}] } {
+fn declared() -> use Task[Int] uses { Tasks[Bust, {}] } {
   tasks <- Tasks
   tasks.start(|| bust())
 }
@@ -879,10 +880,10 @@ fn no_async_in_the_bundled_modules() {
     insta::assert_snapshot!(out);
 }
 
-/// `[task.group]`: `task.join()` is the join of the capability that the type of
-/// the task records, so a function that joins a task it is given requires that capability and
-/// nothing else, and a with that provides it leaves no Async in R. A task of the outer group may be
-/// joined inside the inner one, also by its tasks.
+/// `[task.group]`: `t.join()` is an operation of the `Task[A]` capability, whose set contains the
+/// `Tasks` capability that started it, so a function that joins a task it is given requires that
+/// capability and nothing else, and a with that provides it leaves no Async in R. A task of the
+/// outer group may be joined inside the inner one, also by its tasks.
 #[test]
 fn join_requires_the_tasks_of_the_task() {
     insta::assert_snapshot!(render(
@@ -897,9 +898,9 @@ effect Log {
 
 fn boom() -> Int fails Boom { fail Boom }
 
-fn wait_for(t: Task[Int]) { t.join() + 1 }
+fn wait_for(t: use Task[Int]) { t.join() + 1 }
 
-fn wait_all(ts: List[Task[Int]]) { ts.map(|t| t.join()) }
+fn wait_all(ts: List[use Task[Int]]) { ts.map(|t| t.join()) }
 
 fn immediate(n: Int) -> Int uses {} {
   with first = Tasks() {
@@ -937,33 +938,29 @@ fn combined() -> List[Int] uses {} { Task.map([1, 2], |n| n + 1) }
     ));
 }
 
-/// `[task.group]`: join is also a function of Std.Task, called by its qualified
-/// name, by an imported name, with `|>` and as a value. Each form requires the capability that the
-/// type of the task records, as the method call does.
+/// `[task.group]`: `join` is an operation of `Task[A]`, called through the capability
+/// (`t.join()`) or as a value (`t.join`). Each form requires the capability it is called on.
 #[test]
-fn join_is_a_function() {
+fn join_is_an_operation() {
     insta::assert_snapshot!(render(
         r#"import Std.Task
-import Std.Task.{Task, Tasks, join}
+import Std.Task.{Task, Tasks}
 
-fn method(t: Task[Int]) { t.join() }
+fn method(t: use Task[Int]) { t.join() }
 
-fn qualified(t: Task[Int]) { Task.join(t) }
+fn value(t: use Task[Int]) {
+  f = t.join
+  f()
+}
 
-fn imported(t: Task[Int]) { join(t) }
-
-fn piped(t: Task[Int]) { t |> join }
-
-fn each(ts: List[Task[Int]]) { ts.map(join) }
-
-fn each_qualified(ts: List[Task[Int]]) { ts.map(Task.join) }
+fn each(ts: List[use Task[Int]]) { ts.map(|t| t.join()) }
 
 fn closed(n: Int) -> Int uses {} {
   with first = Tasks() {
     a = first.start(|| n)
     with tasks = Tasks() {
-      b = tasks.start(|| join(a) + 1)
-      Task.join(a) + [a, b].map(join).fold(0, |x, y| x + y)
+      b = tasks.start(|| a.join() + 1)
+      a.join() + [a, b].map(|t| t.join()).fold(0, |x, y| x + y)
     }
   }
 }
@@ -984,8 +981,8 @@ effect Total {
   fn total() -> Int
 }
 
-handler ByTask(task: Task[Int]): Total {
-  init(task: Task[Int]) { Self(task:) }
+handler ByTask(task: use Task[Int]): Total {
+  init(task: use Task[Int]) { Self(task:) }
   release { _ = self.task.join() }
   fn total() { 1 }
 }
@@ -1001,7 +998,7 @@ fn use_it() -> Int uses { Total } {
   t.total()
 }
 
-fn by_task(t: Task[Int]) { with ByTask(task: t) { use_it() } }
+fn by_task(t: use Task[Int]) { with ByTask(task: t) { use_it() } }
 
 fn by_queue(q: use Queue[Int]) { with ByQueue(queue: q) { use_it() } }
 
@@ -1016,10 +1013,10 @@ fn closed() -> Int uses {} {
     ));
 }
 
-/// The diagnostics of `[task.group]`: join through a capability (E4409), a task
-/// that leaves its with (E4405), a join of a task from outside in an
-/// operation declared with fn (E4303; one of a group in place does not suspend), and `poll` of
-/// Queue, which is `try_take` (E2115).
+/// The diagnostics of `[task.group]`: calling `join` through the `Tasks` capability (E4401: `join`
+/// is an operation of `Task[A]`, not `Tasks`), a task that leaves its with (E4405), a join of a
+/// task from outside in an operation declared with fn (E4303; one of a group in place does not
+/// suspend), and `poll` of Queue, which is `try_take` (E2115).
 #[test]
 fn join_and_old_name_diagnostics() {
     insta::assert_snapshot!(render(
@@ -1030,13 +1027,13 @@ effect Total {
   fn total() -> Int
 }
 
-handler Waits(task: Task[Int]): Total {
-  init(task: Task[Int]) { Self(task:) }
+handler Waits(task: use Task[Int]): Total {
+  init(task: use Task[Int]) { Self(task:) }
   fn total() { self.task.join() }
 }
 
-handler Many(tasks: List[Task[Int]]): Total {
-  init(tasks: List[Task[Int]]) { Self(tasks:) }
+handler Many(tasks: List[use Task[Int]]): Total {
+  init(tasks: List[use Task[Int]]) { Self(tasks:) }
   fn total() {
     self.tasks.map(|t| t.join())
     1

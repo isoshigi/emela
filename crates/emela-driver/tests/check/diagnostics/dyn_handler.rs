@@ -593,11 +593,11 @@ fn type_arguments_in_the_help() {
     let declarations = r#"import Std.Task.{Task, Tasks}
 error Boom derive Show
 effect Slow { suspend fn run() -> Int }
-fn spawn() -> Task[Int] uses { Tasks[{}, {}] } {
+fn spawn() -> use Task[Int] uses { Tasks[{}, {}] } {
   ts <- Tasks[{}, {}]
   ts.start(|| 3)
 }
-fn risky() -> Task[Int] uses { Tasks[Boom, {}] } {
+fn risky() -> use Task[Int] uses { Tasks[Boom, {}] } {
   ts <- Tasks[Boom, {}]
   ts.start(|| fail Boom)
 }
@@ -676,7 +676,7 @@ fn keep[A](value: A) -> () uses { State[A] } {
   s <- State[A]
   s.set(value)
 }
-fn spawn[A](value: A) -> Task[Int] uses { Tasks[{}, { State[A] }] } {
+fn spawn[A](value: A) -> use Task[Int] uses { Tasks[{}, { State[A] }] } {
   ts <- Tasks[{}, { State[A] }]
   ts.start(|| {
     keep(value)

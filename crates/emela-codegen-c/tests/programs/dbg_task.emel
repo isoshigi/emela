@@ -9,7 +9,7 @@ impl Secret: Show {
   fn show(self) { "hidden" }
 }
 
-type Job(name: String, task: Task[Secret])
+type Job(name: String, task: use Task[Secret])
 
 fn main() {
   with tasks = Tasks() {

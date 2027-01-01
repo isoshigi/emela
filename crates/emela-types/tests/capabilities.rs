@@ -754,13 +754,13 @@ error Bad(at: {field})
         ("use Counter", "use Counter"),
         ("use Counter + Logger", "use Counter + Logger"),
         ("use State[Int]", "use State[Int]"),
-        ("Task[Int]", "Task[Int]"),
+        ("use Task[Int]", "use Task[Int]"),
         ("Handle", "Handle"),
         ("List[use Counter]", "use Counter"),
         ("(Int, use Counter)", "use Counter"),
         ("Pair[Int, use Counter]", "use Counter"),
         ("fn() -> use Counter", "use Counter"),
-        ("fn(Int) -> List[Task[Int]]", "Task[Int]"),
+        ("fn(Int) -> List[use Task[Int]]", "use Task[Int]"),
         ("fn() -> Int uses { State[use Counter] }", "use Counter"),
         ("Box", "use Counter through Box"),
         ("Option[Box]", "use Counter through Box"),
@@ -781,7 +781,7 @@ error Bad(at: {field})
         "Called",
         "Pair[Int, String]",
         "fn(use Counter) -> Int",
-        "fn(Box, Task[Int]) -> Int",
+        "fn(Box, use Task[Int]) -> Int",
         "fn() -> Int uses { Counter }",
     ] {
         assert_eq!(held(field), "", "{field}");
@@ -2148,6 +2148,75 @@ fn used_inside() -> Int {
 }
 "#
     )));
+}
+
+/// POC (`emela-lang/spec#195`): a capability type written in a function result with a body gets
+/// its set from the body, not from all parameters of the same effect. Returning `a` does not
+/// include `b`, even when `b` has another effect type argument.
+#[test]
+fn result_capability_set_follows_the_body() {
+    let src = r#"
+import Std.State.{State}
+
+fn first(a: use State[Int], b: use State[Int]) -> use State[Int] {
+  a
+}
+
+fn wrong(a: use State[Int], s: use State[String]) -> use State[Int] {
+  a
+}
+
+fn main() {
+  with a = State(1) {
+    c = with b = State(2) {
+      first(a, b)
+    }
+    s = with d = State("s") {
+      wrong(a, d)
+    }
+    _ = (c.get(), s.get())
+    ()
+  }
+}
+"#;
+    let (p, _, resolve_errors) = common::resolve_main(src);
+    assert_eq!(resolve_errors, []);
+    let types = common::check_program_with(&p, &emela_types::CheckOptions::default());
+    assert!(types.diags.is_empty(), "{:?}", types.diags);
+}
+
+/// A result capability whose set comes from both parameters cannot leave a `with` that made one
+/// of them: the derived set is still checked at the call.
+#[test]
+fn result_capability_set_from_the_body_still_leaks() {
+    let src = r#"
+import Std.State.{State}
+
+fn pick(a: use State[Int], b: use State[Int]) -> use State[Int] {
+  if True { a } else { b }
+}
+
+fn main() {
+  with a = State(1) {
+    c = with b = State(2) {
+      pick(a, b)
+    }
+    _ = c.get()
+    ()
+  }
+}
+"#;
+    let (p, _, resolve_errors) = common::resolve_main(src);
+    assert_eq!(resolve_errors, []);
+    let types = common::check_program_with(&p, &emela_types::CheckOptions::default());
+    assert!(
+        types
+            .diags
+            .iter()
+            .any(|d| matches!(d.kind, emela_types::DiagnosticKind::CapabilityLeak { .. })),
+        "{:?}",
+        types.diags
+    );
 }
 
 /// Mutual `Node` references through `States` cells type-check (#1784): the inner

@@ -26,14 +26,14 @@ capabilities: permits
 ## task =
 
 ```emela
-task: Task[Int]
+task: use Task[Int]
 capabilities: tasks
 ```
 
 ## start
 
 ```emela
-fn(fn() -> Int fails {} uses {}) -> Task[Int] uses { tasks }
+fn(fn() -> Int fails {} uses {}) -> use Task[Int] uses { tasks }
 capabilities: tasks
 ```
 
@@ -45,14 +45,12 @@ cannot use the capability itself: the body starts and joins the tasks.
 ## join
 
 ```emela
-fn(Task[Int]) -> Int uses { tasks }
-capabilities: tasks
+suspend fn() -> Int uses { tasks }
 ```
 
 ---
 
-Waits for `task` to end and returns its value: calls the operation `join` of the capability that
-started the task. Also written `task.join()`.
+Waits for the task to end and returns its value.
 
 ## try_offer
 

@@ -13,13 +13,13 @@ effect Wait {
   suspend fn wait(n: Int) -> Int
 }
 
-handler ByTask(task: Task[Int]): Wait {
-  init(task: Task[Int]) { Self(task:) }
+handler ByTask(task: use Task[Int]): Wait {
+  init(task: use Task[Int]) { Self(task:) }
   fn wait(n) { self.task.join() + n }
 }
 
-handler ByAll(tasks: List[Task[Int]]): Wait {
-  init(tasks: List[Task[Int]]) { Self(tasks:) }
+handler ByAll(tasks: List[use Task[Int]]): Wait {
+  init(tasks: List[use Task[Int]]) { Self(tasks:) }
   fn wait(n) { self.tasks.map(|t| t.join()).fold(n, |a, b| a + b) }
 }
 

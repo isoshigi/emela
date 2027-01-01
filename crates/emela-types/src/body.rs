@@ -754,17 +754,15 @@ impl<'a> BodyInfer<'a> {
                 let (ret, fails) = match item.sig.ret {
                     Some(ret_ref) => {
                         let mut scope = fn_params.result_scope(Omitted::Fresh(&mut self.ctx));
-                        // POC (`Std.State.States`): as in `fn_signature`, a `State` set in
-                        // the result takes the sets of the `State`/`States` parameters, or
-                        // `Tag(States)` under a written `uses { States }`.
-                        if let Some((state, states)) = crate::decl::signature::state_defs(program) {
-                            let uses_states = item.sig.uses.as_ref().is_some_and(|u| {
-                                u.items
-                                    .iter()
-                                    .any(|e| matches!(e.res, Res::Def(d) if d == states))
-                            });
-                            scope.result_states = Some((state, states, uses_states));
-                        }
+                        scope.result_body_caps = item.body.is_some();
+                        // POC (`Std.State.States`, `Std.Task.Task`): as in `fn_signature`,
+                        // a child effect set in the result takes the sets of its child/parent
+                        // parameters, or `Tag(parent)` under a written `uses { Parent }`.
+                        let children = crate::decl::signature::child_result_sets(
+                            program,
+                            item.sig.uses.as_ref(),
+                        );
+                        scope.result_children = Some(&children);
                         let ret = self.ty_table.lower_in(
                             program,
                             &mut scope,
@@ -2075,7 +2073,8 @@ impl<'a> BodyInfer<'a> {
             sets: true,
             self_ty: self.self_ty.as_ref(),
             result_caps: None,
-            result_states: None,
+            result_children: None,
+            result_body_caps: false,
             quant: None,
             fields_owner: None,
         };
@@ -2095,7 +2094,8 @@ impl<'a> BodyInfer<'a> {
             sets: true,
             self_ty: self.self_ty.as_ref(),
             result_caps: None,
-            result_states: None,
+            result_children: None,
+            result_body_caps: false,
             quant: None,
             fields_owner: None,
         };

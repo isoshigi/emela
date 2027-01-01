@@ -731,7 +731,7 @@ effect Counter {
 
 error Bad(c: use Counter)
 
-error Leak(f: Task[Int])
+error Leak(f: use Task[Int])
 
 type Box(c: use Counter)
 
@@ -2477,8 +2477,8 @@ effect Total {
   fn total() -> Int
 }
 
-handler Outer(task: Task[Int], q: use Queue[Int]): Total {
-  init(task: Task[Int], q: use Queue[Int]) { Self(task:, q:) }
+handler Outer(task: use Task[Int], q: use Queue[Int]): Total {
+  init(task: use Task[Int], q: use Queue[Int]) { Self(task:, q:) }
   fn total() {
     a = with AtRelease(task: self.task) { 1 }
     b = with Drains(q: self.q) { 1 }
@@ -2497,8 +2497,8 @@ handler InPlace: Total {
   }
 }
 
-handler AtRelease(task: Task[Int]): Total {
-  init(task: Task[Int]) { Self(task:) }
+handler AtRelease(task: use Task[Int]): Total {
+  init(task: use Task[Int]) { Self(task:) }
   release { _ = self.task.join() }
   fn total() { 1 }
 }

@@ -69,7 +69,7 @@ export suspend fn main() -> i32 (Int) {
               t%28: ref (any) = call_indirect g%26(ev%21)!
               return t%28
             }
-            t%30: ref (Std.Task.Task[any]) = call Rootstock.Scheduler.fork[any, {}](s%24, f%29)
+            t%30: ref (Rootstock.Scheduler.Child[any]) = call Rootstock.Scheduler.fork[any, {}](s%24, f%29)
             return t%30
           }
           h%32: ref (handler Std.Task.Tasks[(), ()]) = handler Tasks: Std.Task.Tasks[_, _] { start: f%31 }
@@ -81,7 +81,7 @@ export suspend fn main() -> i32 (Int) {
             t%37: ref (List[Int]) = call_indirect f%35(ev%36)
             return t%37
           }
-          a%39: ref (Std.Task.Task[List[Int]]) = call_op h%32.Std.Task.Tasks[_, _]#start(f%38)
+          a%39: ref (Rootstock.Scheduler.Child[List[Int]]) = call_op h%32.Std.Task.Tasks[_, _]#start(f%38)
           _%40: i32 (Bool) = call_op h%20.Std.Queue.Queue[()]#try_offer()
           f%42: ref (fn() -> Int ev) = closure(ev%41: ref (evidence)) [] {
             return 3

@@ -46,14 +46,13 @@ error[E2115]: `Group` was renamed `Tasks`
 ────╯
    = help: write `Tasks`
 
-error[E4409]: `join` is called on a `Task`, not through a capability
+error[E4401]: effect `Tasks` has no operation `join`
    ╭─[ src/main.emel:8:9 ]
    │
  8 │   tasks.join(t)
    │         ──┬─  
    │           ╰─── 
 ───╯
-   = help: call it as `task.join()`
 
 error[E2115]: `poll` was renamed `try_take`
     ╭─[ src/main.emel:15:7 ]

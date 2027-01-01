@@ -21,9 +21,8 @@ size: ∀ A. fn() -> Int
 close: ∀ A. fn() -> ()
 is_closed: ∀ A. fn() -> Bool
 attempt: ∀ A, E, R. fn(fn() -> A fails E uses { R }) -> Exit[A, E] uses { R }
-start: ∀ E, R, A. fn(fn() -> A fails E uses { R }) -> Task[A]
-join: ∀ E, R, A. fn(Task[A]) -> A uses { task }
-join: ∀ A. fn(Task[A]) -> A uses { task }
+join: ∀ A. fn() -> A
+start: ∀ E, R, A. fn(fn() -> A fails E uses { R }) -> use Task[A]
 start: ∀ E, R. fn(fn() -> () fails E uses { R }) -> ()
 all: ∀ A, E, R. fn(List[fn() -> A fails E uses { R }]) -> List[A] fails E uses { R }
 race: ∀ A, E, R. fn(List[fn() -> A fails E uses { R }]) -> A fails E uses { R }

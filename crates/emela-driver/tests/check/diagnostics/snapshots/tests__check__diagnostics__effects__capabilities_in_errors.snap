@@ -11,12 +11,12 @@ error[E4411]: an error cannot hold a capability: `use Counter`
 ───╯
    = help: return the capability as a value, for example in an enum
 
-error[E4411]: an error cannot hold a capability: `Task[Int]`
+error[E4411]: an error cannot hold a capability: `use Task[Int]`
    ╭─[ src/main.emel:9:15 ]
    │
- 9 │ error Leak(f: Task[Int])
-   │               ────┬────  
-   │                   ╰────── 
+ 9 │ error Leak(f: use Task[Int])
+   │               ──────┬──────  
+   │                     ╰──────── 
 ───╯
    = help: return the capability as a value, for example in an enum
 

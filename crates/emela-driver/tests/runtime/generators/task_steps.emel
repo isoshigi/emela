@@ -71,8 +71,8 @@ effect Wait {
 }
 
 ## Waits for the task in its field.
-handler Joins(task: Task[Int]): Wait {
-  init(task: Task[Int]) { Self(task:) }
+handler Joins(task: use Task[Int]): Wait {
+  init(task: use Task[Int]) { Self(task:) }
   fn wait(n) { self.task.join() + n }
 }
 

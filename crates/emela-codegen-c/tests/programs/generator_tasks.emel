@@ -36,7 +36,7 @@ fn broken() -> String fails Boom uses { Clock, Io } {
   fail Boom
 }
 
-fn join_all[E, R](tasks: use Tasks[E, R], ts: List[Task[String]]) -> List[String] {
+fn join_all[E, R](tasks: use Tasks[E, R], ts: List[use Task[String]]) -> List[String] {
   ts.map(|t| t.join())
 }
 

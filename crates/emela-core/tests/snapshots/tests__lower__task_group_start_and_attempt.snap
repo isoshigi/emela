@@ -14,7 +14,7 @@ effect Std.Queue.Queue[Int] = Std.Queue.Queue[Int] {
 }
 
 effect Std.Task.Tasks[_, _] = Std.Task.Tasks[(), ()] {
-  fn start[A](fn(evidence) -> A fails suspends) -> Std.Task.Task[A]
+  fn start[A](fn(evidence) -> A fails suspends) -> Rootstock.Scheduler.Child[A]
 }
 
 effect Log {
@@ -82,7 +82,7 @@ export suspend fn main(ev%0: evidence) -> Int {
             }
             let ev%16: evidence = provide(ev%9;)
           } {
-            let a%17: Std.Task.Task[()] = {
+            let a%17: Rootstock.Scheduler.Child[()] = {
               let tasks%18: handler Std.Task.Tasks[(), ()] = h%13
               let f%19: fn() -> () ev = fn(ev%20: evidence) -> () {
                 (use[Log](ev%20)).Log#info("a")
@@ -91,7 +91,7 @@ export suspend fn main(ev%0: evidence) -> Int {
                 (f%19)(ev%21)
               })
             }
-            let b%22: Std.Task.Task[Int] = {
+            let b%22: Rootstock.Scheduler.Child[Int] = {
               let tasks%23: handler Std.Task.Tasks[(), ()] = h%13
               let f%24: fn() -> Int ev = fn(ev%25: evidence) -> Int {
                 2

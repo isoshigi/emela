@@ -25,53 +25,62 @@ export fn main() -> () {
     let arg%0: String = ""
     let arg%1: Int = 1
     let arg%2: Int = 2
-    let h%3: handler Std.State.State[String] = {
-      let cell%4: cell String = @$Cell.new[String](arg%0)
+    let region%3: region = @$Region.begin()
+    let h%4: handler Std.State.State[String] = {
+      let cell%5: cell String = @$Region.cell_new[String](region%3, arg%0)
       handler State: Std.State.State[String] {
         get: fn() -> String {
-          @$Cell.get[String](cell%4)
+          @$Cell.get[String](cell%5)
         }
-        set: fn(x%5: String) -> () {
-          @$Cell.set[String](cell%4, x%5)
+        set: fn(x%6: String) -> () {
+          @$Cell.set[String](cell%5, x%6)
         }
-        update: fn(x%6: fn(String) -> String ev) -> () {
-          @$Cell.set[String](cell%4, (x%6)(@$Cell.get[String](cell%4), ()))
+        update: fn(x%7: fn(String) -> String ev) -> () {
+          @$Cell.set[String](cell%5, (x%7)(@$Cell.get[String](cell%5), ()))
         }
       }
+    } release State {
+      @$Region.end(region%3)
     }
-    let h%7: handler Std.State.State[Int] = {
-      let cell%8: cell Int = @$Cell.new[Int](arg%1)
+    let region%8: region = @$Region.begin()
+    let h%9: handler Std.State.State[Int] = {
+      let cell%10: cell Int = @$Region.cell_new[Int](region%8, arg%1)
       handler State: Std.State.State[Int] {
         get: fn() -> Int {
-          @$Cell.get[Int](cell%8)
+          @$Cell.get[Int](cell%10)
         }
-        set: fn(x%9: Int) -> () {
-          @$Cell.set[Int](cell%8, x%9)
+        set: fn(x%11: Int) -> () {
+          @$Cell.set[Int](cell%10, x%11)
         }
-        update: fn(x%10: fn(Int) -> Int ev) -> () {
-          @$Cell.set[Int](cell%8, (x%10)(@$Cell.get[Int](cell%8), ()))
+        update: fn(x%12: fn(Int) -> Int ev) -> () {
+          @$Cell.set[Int](cell%10, (x%12)(@$Cell.get[Int](cell%10), ()))
         }
       }
+    } release State {
+      @$Region.end(region%8)
     }
-    let h%11: handler Std.State.State[Int] = {
-      let cell%12: cell Int = @$Cell.new[Int](arg%2)
+    let region%13: region = @$Region.begin()
+    let h%14: handler Std.State.State[Int] = {
+      let cell%15: cell Int = @$Region.cell_new[Int](region%13, arg%2)
       handler State: Std.State.State[Int] {
         get: fn() -> Int {
-          @$Cell.get[Int](cell%12)
+          @$Cell.get[Int](cell%15)
         }
-        set: fn(x%13: Int) -> () {
-          @$Cell.set[Int](cell%12, x%13)
+        set: fn(x%16: Int) -> () {
+          @$Cell.set[Int](cell%15, x%16)
         }
-        update: fn(x%14: fn(Int) -> Int ev) -> () {
-          @$Cell.set[Int](cell%12, (x%14)(@$Cell.get[Int](cell%12), ()))
+        update: fn(x%17: fn(Int) -> Int ev) -> () {
+          @$Cell.set[Int](cell%15, (x%17)(@$Cell.get[Int](cell%15), ()))
         }
       }
+    } release State {
+      @$Region.end(region%13)
     }
-    let ev%15: evidence = provide(; Std.State.State[String] = h%3 Std.State.State[Int] = h%11)
+    let ev%18: evidence = provide(; Std.State.State[String] = h%4 Std.State.State[Int] = h%14)
   } {
-    let _%16: () = h%3.Std.State.State[String]#set("x")
-    h%7.Std.State.State[Int]#set(modify[Int](fn(n%17: Int, ev%18: evidence) -> Int {
-      (n%17 +[Int] 1)
-    }, provide(ev%15; Std.State.State[$modify.0] = h%11)))
+    let _%19: () = h%4.Std.State.State[String]#set("x")
+    h%9.Std.State.State[Int]#set(modify[Int](fn(n%20: Int, ev%21: evidence) -> Int {
+      (n%20 +[Int] 1)
+    }, provide(ev%18; Std.State.State[$modify.0] = h%14)))
   }
 }

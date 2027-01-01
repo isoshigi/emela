@@ -1,0 +1,21 @@
+---
+source: crates/emela-types/tests/task.rs
+expression: "render(r#\"import Std.Task\nimport Std.Task.{Task, Tasks}\n\nfn method(t: use Task[Int]) { t.join() }\n\nfn value(t: use Task[Int]) {\n  f = t.join\n  f()\n}\n\nfn each(ts: List[use Task[Int]]) { ts.map(|t| t.join()) }\n\nfn closed(n: Int) -> Int uses {} {\n  with first = Tasks() {\n    a = first.start(|| n)\n    with tasks = Tasks() {\n      b = tasks.start(|| a.join() + 1)\n      a.join() + [a, b].map(|t| t.join()).fold(0, |x, y| x + y)\n    }\n  }\n}\n\"#)"
+---
+method: fn(use Task[Int]) -> Int uses { t }
+  t: use Task[Int]
+value: fn(use Task[Int]) -> Int uses { t }
+  t: use Task[Int]
+  f: fn() -> Int uses { '0 }
+each: fn(List[use Task[Int]]) -> List[Int] uses { ts }
+  ts: List[use Task[Int]]
+  t: use Task[Int]
+closed: fn(Int) -> Int
+  n: Int
+  first: use Tasks[{}, {}]
+  a: use Task[Int]
+  tasks: use Tasks[{}, first]
+  b: use Task[Int]
+  t: use Task[Int]
+  x: Int
+  y: Int

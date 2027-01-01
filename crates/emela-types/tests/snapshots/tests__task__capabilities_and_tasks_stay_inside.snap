@@ -13,10 +13,10 @@ inside: fn() -> () uses { Async }
   d: use Queue[Int]
 handle: fn() -> () uses { Async }
   tasks: use Tasks[{}, {}]
-  t: Task[Int]
+  t: use Task[Int]
 optional: fn() -> () uses { Async }
   tasks: use Tasks[{}, {}]
-  t: Option[Task[Int]]
+  t: Option[use Task[Int]]
 joined: fn() -> Int uses { Async }
   tasks: use Tasks[{}, {}]
 queue_shape: fn() -> (use Queue[Int], Int)

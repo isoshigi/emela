@@ -403,7 +403,7 @@ import Std.Semaphore.{{Permit, Semaphore}}
 import Std.Task.{{Task, Tasks}}
 
 fn f(
-  task: Task[Int],
+  task: use Task[Int],
   queue: use Queue[Int],
   permits: use Permit,
   numbers: use Generator[Int, (), (), {{}}],

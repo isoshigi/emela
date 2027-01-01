@@ -10,7 +10,7 @@ both: fn() -> Int uses { Async }
 declared: fn() -> Int uses { Async }
 takes: ∀ E(f). fn(fn() -> Int fails E(f) uses { Async }) -> Int fails E(f) uses { Async }
 gives: fn() -> Int uses { Async }
-starts: fn(use Tasks[{}, Async]) -> Task[Int] uses { tasks }
+starts: fn(use Tasks[{}, Async]) -> use Task[Int] uses { tasks }
 io_only: fn() -> Int uses { Io }
 nothing: fn() -> Int
 takes_io: ∀ E(f). fn(fn() -> Int fails E(f) uses { Io }) -> Int fails E(f) uses { Io }

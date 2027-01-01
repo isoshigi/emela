@@ -312,7 +312,7 @@ fn later() {{
     );
 }
 
-/// `Task` is a built-in type bound to a capability, so it is not a boundary type (`[ext.boundary]`):
+/// `Task` is an effect capability, so `use Task[Int]` is not a boundary type (`[ext.boundary]`):
 /// not in a declaration, not as the element of an Array, and not given to a type parameter. As the
 /// type argument of an `@external type` it does not count.
 #[test]
@@ -326,13 +326,13 @@ import Std.Task.{Task, Tasks}
 type Handle[A]
 
 @external(js, "./h.mjs", "hold")
-fn hold(t: Task[Int]) -> ()
+fn hold(t: use Task[Int]) -> ()
 
 @external(js, "./h.mjs", "give")
-fn give() -> Task[Int]
+fn give() -> use Task[Int]
 
 @external(js, "./h.mjs", "holdAll")
-fn hold_all(ts: Array[Task[Int]], h: Handle[Task[Int]]) -> ()
+fn hold_all(ts: Array[use Task[Int]], h: Handle[use Task[Int]]) -> ()
 
 @external(js, "./h.mjs", "stash")
 fn stash[A](x: A) -> ()
@@ -347,7 +347,7 @@ fn give_away() {
 }
 
 fn take_back() -> Int {
-  t: Task[Int] = make_any()
+  t: use Task[Int] = make_any()
   t.join()
 }
 "#,
@@ -355,11 +355,11 @@ fn take_back() -> Int {
     assert_eq!(
         found,
         [
-            "hold takes Task[Int] (other) at Task[Int]",
-            "give returns Task[Int] (other) at Task[Int]",
-            "hold_all takes Array[Task[Int]] (other) at Array[Task[Int]]",
-            "stash A = Task[Int] (other) at stash",
-            "make_any A = Task[Int] (other) at make_any",
+            "hold takes use Task[Int] (other) at use Task[Int]",
+            "give returns use Task[Int] (other) at use Task[Int]",
+            "hold_all takes Array[use Task[Int]] (other) at Array[use Task[Int]]",
+            "stash A = use Task[Int] (other) at stash",
+            "make_any A = use Task[Int] (other) at make_any",
         ]
     );
 }

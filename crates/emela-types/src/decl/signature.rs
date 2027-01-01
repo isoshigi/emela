@@ -6,8 +6,9 @@
 //! values.
 
 use emela_resolve::hir::{
-    DefId, DefKind, DefModule, EffectItem, Fields, FnItem, FnSig, HandlerItem, HandlerKind, Item,
-    LabelOf, LocalKind, MemberItem, Param, Program, PureForm, Res, Span, TypeId, TypeKind,
+    DefId, DefKind, DefModule, EffectItem, EffectSet, Fields, FnItem, FnSig, HandlerItem,
+    HandlerKind, Item, LabelOf, LocalKind, MemberItem, Param, Program, PureForm, Res, Span, TypeId,
+    TypeKind,
 };
 use la_arena::ArenaMap;
 use smol_str::SmolStr;
@@ -261,7 +262,8 @@ impl Signatures {
                             sets: false,
                             self_ty: None,
                             result_caps: None,
-                            result_states: None,
+                            result_children: None,
+                            result_body_caps: false,
                             quant: None,
                             fields_owner: None,
                         };
@@ -306,7 +308,8 @@ impl Signatures {
                             sets: item.is_intrinsic,
                             self_ty: None,
                             result_caps: None,
-                            result_states: None,
+                            result_children: None,
+                            result_body_caps: false,
                             quant: None,
                             fields_owner: None,
                         };
@@ -567,7 +570,8 @@ fn label_base(
         sets: false,
         self_ty: None,
         result_caps: None,
-        result_states: None,
+        result_children: None,
+        result_body_caps: false,
         quant: None,
         fields_owner: None,
     };
@@ -606,6 +610,7 @@ fn fn_signature(
     let ret = item.sig.ret?;
     if (!item.is_external && (has_omitted_fails(program, ret) || has_omitted_uses(program, ret)))
         || (item.body.is_some() && item.sig.uses.is_none())
+        || (item.body.is_some() && written_cap(program, ret).is_some())
     {
         return None;
     }
@@ -613,15 +618,10 @@ fn fn_signature(
     let arg_tys = params.lower_params(program, ty_table, &item.sig.params, diags);
     let labels = param_labels(program, &item.sig.params);
     let mut scope = params.result_scope(Omitted::Empty);
-    // POC (`Std.State.States`): read the written `uses` clause before lowering the result.
-    if let Some((state, states)) = state_defs(program) {
-        let uses_states = item.sig.uses.as_ref().is_some_and(|u| {
-            u.items
-                .iter()
-                .any(|e| matches!(e.res, Res::Def(d) if d == states))
-        });
-        scope.result_states = Some((state, states, uses_states));
-    }
+    // POC (`Std.State.States`, `Std.Task.Task`): read the written `uses` clause before lowering
+    // the result.
+    let children = child_result_sets(program, item.sig.uses.as_ref());
+    scope.result_children = Some(&children);
     let ret_ty = ty_table.lower_in(program, &mut scope, ret, true, diags);
     let fails = params.declared_fails(program, ty_table, &item.sig, diags);
     let mut uses = params.declared_uses(program, ty_table, &item.sig, diags);
@@ -817,17 +817,64 @@ fn check_bounds(program: &Program, ty_table: &TyTable, item: &FnItem, diags: &mu
     }
 }
 
-/// POC: whether `effect`/`name` is `Std.State.States.make`.
-pub(crate) fn is_states_make(program: &Program, effect: Option<DefId>, name: &SmolStr) -> bool {
-    name.as_str() == "make" && effect.is_some() && program.std_def("State", "States") == effect
+/// POC: the `(child, parent)` effect pairs of the bundled std whose child capabilities are made
+/// by an operation of the parent: `(State, States)` and `(Task, Tasks)`.
+pub(crate) fn child_effect_pairs(program: &Program) -> Vec<(DefId, DefId)> {
+    let mut pairs = Vec::new();
+    if let (Some(child), Some(parent)) = (
+        program.std_def("State", "State"),
+        program.std_def("State", "States"),
+    ) {
+        pairs.push((child, parent));
+    }
+    if let (Some(child), Some(parent)) = (
+        program.std_def("Task", "Task"),
+        program.std_def("Task", "Tasks"),
+    ) {
+        pairs.push((child, parent));
+    }
+    pairs
 }
 
-/// POC: the `(State, States)` definitions of the bundled std, when both are read.
-pub(crate) fn state_defs(program: &Program) -> Option<(DefId, DefId)> {
-    Some((
-        program.std_def("State", "State")?,
-        program.std_def("State", "States")?,
-    ))
+/// POC: the child/parent pairs for lowering a function result, with whether the function's
+/// written `uses` clause names the parent.
+pub(crate) fn child_result_sets(
+    program: &Program,
+    uses: Option<&EffectSet>,
+) -> Vec<(DefId, DefId, bool)> {
+    child_effect_pairs(program)
+        .into_iter()
+        .map(|(child, parent)| {
+            let uses_parent = uses.is_some_and(|u| {
+                u.items
+                    .iter()
+                    .any(|e| matches!(e.res, Res::Def(d) if d == parent))
+            });
+            (child, parent, uses_parent)
+        })
+        .collect()
+}
+
+/// POC: the child effect whose capability is returned by the operation `name` of `effect`, when
+/// it is the bundled `States.make` (`use State[S]`) or `Tasks.start` (`use Task[A]`).
+pub(crate) fn returned_child_effect(
+    program: &Program,
+    effect: Option<DefId>,
+    name: &SmolStr,
+) -> Option<DefId> {
+    let effect = effect?;
+    let pairs = child_effect_pairs(program);
+    for (child, parent) in pairs {
+        let op = match program.defs[parent].name.as_str() {
+            "States" => "make",
+            "Tasks" => "start",
+            _ => continue,
+        };
+        if effect == parent && name.as_str() == op {
+            return Some(child);
+        }
+    }
+    None
 }
 
 /// The type and labels of an effect operation (spec 8.1). Being inside a declaration, omitted
@@ -869,7 +916,8 @@ fn op_signature(
         sets: true,
         self_ty: None,
         result_caps: None,
-        result_states: None,
+        result_children: None,
+        result_body_caps: false,
         quant: None,
         fields_owner: None,
     };
@@ -890,7 +938,8 @@ fn op_signature(
                     sets: true,
                     self_ty: None,
                     result_caps: None,
-                    result_states: None,
+                    result_children: None,
+                    result_body_caps: false,
                     quant: None,
                     fields_owner: None,
                 };
@@ -906,13 +955,11 @@ fn op_signature(
     // (`[effect.handler]`): a set type parameter after the others, which a call fills with the
     // set of the capability it is called on, and a handler with its `self`.
     let receiver = (defs.len() + param_caps.len()) as u32;
-    // POC: `States.make` returns `use State[S]` in the receiver's set, not its own effect's.
-    let states_make = is_states_make(program, effect, name);
-    let receiver_caps: Vec<(Vec<DefId>, Row)> = if states_make {
-        match program.std_def("State", "State") {
-            Some(state) => vec![(vec![state], Row::from_elems([RowElem::Bound(receiver)]))],
-            None => Vec::new(),
-        }
+    // POC: `States.make` and `Tasks.start` return a child capability (`use State[S]`,
+    // `use Task[A]`) in the receiver's set, not their own effect's.
+    let child_return = returned_child_effect(program, effect, name);
+    let receiver_caps: Vec<(Vec<DefId>, Row)> = if let Some(child) = child_return {
+        vec![(vec![child], Row::from_elems([RowElem::Bound(receiver)]))]
     } else {
         effect
             .map(|e| (vec![e], Row::from_elems([RowElem::Bound(receiver)])))
@@ -923,7 +970,7 @@ fn op_signature(
     let ret = match sig.ret {
         Some(ret) => {
             let ty = ty_table.lower_in(program, &mut scope, ret, true, diags);
-            if !states_make
+            if child_return.is_none()
                 && let Some(found) = caps_in_op_result(program, ty_table, effect, ret, &ty)
             {
                 diags.push(Diagnostic {
@@ -1146,7 +1193,8 @@ fn member_signature(
         sets: true,
         self_ty: None,
         result_caps: None,
-        result_states: None,
+        result_children: None,
+        result_body_caps: false,
         quant: None,
         fields_owner: None,
     };
@@ -1435,7 +1483,8 @@ impl FnParams {
             sets: true,
             self_ty: self.self_ty.as_ref(),
             result_caps: None,
-            result_states: None,
+            result_children: None,
+            result_body_caps: false,
             quant: None,
             fields_owner: None,
         }
@@ -1477,7 +1526,8 @@ impl FnParams {
                     sets: true,
                     self_ty: self.self_ty.as_ref(),
                     result_caps: None,
-                    result_states: None,
+                    result_children: None,
+                    result_body_caps: false,
                     quant: None,
                     fields_owner: None,
                 };
@@ -1587,7 +1637,8 @@ fn ctor_signature(
                 sets: true,
                 self_ty: None,
                 result_caps: None,
-                result_states: None,
+                result_children: None,
+                result_body_caps: false,
                 quant: None,
                 fields_owner: None,
             };
@@ -1635,7 +1686,8 @@ fn init_params(
                     sets: kinds.contains(&ParamKind::Set),
                     self_ty: None,
                     result_caps: None,
-                    result_states: None,
+                    result_children: None,
+                    result_body_caps: false,
                     quant: None,
                     fields_owner: None,
                 };
@@ -1696,7 +1748,8 @@ fn layer_params(
                     sets: false,
                     self_ty: None,
                     result_caps: None,
-                    result_states: None,
+                    result_children: None,
+                    result_body_caps: false,
                     quant: None,
                     fields_owner: None,
                 };

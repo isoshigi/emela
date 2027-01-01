@@ -23,25 +23,25 @@ error[E1204]: a type with a `uses` clause needs fields
 
 2 errors
 
-error[E5006]: external function `hold` cannot take `Task[Int]`: it is not a boundary type
+error[E5006]: external function `hold` cannot take `use Task[Int]`: it is not a boundary type
    ╭─[ main.emel:4:12 ]
    │
- 4 │ fn hold(t: Task[Int]) -> ()
-   │            ────┬────  
-   │                ╰────── 
+ 4 │ fn hold(t: use Task[Int]) -> ()
+   │            ──────┬──────  
+   │                  ╰──────── 
 ───╯
    = help: convert it to boundary types inside a handler
 
-error[E5006]: external function `give` cannot return `Task[Int]`: it is not a boundary type
+error[E5006]: external function `give` cannot return `use Task[Int]`: it is not a boundary type
    ╭─[ main.emel:7:14 ]
    │
- 7 │ fn give() -> Task[Int]
-   │              ────┬────  
-   │                  ╰────── 
+ 7 │ fn give() -> use Task[Int]
+   │              ──────┬──────  
+   │                    ╰──────── 
 ───╯
    = help: convert it to boundary types inside a handler
 
-error[E5101]: exported function `later` cannot take `Task[Int]`
+error[E5101]: exported function `later` cannot take `use Task[Int]`
     ╭─[ main.emel:12:1 ]
     │
  12 │ @export(js, "later")
@@ -49,7 +49,7 @@ error[E5101]: exported function `later` cannot take `Task[Int]`
     │           ╰─────────── 
 ────╯
 
-error[E5006]: type parameter `A` of external function `stash` cannot be `Task[Int]`: it is not a boundary type
+error[E5006]: type parameter `A` of external function `stash` cannot be `use Task[Int]`: it is not a boundary type
     ╭─[ main.emel:21:28 ]
     │
  21 │     with tasks = Tasks() { stash(tasks.start(|| 1)) }
